@@ -1,6 +1,6 @@
 # 小满（Xiaoman）
 
-<img src="assets/xiaoman-avatar.svg" alt="小满，CLI Agent 调度员的形象" width="160">
+<img src="assets/xiaoman.jpg" alt="小满，CLI Agent 调度员的形象" width="160">
 
 小满是一套以事件驱动的调度员「小满」为核心的 CLI agent 调度系统。
 

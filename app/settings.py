@@ -106,15 +106,27 @@ def _flatten(data: dict) -> dict[str, Any]:
     """{section: {key: value}} → {"section.key": value}"""
     out: dict[str, Any] = {}
     for section, kv in (data or {}).items():
+        if section == "channels":
+            continue
         if isinstance(kv, dict):
             for k, v in kv.items():
                 out[f"{section}.{k}"] = v
+    # Nested channel settings are canonical; legacy top-level dingtalk remains readable.
+    channels = (data or {}).get("channels")
+    if isinstance(channels, dict) and isinstance(channels.get("dingtalk"), dict):
+        for k, v in channels["dingtalk"].items():
+            out[f"dingtalk.{k}"] = v
     return out
 
 
 def _apply(flat: dict[str, Any]) -> None:
     """把合法值写入 config 模块全局（调用方都经 config.X 属性读取，即时生效）。"""
     for key, raw in flat.items():
+        if key.startswith("agents."):
+            name = key.removeprefix("agents.")
+            if name in config.get_agent_specs() and isinstance(raw, bool):
+                config.AGENT_ENABLED[name] = raw
+            continue
         spec = _FIELDS_BY_KEY.get(key)
         if not spec:
             continue
@@ -163,6 +175,13 @@ def save(payload: dict) -> dict[str, str]:
 
     secrets = _saved_secrets()
     for key, raw in flat.items():
+        if key.startswith("agents."):
+            name = key.removeprefix("agents.")
+            if name not in config.get_agent_specs() or not isinstance(raw, bool):
+                errors[key] = "未知 agent 或开关值不是布尔值"
+            else:
+                merged[key] = raw
+            continue
         if key not in _FIELDS_BY_KEY:
             errors[key] = "未知配置项"
             continue
@@ -190,6 +209,8 @@ def save(payload: dict) -> dict[str, str]:
     for key, value in merged.items():
         section, _, k = key.partition(".")
         existing.setdefault(section, {})[k] = value
+        if section == "dingtalk":
+            existing.setdefault("channels", {}).setdefault("dingtalk", {})[k] = value
     for key, text in secrets.items():  # 之前保存过的敏感字段若未出现在本次提交，保持原值
         if key not in merged:
             section, _, k = key.partition(".")
@@ -219,4 +240,6 @@ def public_view() -> dict[str, Any]:
             bucket[f"{k}_set"] = bool(saved.get(key) or getattr(config, attr))
         else:
             bucket[k] = getattr(config, attr)
+    # Preserve the legacy section for existing clients while exposing the channel view.
+    view["channels"] = {"dingtalk": dict(view.get("dingtalk", {}))}
     return view

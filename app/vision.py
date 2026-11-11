@@ -140,6 +140,7 @@ async def _describe_via_cli(image_path: str) -> str:
     from . import cli_agents
 
     agent = config.VISION_FALLBACK_CLI
+    config.require_agent_enabled(agent)
     spec = config.get_agent_specs().get(agent)
     if not spec:
         raise RuntimeError(f"VISION_FALLBACK_CLI 未注册：{agent}")

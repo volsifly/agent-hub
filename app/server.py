@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from pathlib import Path
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 from . import agent_profiles, config, db, dingtalk, events, orchestrator, pipeline, profile_sessions, settings, task_queue, wechat
@@ -103,10 +103,9 @@ async def index():
 
 
 @app.get("/settings")
-async def settings_page():
+async def settings_page(request: Request):
     # 页面 JS 是内联的，浏览器缓存整份 HTML 会加载旧脚本；禁止缓存保证刷新即生效。
-    return FileResponse(config.BASE_DIR / "static" / "settings.html",
-                        headers={"Cache-Control": "no-store"})
+    return RedirectResponse(url="/admin" + (("?" + request.url.query) if request.url.query else "") + "#settings", status_code=307)
 
 
 @app.get("/index.html")
@@ -120,7 +119,8 @@ async def list_agents():
     specs = config.get_agent_specs()
     return {
         "agents": [
-            {"name": name, "label": spec["label"], "description": spec["description"]}
+            {"name": name, "label": spec["label"], "description": spec["description"],
+             "enabled": config.agent_enabled(name)}
             for name, spec in specs.items()
         ],
         "llm_configured": config.llm_configured(),

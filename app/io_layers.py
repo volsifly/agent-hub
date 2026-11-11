@@ -16,7 +16,7 @@
     Web 渠道：/files/{token} 下载路由（token 查库定位，天然防目录穿越）；
               /api/messages 每条消息带 attachments 列表
     钉钉渠道：dingtalk.push_reply 自动附带文件（/media/upload 上传 →
-              sampleFile 消息下发；失败优雅降级为纯文本+提示，只记日志）
+              sampleFile 消息下发；失败记录原因并在文本中提示）
 
 附件元数据统一存 db.attachments 表（token 唯一），消息经 message_id 关联。
 """
@@ -153,11 +153,58 @@ def get_attachment_by_token(token: str) -> Attachment | None:
                       direction=row["direction"], message_id=row["message_id"])
 
 
+# ---------- 输出侧：回复附件暂存（无 task_id 事件的兜底归属） ----------
+
+# 调度员 attach_file 产生但没有 task_id 可依的出站附件（邮件/系统/外部事件），
+# 暂存在这里；回复消息落库后 pipeline 立即 pop 并回填 message_id。
+# 这些事件都经事件总线单消费者串行处理，暂存不会跨事件串号；
+# 带 task_id 的用户消息/任务完成事件不走暂存（按 task_id 回填，天然并发安全）。
+_pending_outbound: dict[str, list[Attachment]] = {}
+
+
+def stage_pending_outbound(session_id: str, atts: list[Attachment]) -> None:
+    if atts:
+        _pending_outbound.setdefault(session_id, []).extend(atts)
+
+
+def pop_pending_outbound(session_id: str) -> list[Attachment]:
+    return _pending_outbound.pop(session_id, [])
+
+
+def resolve_outgoing_path(path: str) -> Path:
+    """查找原路径，或在常见附件目录按文件名安全回退；多结果时要求明确选择。"""
+    raw = (path or "").strip()
+    if not raw:
+        raise ValueError("未提供文件路径")
+    p = Path(raw).expanduser().resolve()
+    if p.is_file():
+        return p
+    roots = [config.UPLOAD_DIR, config.OUTBOX_DIR, config.DATA_DIR / "files", config.DATA_DIR / "media"]
+    matches = set()
+    for root in roots:
+        root = Path(root).resolve()
+        if not root.is_dir():
+            continue
+        for candidate in root.rglob("*"):
+            if candidate.is_file() and (candidate.name == p.name or candidate.name.endswith("_" + p.name)):
+                resolved = candidate.resolve()
+                if resolved.is_relative_to(root):
+                    matches.add(resolved)
+    if len(matches) == 1:
+        return matches.pop()
+    if len(matches) > 1:
+        raise ValueError(f"文件不存在：{p}；找到多个同名候选，请指定完整路径：" + "；".join(str(x) for x in sorted(matches)))
+    raise ValueError(f"文件不存在：{p}；已查找附件目录：" + "、".join(str(x) for x in roots))
+
+
 def register_outgoing_file(path: str | Path, *, message_id: int | None = None,
-                           channel: str = "web") -> Attachment:
+                           channel: str = "web",
+                           task_id: str | None = None) -> Attachment:
     """把一个本地产出文件登记为出站附件（已在本机的文件，不复制）。
 
     典型用途：CLI agent 产出的报告/图片等要作为回复附件下发。
+    task_id：调度员 attach_file 场景传入当前任务 id——回复落库后 pipeline
+    按它把这些行回填 message_id（多任务并发时按 task_id 归属，不会串）。
     """
     p = Path(path)
     if not p.is_file():
@@ -168,6 +215,6 @@ def register_outgoing_file(path: str | Path, *, message_id: int | None = None,
         token=token, orig_name=sanitize_filename(p.name),
         mime=mimetypes.guess_type(p.name)[0] or "application/octet-stream",
         size=size, local_path=str(p.resolve()), channel=channel, direction="outbound",
-        message_id=message_id,
+        task_id=task_id, message_id=message_id,
     )
     return get_attachment_by_token(token)

@@ -338,7 +338,7 @@ def get_queued_runs_by_cli_session(cli_session_id: str) -> list[dict]:
     """某 CLI session 排队中的 run（前序结束后由完成回调/停止回调拉起下一个）。"""
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT id, pid, log_path, exit_path FROM agent_runs "
+            "SELECT id, pid, agent_name, log_path, exit_path FROM agent_runs "
             "WHERE cli_session_id = ? AND status = 'queued' ORDER BY id ASC",
             (cli_session_id,),
         ).fetchall()
@@ -352,6 +352,19 @@ def get_running_runs_by_cli_session(cli_session_id: str) -> list[dict]:
             "SELECT id, pid, status FROM agent_runs "
             "WHERE cli_session_id = ? AND status = 'running' AND pid IS NOT NULL",
             (cli_session_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_runs_by_session(session_id: str,
+                        statuses: tuple[str, ...] = ("running", "queued")) -> list[dict]:
+    """某调度会话（session_id）下处于指定状态的 run——用户"停止"时全量清场用。"""
+    with _connect() as conn:
+        placeholders = ",".join("?" for _ in statuses)
+        rows = conn.execute(
+            f"SELECT * FROM agent_runs WHERE session_id = ? "
+            f"AND status IN ({placeholders}) ORDER BY id ASC",
+            (session_id, *statuses),
         ).fetchall()
         return [dict(r) for r in rows]
 

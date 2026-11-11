@@ -906,7 +906,8 @@ class DingTalkChannel:
                     text = row.get("content") or ""
                     if not is_silent(text):
                         # 输出层：该回复若登记了附件，一并下发
-                        atts = io_layers.attachments_for_message(row["id"])
+                        # （db.attachments_for_message 返回 dict 行，_send_file_to_session 按 key 取）
+                        atts = db.attachments_for_message(row["id"])
                         # 引用回复：仅当该回复确实在回某条用户消息时取到引用内容
                         pending.append((row["id"], text, atts,
                                         _quote_for_reply(session_id, row["id"])))
@@ -939,12 +940,13 @@ class DingTalkChannel:
                     await self._send_file_to_session(session_id, binding, att)
                     ok.append(att["orig_name"])
                 except Exception as exc:  # noqa: BLE001
-                    _log(f"附件下发失败（降级为链接提示）: {att.get('orig_name')}: {exc}")
+                    reason = sanitize_media_error(exc)
+                    _log(f"附件下发失败: {att.get('orig_name')}: {type(exc).__name__}: {reason}")
                     text = text.rstrip() + (
-                        f"\n\n（附件 {att.get('orig_name')} 发送失败，"
-                        f"可在 Web 端 /files/{att.get('token')} 下载）")
+                        f"\n\n（附件 {att.get('orig_name')} 发送失败：{reason}；"
+                        f"请在 Web 页面下载）")
             if ok:
-                text = text.rstrip() + f"\n\n📎 已附文件：{', '.join(ok)}"
+                text = text.rstrip() + f"\n\n📎 文件发送请求已受理：{', '.join(ok)}"
         try:
             webhook = binding.get("session_webhook")
             if webhook:
@@ -986,7 +988,9 @@ class DingTalkChannel:
             data = resp.json()
         except ValueError:
             raise RuntimeError(f"send {path} 返回非 JSON（HTTP {resp.status_code}）: {resp.text[:300]}")
-        if resp.status_code >= 400 or (data.get("errcode") not in (None, 0, "0")):
+        if (resp.status_code >= 400 or data.get("errcode") not in (None, 0, "0")
+                or data.get("code") not in (None, 0, "0", "ok", "OK")
+                or data.get("invalidStaffIdList") or data.get("filteredStaffIdList")):
             raise RuntimeError(f"send {path} 失败 HTTP {resp.status_code}: {str(data)[:300]}")
         return data
 
@@ -995,7 +999,7 @@ class DingTalkChannel:
         token = await self._access_token()
         with open(path, "rb") as fh:
             resp = await self._http.post(
-                f"{config.DINGTALK_API_BASE}/media/upload",
+                f"{config.DINGTALK_OAPI_BASE}/media/upload",
                 params={"access_token": token, "type": "file"},
                 files={"media": (os.path.basename(path), fh, mime)},
             )
@@ -1010,21 +1014,11 @@ class DingTalkChannel:
                                     binding: dict[str, Any], att: dict) -> None:
         """按会话类型给用户发文件：sessionWebhook → 单聊 → 群聊，逐级降级。"""
         media_id = await self.upload_media(att["local_path"], att.get("mime") or "")
-        webhook = binding.get("session_webhook")
-        if webhook:
-            resp = await self._http.post(webhook, json={
-                "msgtype": "file", "file": {"mediaId": media_id}})
-            if resp.status_code < 400:
-                try:
-                    if resp.json().get("errcode") in (0, "0", None):
-                        _log(f"附件已推送(sessionWebhook) session={session_id} "
-                             f"{att.get('orig_name')}")
-                        return
-                except ValueError:
-                    pass
-            _log(f"sessionWebhook 发文件失败，降级发送接口: HTTP {resp.status_code}")
+        # sessionWebhook 不保证支持 file；使用机器人主动发送 API。
         conv_type = binding.get("conversation_type")
-        param = json.dumps({"mediaId": media_id}, ensure_ascii=False)
+        name = att.get("orig_name") or Path(att["local_path"]).name
+        suffix = Path(name).suffix.lstrip(".").lower() or "file"
+        param = json.dumps({"mediaId": media_id, "fileName": name, "fileType": suffix}, ensure_ascii=False)
         if conv_type == "1":
             await self._robot_send("/v1.0/robot/oToMessages/batchSend", {
                 "robotCode": config.DINGTALK_ROBOT_CODE,
@@ -1039,7 +1033,7 @@ class DingTalkChannel:
             })
         else:
             raise RuntimeError(f"未知会话类型 {conv_type}，无法发文件")
-        _log(f"附件已推送 session={session_id} {att.get('orig_name')}")
+        _log(f"附件发送请求已受理 session={session_id} {att.get('orig_name')}")
 
     async def send_file(self, session_id: str, path: str,
                         filename: str | None = None) -> dict:
@@ -1073,8 +1067,12 @@ class DingTalkChannel:
         att = {"local_path": str(p.resolve()),
                "orig_name": filename or p.name,
                "mime": mimetypes.guess_type(p.name)[0] or "application/octet-stream"}
-        await self._send_file_to_session(session_id, binding, att)
-        _log(f"文件已发送 session={session_id} {att['orig_name']}（{size} 字节）")
+        try:
+            await self._send_file_to_session(session_id, binding, att)
+        except Exception as exc:
+            _log(f"文件发送失败 session={session_id} {att['orig_name']}: {sanitize_media_error(exc)}")
+            raise
+        _log(f"文件发送请求已受理 session={session_id} {att['orig_name']}（{size} 字节）")
         return {"filename": att["orig_name"], "size": size, "path": str(p)}
 
     async def send_via_webhook(self, webhook: str, text: str) -> dict:

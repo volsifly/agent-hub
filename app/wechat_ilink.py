@@ -27,6 +27,7 @@
 """
 import asyncio
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -97,6 +98,21 @@ def _aes_ecb_decrypt(data: bytes, key: bytes) -> bytes:
     raw = dec.update(data) + dec.finalize()
     unpad = _sym_padding.PKCS7(128).unpadder()
     return unpad.update(raw) + unpad.finalize()
+
+
+def _aes_ecb_encrypt(data: bytes, key: bytes) -> bytes:
+    """CDN 媒体 AES-128-ECB + PKCS7 加密（出站上传用，对应插件 encryptAesEcb）。"""
+    if len(key) != 16:
+        raise ValueError(f"AES key 必须是 16 字节，实际 {len(key)}")
+    padder = _sym_padding.PKCS7(128).padder()
+    padded = padder.update(data) + padder.finalize()
+    enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return enc.update(padded) + enc.finalize()
+
+
+def _pkcs7_padded_size(plaintext_size: int) -> int:
+    """AES-128-ECB PKCS7 密文长度（对应插件 aesEcbPaddedSize）。"""
+    return ((plaintext_size + 1) + 15) // 16 * 16
 
 
 def parse_aes_key(item: dict) -> bytes | None:
@@ -257,6 +273,13 @@ class IlinkClient:
     async def send_message(self, to: str, text: str, context_token: str = "",
                            *, client_id: str | None = None) -> dict:
         """POST ilink/bot/sendmessage；context_token 必须原样回传入站消息的值。"""
+        text_item = {"type": ITEM_TEXT, "text_item": {"text": text}}
+        return await self.send_media_item(to, text_item, context_token,
+                                          client_id=client_id)
+
+    async def send_media_item(self, to: str, item: dict, context_token: str = "",
+                              *, client_id: str | None = None) -> dict:
+        """发送单个结构化消息项（text/image/file/video，item_list 只放一项）。"""
         body = {
             "msg": {
                 "from_user_id": "",
@@ -264,7 +287,7 @@ class IlinkClient:
                 "client_id": client_id or f"agent-hub-{uuid.uuid4().hex}",
                 "message_type": MESSAGE_TYPE_BOT,
                 "message_state": MESSAGE_STATE_FINISH,
-                "item_list": [{"type": ITEM_TEXT, "text_item": {"text": text}}],
+                "item_list": [item],
                 "context_token": context_token or None,
             },
             "base_info": base_info(self.app_version, self.bot_agent),
@@ -276,6 +299,29 @@ class IlinkClient:
             raise IlinkApiError(f"sendmessage ret={resp.get('ret')} "
                                 f"errmsg={resp.get('errmsg')}")
         return resp
+
+    async def get_upload_url(self, *, filekey: str, media_type: int,
+                             to_user_id: str, rawsize: int, rawfilemd5: str,
+                             filesize: int, aeskey_hex: str) -> dict:
+        """POST ilink/bot/getuploadurl → CDN 预签名上传地址。
+
+        媒体类型（与官方插件 UploadMediaType 一致）：1=image 2=video 3=file 4=voice。
+        返回 {upload_full_url | upload_param, ...}；二选一拼 CDN 上传地址。
+        """
+        body = {
+            "filekey": filekey,
+            "media_type": media_type,
+            "to_user_id": to_user_id,
+            "rawsize": rawsize,
+            "rawfilemd5": rawfilemd5,
+            "filesize": filesize,
+            "no_need_thumb": True,
+            "aeskey": aeskey_hex,
+            "base_info": base_info(self.app_version, self.bot_agent),
+        }
+        return await self._post(
+            "ilink/bot/getuploadurl", body,
+            timeout_s=config.WECHAT_ILINK_API_TIMEOUT_MS / 1000)
 
     async def notify(self, start: bool = True) -> None:
         """best-effort：通知服务端通道启动/停止（官方 monitor 会调）。"""
@@ -484,9 +530,112 @@ class IlinkTransport(WechatTransport):
                                        context_token=self._context_tokens.get(to, ""))
 
     async def send_image(self, to: str, path: str, filename: str = "") -> None:
-        # 出站媒体走 getuploadurl + CDN 上传，协议更重；当前降级为文本说明，
-        # 保证"回复一定能发出去"，不会因为图片导致整条回复卡住。
-        await self.send_text(to, f"[附件] {filename or Path(path).name}（已生成：{path}）")
+        await self.send_file(to, path, filename)
+
+    async def send_file(self, to: str, path: str, filename: str = "",
+                        mime: str = "") -> None:
+        """出站附件直发微信：getuploadurl → CDN AES-ECB 加密上传 → sendmessage。
+
+        协议与官方插件 @tencent-weixin/openclaw-weixin 的
+        cdn/upload.ts + messaging/send-media.ts 一致：
+        - getuploadurl 携带明文大小/MD5/PKCS7 密文大小/随机 filekey/aeskey(hex)；
+        - CDN POST 密文（Content-Type: application/octet-stream），成功响应头
+          x-encrypted-param 即下载参数 encrypt_query_param；
+        - image → image_item{media, mid_size=密文长度}；
+          file → file_item{media, file_name, len=明文长度}；
+          video → video_item{media, video_size=密文长度}；
+          media.aes_key = 原始 16 字节密钥的 base64，encrypt_type=1。
+        服务器 5xx/网络错误重试最多 3 次，4xx 立即失败。
+        """
+        if not self.client.token:
+            raise IlinkApiError("尚未扫码登录（无 bot_token），无法发送")
+        p = Path(path)
+        plaintext = p.read_bytes()
+        rawsize = len(plaintext)
+        if rawsize <= 0:
+            raise IlinkApiError(f"文件为空，无法发送：{p}")
+        mime = (mime or mimetypes.guess_type(p.name)[0]
+                or "application/octet-stream")
+        if mime.startswith("image/"):
+            media_type = 1
+        elif mime.startswith("video/"):
+            media_type = 2
+        else:
+            media_type = 3
+        filekey = os.urandom(16).hex()
+        aeskey = os.urandom(16)
+        rawfilemd5 = hashlib.md5(plaintext).hexdigest()
+        resp = await self.client.get_upload_url(
+            filekey=filekey, media_type=media_type, to_user_id=to,
+            rawsize=rawsize, rawfilemd5=rawfilemd5,
+            filesize=_pkcs7_padded_size(rawsize), aeskey_hex=aeskey.hex())
+        upload_full_url = str(resp.get("upload_full_url") or "").strip()
+        upload_param = str(resp.get("upload_param") or "").strip()
+        if not upload_full_url and not upload_param:
+            raise IlinkApiError(
+                f"getuploadurl 未返回上传地址（响应: {str(resp)[:200]}）")
+        if upload_full_url:
+            cdn_upload_url = upload_full_url
+        else:
+            from urllib.parse import quote
+            cdn_upload_url = (
+                f"{self.client.cdn_base_url}/upload"
+                f"?encrypted_query_param={quote(upload_param, safe='')}"
+                f"&filekey={quote(filekey, safe='')}")
+        ciphertext = _aes_ecb_encrypt(plaintext, aeskey)
+        download_param = await self._upload_to_cdn(cdn_upload_url, ciphertext)
+        media = {"encrypt_query_param": download_param,
+                 "aes_key": base64.b64encode(aeskey).decode("ascii"),
+                 "encrypt_type": 1}
+        if media_type == 1:
+            item = {"type": ITEM_IMAGE,
+                    "image_item": {"media": media, "mid_size": len(ciphertext)}}
+        elif media_type == 2:
+            item = {"type": ITEM_VIDEO,
+                    "video_item": {"media": media, "video_size": len(ciphertext)}}
+        else:
+            item = {"type": ITEM_FILE,
+                    "file_item": {"media": media,
+                                  "file_name": filename or p.name,
+                                  "len": str(rawsize)}}
+        await self.client.send_media_item(
+            to=to, item=item, context_token=self._context_tokens.get(to, ""))
+
+    async def _upload_to_cdn(self, url: str, ciphertext: bytes,
+                             max_attempts: int = 3) -> str:
+        """POST 密文到微信 CDN，返回响应头 x-encrypted-param（下载参数）。
+
+        4xx 客户端错误立即失败；5xx/网络错误重试至 max_attempts 次。
+        """
+        last_exc: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                r = await self.client._http.post(
+                    url, content=ciphertext,
+                    headers={"Content-Type": "application/octet-stream"},
+                    timeout=config.WECHAT_ILINK_API_TIMEOUT_MS / 1000 + 10)
+                status = getattr(r, "status_code", 200)
+                err_hint = ""
+                try:
+                    err_hint = r.headers.get("x-error-message") or ""
+                except Exception:  # noqa: BLE001
+                    pass
+                if 400 <= status < 500:
+                    raise IlinkApiError(
+                        f"CDN 上传客户端错误 {status}: {err_hint or '（无详细信息）'}")
+                if status != 200:
+                    raise IlinkApiError(f"CDN 上传服务端错误 {status}: {err_hint}")
+                download_param = r.headers.get("x-encrypted-param")
+                if not download_param:
+                    raise IlinkApiError("CDN 上传响应缺少 x-encrypted-param 头")
+                return download_param
+            except IlinkApiError as exc:
+                if "客户端错误" in str(exc):
+                    raise  # 4xx 不重试
+                last_exc = exc
+                if attempt < max_attempts:
+                    await asyncio.sleep(min(2 ** (attempt - 1), 5))
+        raise last_exc or IlinkApiError("CDN 上传失败（未知原因）")
 
     def extra_status(self) -> dict:
         return {

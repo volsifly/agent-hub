@@ -35,6 +35,8 @@ OpenClaw 网关的插件安装器；而插件**本体**自带完整 MIT 协议�
 import asyncio
 import json
 import mimetypes
+import os
+import tempfile
 import shutil
 from pathlib import Path
 from typing import Any, Callable, Awaitable
@@ -79,6 +81,11 @@ class WechatTransport:
 
     async def send_image(self, to: str, path: str, filename: str = "") -> None:
         raise NotImplementedError
+
+    async def send_file(self, to: str, path: str, filename: str = "",
+                        mime: str = "") -> None:
+        """未实现文件发送的接入层应显式报错，避免把文本当作文件送达。"""
+        raise NotImplementedError("当前微信接入层不支持文件发送")
 
     def on_inbound(self, payload: dict) -> None:
         """入站消息钩子：连接型 transport 可在此记录 context_token 等协议态。"""
@@ -136,6 +143,13 @@ class WebhookTransport(WechatTransport):
     async def send_image(self, to: str, path: str, filename: str = "") -> None:
         await self._post({"to": to, "msgtype": "image",
                           "image": {"path": path, "filename": filename or Path(path).name}})
+
+    async def send_file(self, to: str, path: str, filename: str = "",
+                        mime: str = "") -> None:
+        await self._post({"to": to, "msgtype": "file",
+                          "file": {"path": path,
+                                   "filename": filename or Path(path).name,
+                                   "mime": mime}})
 
 
 class OpenclawCliTransport(WechatTransport):
@@ -273,6 +287,40 @@ class WechatChannel:
         self.connected = False
         self.last_error = ""
 
+    def _save_reply_binding(self, binding: dict) -> None:
+        """仅保存 ilink 最近入站的接收方和上下文，文件权限 0600。"""
+        if config.WECHAT_TRANSPORT != "ilink" or not binding.get("to") or not binding.get("context_token"):
+            return
+        try:
+            base = Path(config.WECHAT_ILINK_STATE_DIR)
+            base.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".reply-binding-", dir=base)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump({"to": binding["to"], "context_token": binding["context_token"]}, f)
+                os.replace(tmp, base / "reply-binding.json")
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        except OSError as exc:
+            _log(f"回复目标保存失败：{type(exc).__name__}: {exc}")
+
+    def _restore_reply_binding(self) -> None:
+        if config.WECHAT_TRANSPORT != "ilink" or not self._transport:
+            return
+        try:
+            data = json.loads((Path(config.WECHAT_ILINK_STATE_DIR) / "reply-binding.json").read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("to"), str) or not isinstance(data.get("context_token"), str) or not data["to"] or not data["context_token"]:
+                raise ValueError("回复目标不完整")
+            self._bindings[SESSION_ID] = data
+            self._last_message_id[SESSION_ID] = db.get_max_message_id(SESSION_ID)
+            self._transport.on_inbound({"from": data["to"], "context_token": data["context_token"]})
+            _log("已恢复微信回复目标；历史消息不重发")
+        except FileNotFoundError:
+            _log("尚无微信回复目标；请从微信发送一条消息建立绑定")
+        except (ValueError, OSError, TypeError) as exc:
+            _log(f"微信回复目标恢复失败：{type(exc).__name__}；请从微信重新发消息")
+
     # ---- 生命周期 ----
 
     async def start(self) -> None:
@@ -294,6 +342,7 @@ class WechatChannel:
             return
         await task_queue.start()  # 幂等
         await self._transport.start(on_message=self.ingest_message)
+        self._restore_reply_binding()
         self._http = httpx.AsyncClient(timeout=15, trust_env=False)
         self._tasks.append(asyncio.create_task(self._outbound_loop(), name="wechat-outbound"))
         # ilink 的 connected 表示「已扫码登录并建立长轮询」；通道刚启动但仍在
@@ -438,6 +487,7 @@ class WechatChannel:
             "context_token": payload.get("context_token") or "",
         }
         self._last_message_id.setdefault(session_id, db.get_max_message_id(session_id))
+        self._save_reply_binding(self._bindings[session_id])
         if self._transport is not None:
             self._transport.on_inbound(payload)
         _log(f"入站消息 source={source} session={session_id} "
@@ -480,7 +530,22 @@ class WechatChannel:
                     sent = max(sent, row["id"])  # 静默回复不推送，但推进水位
                     continue
                 try:
+                    # 先发正文，避免媒体接口失败或超时阻断文本。
                     await self._transport.send_text(binding.get("to", ""), text)
+                    atts = [a for a in db.attachments_for_message(row["id"])
+                            if a.get("direction") == "outbound"]
+                    for att in atts:
+                        try:
+                            await self._transport.send_file(
+                                binding.get("to", ""), att["local_path"],
+                                att.get("orig_name") or "", att.get("mime") or "")
+                        except Exception as att_exc:
+                            _log(f"附件下发失败 session={session_id} {att.get('orig_name')}: {type(att_exc).__name__}: {att_exc}")
+                            notice = f"附件 {att.get('orig_name')} 发送失败，请在 Web 页面下载。"
+                            try:
+                                await self._transport.send_text(binding.get("to", ""), notice)
+                            except Exception as notice_exc:
+                                _log(f"附件失败提示发送失败 session={session_id}: {type(notice_exc).__name__}: {notice_exc}")
                     sent = max(sent, row["id"])
                 except Exception as exc:  # noqa: BLE001  单条失败下轮重试，不丢
                     _log(f"回复推送失败 session={session_id} id={row['id']}: {exc}")

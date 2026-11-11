@@ -7,7 +7,7 @@
 """
 import re
 
-from . import cli_agents, config, db, events, orchestrator
+from . import cli_agents, cli_breaker, config, db, events, io_layers, orchestrator
 
 # @前缀直连路由：@opcnode（= opencode，经 ACP 接入）/ @opencode 别名同义
 _PREFIX_RE = re.compile(r"^@(opcnode|opencode|codex|claude|codebuddy|mock)\b\s*(.*)",
@@ -67,10 +67,32 @@ def _no_llm_hint(content: str) -> str:
         "我还不能理解自然语言并自动选择 agent。\n\n"
         "请用 **@前缀** 直接指定执行者，例如：\n"
         "- `@codex 写一个快速排序并用示例验证`\n"
-        "- `@claude 分析一下当前目录结构，写个 README`\n"
         "- `@codebuddy 在 workspace 里创建一个输出当前时间的脚本并运行`\n\n"
         "配置好 LLM 后，直接说需求（不加前缀）即可由我自动调度。"
     )
+
+
+def _bind_reply_attachments(session_id: str, task_id: str | None,
+                            reply_id: int) -> None:
+    """回复落库后，把调度员 attach_file 挂上的出站附件回填到该回复。
+
+    - 有 task_id（用户消息/任务完成事件）：附件行已带 task_id，直接按它回填；
+    - 无 task_id（邮件/系统/外部事件，事件总线串行处理）：从暂存区 pop 按 token 回填。
+    best-effort：任何异常只记日志，不影响回复链路。
+    """
+    try:
+        if task_id:
+            db.bind_attachments_to_message(task_id, reply_id)
+        staged = io_layers.pop_pending_outbound(session_id)
+        if staged:
+            db.bind_attachments_to_message(None, reply_id,
+                                           tokens=[a.token for a in staged])
+            if task_id:
+                print(f"[pipeline] 回复 #{reply_id} 额外挂载暂存附件 "
+                      f"{[a.orig_name for a in staged]}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[pipeline] 回复附件绑定失败（忽略，附件仍可用 /files/<token> 访问）: "
+              f"{type(exc).__name__}: {exc}", flush=True)
 
 
 async def handle_user_message(session_id: str, content: str,
@@ -86,6 +108,23 @@ async def handle_user_message(session_id: str, content: str,
     channel：入站渠道（web/dingtalk/wechat/…），由适配层经 tasks.channel 显式传入。
     共享会话下 session_id 不再能区分来源，user 与 assistant 消息都靠它标识与路由。
     """
+    # 0. 停止指令（目标 C）：不经 LLM，直接中断本会话全部在途任务与自动重试链
+    if content.strip().lower() in config.STOP_COMMANDS:
+        from . import task_queue
+        channel = (channel or "").strip() or db.channel_of_session(session_id)
+        message_id = db.insert_message(session_id, "user", None, content, channel=channel)
+        summary = task_queue.stop_session_tasks(session_id)
+        if summary["stopped_tasks"] or summary["stopped_runs"]:
+            reply_text = (f"🛑 已停止：取消任务 {len(summary['stopped_tasks'])} 个、"
+                          f"CLI 执行 {len(summary['stopped_runs'])} 个，"
+                          f"在途的重试链与排队执行已全部中断，之后不会再有这些任务的汇报。")
+        else:
+            reply_text = "当前没有在途任务，无需停止。"
+        reply_id = db.insert_message(session_id, "assistant", "dispatcher",
+                                     reply_text, channel=channel)
+        print(f"[pipeline] 停止指令已执行 session={session_id}: {summary}", flush=True)
+        return message_id, reply_id
+
     # 1. 用户消息先落库（带渠道标识）；附件绑定到该消息
     channel = (channel or "").strip() or db.channel_of_session(session_id)
     message_id = db.insert_message(session_id, "user", None, content, channel=channel)
@@ -117,11 +156,15 @@ async def handle_user_message(session_id: str, content: str,
         agent_name = match.group(1).lower()
         agent_name = _PREFIX_ALIAS.get(agent_name, agent_name)
         task = match.group(2).strip() or content.strip()
-        spec = config.get_agent_specs()[agent_name]
-        await cli_agents.schedule_cli_agent(
-            agent_name, task, session_id, message_id, emit=emit, task_id=task_id,
-        )
-        reply_text = _compose_accepted_reply(spec["label"], task)
+        try:
+            config.require_agent_enabled(agent_name)
+            spec = config.get_agent_specs()[agent_name]
+            await cli_agents.schedule_cli_agent(
+                agent_name, task, session_id, message_id, emit=emit, task_id=task_id,
+            )
+            reply_text = _compose_accepted_reply(spec["label"], task)
+        except ValueError as exc:
+            reply_text = str(exc)
         producer = "dispatcher"
     elif config.llm_configured():
         event_text = (f"[输入事件: 用户消息 | 渠道: {channel}]\n"
@@ -141,6 +184,7 @@ async def handle_user_message(session_id: str, content: str,
     # 3. 回执（输出事件）落库：与用户消息同渠道，供出站按渠道精确投递
     reply_id = db.insert_message(session_id, "assistant", producer, reply_text,
                                  channel=channel)
+    _bind_reply_attachments(session_id, task_id, reply_id)
     runs = db.get_runs_for_message(message_id)
     await emit("final", {
         "message_id": reply_id,
@@ -234,8 +278,11 @@ async def handle_external_event(event: events.Event) -> None:
                 if reply_text.strip().startswith(_SILENT_MARK):
                     print(f"[pipeline] 调度员判定外部事件 {name} 静默，不推送", flush=True)
                     return
-                db.insert_message(event.session_id, "assistant", "dispatcher", reply_text,
-                                  channel=_event_channel(event))
+                reply_id = db.insert_message(event.session_id, "assistant",
+                                             "dispatcher", reply_text,
+                                             channel=_event_channel(event))
+                _bind_reply_attachments(event.session_id,
+                                        p.get("task_id") or None, reply_id)
                 print(f"[pipeline] 外部事件 {name} 的调度员回复已落库 session={event.session_id}",
                       flush=True)
                 return
@@ -264,9 +311,29 @@ async def handle_event(event: events.Event) -> None:
         except Exception as exc:  # noqa: BLE001  落账失败不阻断汇报
             print(f"[pipeline] 完成事件落账失败（忽略）: "
                   f"{type(exc).__name__}: {exc}", flush=True)
+        # 目标 C/A：用户已停止的任务 → hook 只收账，不再有汇报输出
+        task_id = str(event.payload.get("task_id") or "")
+        if cli_breaker.is_stopped(task_id):
+            print(f"[pipeline] task={task_id[:8] or '?'} 已被用户停止，"
+                  f"跳过汇报与自动改派", flush=True)
+            return
+        # 熔断触发（连续 0 秒失败 ≥ 阈值）：不再交调度员自动改派（防止无限轮转），
+        # 直接程序化向用户汇报熔断与退避；退避期满恢复后调度员才可再次派发
+        blocked = cli_breaker.blocked_reason(task_id)
+        if blocked and event.payload.get("status") in ("failed", "timeout"):
+            notice = (f"🛑 已熔断，原因：CLI 层启动失败。{blocked}。\n\n"
+                      f"已停止自动改派（不再无人值守地换 agent 轮转）。"
+                      f"请检查 CLI 环境（session/thread 锁、账号、网络）后"
+                      f"重新下发任务；期间你也可以说\"停\"随时中断。")
+            db.insert_message(event.session_id, "assistant", "dispatcher", notice,
+                              channel=_event_channel(event))
+            print(f"[pipeline] task={task_id[:8]} 触发熔断，已程序化汇报"
+                  f"（不经调度员，避免自动改派）", flush=True)
+            return
         if config.llm_configured():
             reply_text = await orchestrator.run_event_dispatcher(
                 event.session_id, None, event.describe(), _default_emit,
+                task_id=(p.get("task_id") or None),
             )
             print(f"[pipeline] 调度员产出 {len(reply_text)} 字符: {reply_text[:60]!r}", flush=True)
             producer = "dispatcher"
@@ -289,7 +356,9 @@ async def handle_event(event: events.Event) -> None:
     if not reply_text or reply_text.strip().startswith(_SILENT_MARK):
         print("[pipeline] 调度员判定静默，不落库", flush=True)
         return  # 调度员判断无需回复用户
-    db.insert_message(event.session_id, "assistant", producer, reply_text,
-                      channel=_event_channel(event))
+    reply_id = db.insert_message(event.session_id, "assistant", producer, reply_text,
+                                 channel=_event_channel(event))
+    _bind_reply_attachments(event.session_id,
+                            event.payload.get("task_id") or None, reply_id)
     print(f"[pipeline] 汇报消息已落库 session={event.session_id} "
           f"channel={_event_channel(event)}", flush=True)

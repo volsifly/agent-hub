@@ -26,7 +26,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import agent_sessions, config, db
+from . import agent_sessions, cli_breaker, config, db
 
 _emit_fn = None  # 类型：(event: str, payload: dict) -> None
 
@@ -212,6 +212,54 @@ def compose_prompt(task: str) -> str:
 # ---------- 派发解耦：独立会话提交 + hook 回调 ----------
 
 
+def _diagnose_fast_failure(row: dict, status: str, exit_code,
+                           duration_ms: int) -> str:
+    """0 秒退出 / exit=None 时的失败诊断（目标 D）：
+
+    把 CLI 的 stdout/stderr 原始尾部（log 文件）与完整启动参数追加进执行记录，
+    便于定位"启动阶段就挂"类故障（如 codex thread-store conflict、空 session id）。
+    非快速失败返回空串；读不到日志/参数时给出明确占位说明，绝不抛异常。
+    """
+    try:
+        if not cli_breaker.is_fast_failure(status, exit_code, duration_ms):
+            return ""
+        parts = [f"\n[启动失败诊断 status={status} exit={exit_code} "
+                 f"duration={duration_ms}ms]"]
+        meta_path = config.TASK_RUNS_DIR / f"{row['id']}.meta.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                argv = meta.get("argv") or []
+                if argv:
+                    parts.append("启动命令: " + " ".join(str(a) for a in argv))
+                sess = (meta.get("payload") or {}).get("cli_session_id")
+                if sess:
+                    parts.append(f"cli_session_id={sess} "
+                                 f"session_reused={(meta.get('payload') or {}).get('session_reused')}")
+            except Exception as exc:  # noqa: BLE001
+                parts.append(f"meta.json 解析失败: {exc}")
+        else:
+            parts.append("meta.json 不存在（run 文件已被清理？）")
+        log_path = row.get("log_path")
+        tail = ""
+        if log_path and Path(log_path).exists():
+            try:
+                raw = Path(log_path).read_text(encoding="utf-8", errors="replace")
+                tail = raw[-4000:] if len(raw) > 4000 else raw
+            except OSError as exc:
+                tail = f"（日志读取失败: {exc}）"
+        else:
+            tail = f"（日志文件不存在: {log_path}——CLI 可能在写日志前就已退出）"
+        parts.append("stderr/stdout 尾部:\n" + (tail.strip() or "（日志为空——"
+                     "进程未产出任何输出即退出）"))
+        print(f"[cli-agents] run#{row['id']} 快速失败，已写入诊断"
+              f"（{len(tail)} 字节日志尾部）", flush=True)
+        return "\n".join(parts) + "\n"
+    except Exception as exc:  # noqa: BLE001
+        print(f"[cli-agents] 快速失败诊断生成异常（忽略）: {exc}", flush=True)
+        return ""
+
+
 def _prepare_run_files(run_id: int, argv: list[str], workdir: Path, prompt: str,
                        use_stdin: bool):
     """生成一次派发的运行产物：prompt 文件、log 文件、meta.json。
@@ -276,8 +324,22 @@ def _promote_next_queued(cli_session_id: str) -> int | None:
     if not rows:
         return None
     row = rows[0]
+    if not config.agent_enabled(row["agent_name"]):
+        db.finish_run(row["id"], "failed", None, f"agent {row['agent_name']} 已停用", 0, "")
+        return _promote_next_queued(cli_session_id)
     meta_path = config.TASK_RUNS_DIR / f"{row['id']}.meta.json"
     if not meta_path.exists():
+        return None
+    # 用户已停止该任务（目标 C）：排队 run 不再拉起，直接置 canceled
+    try:
+        queued_task_id = str((json.loads(meta_path.read_text(encoding="utf-8"))
+                              .get("payload") or {}).get("task_id") or "")
+    except Exception:  # noqa: BLE001
+        queued_task_id = ""
+    if queued_task_id and cli_breaker.is_stopped(queued_task_id):
+        db.finish_run(row["id"], "canceled", None, "用户已停止", 0, "")
+        print(f"[cli-agents] queue：task={queued_task_id[:8]} 已被用户停止，"
+              f"排队 run#{row['id']} 取消，不再拉起", flush=True)
         return None
     db.update_run_status(row["id"], "running")
     pid = _submit_detached(row["id"], meta_path)
@@ -384,16 +446,41 @@ def finalize_run_from_event(payload: dict) -> dict | None:
     row = db.get_run(run_id)
     if not row:
         return None
+    task_id = str(payload.get("task_id") or "")
     status = payload.get("status") or "failed"
     output = payload.get("output") or ""
+    duration_ms = int(payload.get("duration_ms") or 0)
+
+    # 用户已停止该任务：只置 canceled 收账，不拉起排队、不触发后续汇报
+    if cli_breaker.is_stopped(task_id):
+        if row["status"] in ("running", "queued"):
+            db.finish_run(run_id, "canceled", payload.get("exit_code"),
+                          "用户已停止", duration_ms, output[-2000:])
+        print(f"[cli-agents] task={task_id[:8] or '?'} 已被用户停止，"
+              f"run#{run_id} 静默收账（canceled），不再汇报", flush=True)
+        return {"run_id": run_id, "status": "canceled", "stopped": True}
+
+    # 0 秒失败诊断（目标 D）：原始 stderr/stdout 尾部 + 启动参数写进执行记录
+    # 仅对尚未收账的 run 生效：重复 hook 不重复诊断、不重复累计熔断计数
+    if row["status"] not in ("running", "queued"):
+        return {"run_id": run_id, "status": row["status"], "already_finalized": True}
+    diag = _diagnose_fast_failure(row, status, payload.get("exit_code"), duration_ms)
+
     _finalize_run(run_id, status, payload.get("exit_code"),
                   payload.get("error"),
-                  int(payload.get("duration_ms") or 0), output,
+                  duration_ms, output + diag,
                   payload=payload)
 
+    # 熔断计数（目标 A）：快速失败累计到阈值 → 退避期内拒绝自动改派
+    cli_breaker.note_run_finished(task_id, status, payload.get("exit_code"),
+                                  duration_ms, agent=row["agent_name"],
+                                  cli_session_id=row.get("cli_session_id"))
+
     # resume 降级：CLI 不支持 resume / session 失效 → 关闭旧 session，新建重跑一次
+    # （熔断/退避/停止期间不自动重跑，避免无限降级循环）
     if row.get("session_reused") and status == "failed" and \
-            agent_sessions.looks_like_resume_failure(output):
+            agent_sessions.looks_like_resume_failure(output) and \
+            not cli_breaker.blocked_reason(task_id):
         print(f"[cli-agents] resume 疑似不被支持（agent={row['agent_name']}），"
               f"降级新建重跑 run#{run_id}", flush=True)
         try:
@@ -440,16 +527,36 @@ async def run_cli_agent(agent_name: str, task: str,
       （置 canceled），再立即提交本次执行。
     resume 不被 CLI 支持时的降级新建重跑移到 finalize_run_from_event（hook 回来后）。
     """
+    config.require_agent_enabled(agent_name)
+    # 熔断/退避/停止期间拒绝发起（目标 A/C）：不换 agent 轮转、不无人值守重试
+    blocked = cli_breaker.blocked_reason(task_id)
+    if blocked:
+        raise cli_breaker.CircuitOpenError(blocked)
     spec = config.get_agent_specs()[agent_name]
     # 智能挑选工作目录（显式 > 任务关键词命中项目根 > 会话目录 > agent scratch，
     # 绝不默认 /tmp），解析结果随 run 落库与日志
     workdir = resolve_cwd(agent_name, task, session_id, explicit=workdir_override)
     workdir.mkdir(parents=True, exist_ok=True)
 
+    # 派发前自愈（目标 B）：清僵尸 running（pid 已死才动，不误杀活进程）
     resolved = agent_sessions.resolve_session(
         agent_name, task, task_id=task_id, project_path=str(workdir),
         explicit_key=session_key or "", force_new=force_new_session,
     )
+    heal_note = cli_breaker.preflight_heal(agent_name, resolved.get("cli_session_id"))
+    if heal_note:
+        print(f"[cli-agents] 派发前自愈 agent={agent_name}: {heal_note}", flush=True)
+    # 该 cli_session 近期快速失败（疑似 thread/session 锁死）→ 关闭旧 session，
+    # 强制全新 session，而不是 resume 复用（避免重蹈 codex active-writer 冲突）
+    if resolved["reused"] and \
+            cli_breaker.session_suspect(agent_name, resolved.get("cli_session_id")):
+        print(f"[cli-agents] 派发前自愈：cli_session={resolved['cli_session_id']} "
+              f"近期快速失败，关闭并强制新建 session", flush=True)
+        agent_sessions.mark_resume_failed(resolved)
+        resolved = agent_sessions.resolve_session(
+            agent_name, task, task_id=task_id, project_path=str(workdir),
+            explicit_key=session_key or "", force_new=True,
+        )
     reused = resolved["reused"]
     cli_session_id = resolved["cli_session_id"]
     # 新建且 CLI 支持 --session-id：预生成固定 id，复用与落库都确定无疑
@@ -624,6 +731,7 @@ async def schedule_cli_agent(agent_name: str, task: str, session_id: str,
 
     from . import events
 
+    config.require_agent_enabled(agent_name)
     workdir_override = str(Path(cwd).resolve()) if cwd else None
 
     async def _bg():

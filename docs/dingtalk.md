@@ -85,3 +85,9 @@ Stream 模式不受影响。
    `http://<host>:8058/api/dingtalk/callback`，消息类型勾选"文本"。
 3. 单聊回复无需额外权限；群聊推送到未发消息的群需要该群先 @ 过机器人（官方限制，
    群会话建立后 openConversationId 才会随消息带来并被适配层记住）。
+
+## 渠道配置与兼容
+
+管理页「渠道」中的钉钉卡片可进入配置；也可在「设置」页编辑。可编辑字段为 `enabled`、`app_key`、`app_secret`、`robot_code`。保存时同时写入 `data/settings.json` 的 `channels.dingtalk` 和兼容用的旧 `dingtalk` 段；敏感字段留空保留原值，读取接口不返回 `app_secret` 明文。旧格式仍可读取，两个段同名字段冲突时 `channels.dingtalk` 优先。
+
+生效优先级为已保存设置 > 进程环境变量 > `.env` > 代码默认值；其中仅上述四项支持设置文件，其他 `DINGTALK_*` 参数仍由环境变量或默认值提供。配置保存后既有逻辑会重连钉钉渠道。环境变量和设置文件不会因升级自动迁移或修改；首次保存钉钉配置后才写入新段。

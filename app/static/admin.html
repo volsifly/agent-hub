@@ -46,6 +46,9 @@ textarea { width:100%; min-height:320px; background:#0b1018; color:var(--fg);
 select,input { background:var(--card); color:var(--fg); border:1px solid var(--line);
                border-radius:5px; padding:4px 8px; }
 .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+.field { display:flex; flex-direction:column; gap:4px; margin-bottom:10px; flex:1; min-width:180px; }
+.field label { font-size:12px; color:var(--dim); }
+.field input, .field select { width:100%; }
 .dim { color:var(--dim); font-size:12px; }
 .toast { position:fixed; right:20px; bottom:20px; background:var(--card);
          border:1px solid var(--acc); padding:10px 16px; border-radius:8px;
@@ -55,9 +58,12 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
 </head>
 <body>
 <header>
-  <h1>小满管理页面</h1>
+  <h1>小满管理与设置</h1>
+  <button class="act" onclick="if (window.parent !== window) window.parent.switchView('qa'); else location.href='/'">返回对话</button>
   <nav id="nav">
     <button data-tab="overview" class="active">概览</button>
+    <button data-tab="agents">Agent 管理</button>
+    <button data-tab="settings">设置</button>
     <button data-tab="tasks">任务</button>
     <button data-tab="logs">运行日志</button>
     <button data-tab="skills">Skills</button>
@@ -68,6 +74,53 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
 </header>
 <main>
   <section id="tab-overview"></section>
+  <section id="tab-agents" class="hidden"><div class="card">
+    <div class="row"><b>CLI Agent 管理</b><button class="act" onclick="loadAgents()">刷新状态</button></div>
+    <p class="dim">实时检查可执行文件；不检测登录、额度或模型服务。停用后新任务和排队任务不会启动，已运行任务不受影响。</p>
+    <div id="agents-table"></div></div></section>
+  <section id="tab-settings" class="hidden">
+    <div class="card">
+      <div class="row"><b>大模型（调度 LLM）</b>
+        <button class="act" onclick="testLlm()">测试 LLM 连通</button>
+        <span class="dim" id="llm-test-result"></span></div>
+      <p class="dim">api_key 与 model 都填写后自动启用调度，否则退化为 @前缀直连路由。</p>
+      <div class="row">
+        <div class="field"><label>provider — openai_compatible 覆盖 OpenAI 兼容端点等</label>
+          <select id="llm.provider">
+            <option value="openai_compatible">openai_compatible（OpenAI 兼容端点）</option>
+            <option value="deepseek">deepseek（DeepSeek 官方）</option>
+            <option value="dashscope">dashscope（阿里百炼）</option>
+          </select></div>
+        <div class="field"><label>model（必填）</label>
+          <input id="llm.model" placeholder="deepseek-chat"></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>api_key <span id="llm.api_key.set"></span></label>
+          <input type="password" id="llm.api_key" placeholder="已保存时显示 ****，留空保持不变"
+                 autocomplete="new-password"></div>
+        <div class="field"><label>base_url — openai_compatible 时必填；deepseek/dashscope 可留空</label>
+          <input id="llm.base_url" placeholder="https://api.deepseek.com"></div>
+        <div class="field"><label>temperature（0 ~ 2，留空用默认）</label>
+          <input type="number" id="llm.temperature" step="0.1" min="0" max="2"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row"><b>调度行为</b><span class="dim">保存后即时生效</span></div>
+      <div class="row">
+        <div class="field"><label>CLI 超时（秒，≥1）</label>
+          <input type="number" id="behavior.cli_timeout_seconds" min="1" step="1"></div>
+        <div class="field"><label>上下文条数（≥1）</label>
+          <input type="number" id="behavior.context_message_limit" min="1" step="1"></div>
+        <div class="field"><label>Agent 摸底间隔（小时，≥0.5）</label>
+          <input type="number" id="behavior.agent_profile_survey_hours" min="0.5" step="0.5"></div>
+      </div>
+    </div>
+    <div class="row">
+      <button class="act" onclick="saveSettings()">保存设置</button>
+      <span class="dim" id="save-hint"></span>
+      <span class="dim">配置保存到 data/settings.json 并即时生效</span>
+    </div>
+  </section>
 
   <section id="tab-tasks" class="hidden">
     <div class="card">
@@ -158,8 +211,25 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
       </div>
     </div>
     <div class="card">
-      <div class="row"><b>钉钉渠道（对照）</b><span id="dt-status"></span></div>
+      <div class="row"><b>钉钉渠道</b><span id="dt-status"></span>
+        <span class="dim">app_key / app_secret / robot_code 三项齐全且开关打开时通道自动启用（Stream 模式）；保存后自动重连通道。</span></div>
       <div class="grid" id="dt-info"></div>
+      <label class="row" style="margin-top:8px"><input type="checkbox" id="dingtalk.enabled"
+             style="width:auto"> 启用钉钉通道</label>
+      <div class="row">
+        <div class="field"><label>app_key</label>
+          <input id="dingtalk.app_key"></div>
+        <div class="field"><label>robot_code</label>
+          <input id="dingtalk.robot_code"></div>
+        <div class="field"><label>app_secret <span id="dingtalk.app_secret.set"></span></label>
+          <input type="password" id="dingtalk.app_secret" placeholder="已保存时显示 ****，留空保持不变"
+                 autocomplete="new-password"></div>
+      </div>
+      <div class="row">
+        <button class="act" onclick="saveDingtalk()">保存钉钉配置</button>
+        <button class="act" onclick="testDingtalk()">测试钉钉连接</button>
+        <span class="dim" id="dt-test-result"></span>
+      </div>
     </div>
   </section>
 </main>
@@ -171,7 +241,10 @@ const esc = s => (s ?? "").toString().replace(/[&<>"]/g,
 function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display = "block";
   clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 3500); }
 async function api(path, opts) {
-  const r = await fetch("/admin/api/" + path, opts);
+  const url = new URL("/admin/api/" + path, location.origin);
+  const token = new URLSearchParams(location.search).get("token");
+  if (token) url.searchParams.set("token", token);
+  const r = await fetch(url, opts);
   if (!r.ok) { const e = await r.json().catch(() => ({detail: r.statusText}));
     throw new Error(e.detail || r.statusText); }
   return r.json();
@@ -187,8 +260,105 @@ document.querySelectorAll("#nav button").forEach(b => b.onclick = () => {
   $("tab-" + b.dataset.tab).classList.remove("hidden");
   ({overview: loadOverview, tasks: () => { loadTasks(); loadRuns(); },
     logs: loadLogs, skills: loadSkills, memory: loadMemory,
-    channels: loadChannels})[b.dataset.tab]();
+    channels: loadChannels, agents: loadAgents, settings: loadSettings})[b.dataset.tab]();
 });
+
+// ---- 设置（原生表单，替代原 iframe 嵌入的旧设置页） ----
+async function fetchSettings() {
+  const r = await fetch("/api/settings");
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return (await r.json()).settings;
+}
+function applySettings(s, sections) {
+  const set = (id, v) => { const el = $(id);
+    if (!el || v === null) return;
+    if (el.type === "checkbox") el.checked = !!v; else el.value = v ?? ""; };
+  for (const sec of (sections || ["llm", "dingtalk", "behavior"])) {
+    const bucket = s[sec] || {};
+    for (const [k, v] of Object.entries(bucket)) set(`${sec}.${k}`, v);
+    const secretKey = sec === "llm" ? "api_key" : "app_secret";
+    const hint = $(`${sec}.${secretKey}.set`);
+    if (hint) hint.textContent = bucket[`${secretKey}_set`]
+      ? "（已保存，留空保持不变）" : "（未配置）";
+  }
+}
+async function loadSettings() {
+  try { applySettings(await fetchSettings()); }
+  catch (e) { toast("设置加载失败：" + e.message); }
+}
+async function postSettings(payload) {
+  const r = await fetch("/api/settings", {method: "POST",
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)});
+  const d = await r.json();
+  if (!r.ok) {
+    const errs = Object.entries(d.errors || {}).map(([k, m]) => `${k}: ${m}`).join("；");
+    throw new Error(errs || d.error || `HTTP ${r.status}`);
+  }
+  return d;
+}
+async function saveSettings() {
+  const v = id => ($(id) ? $(id).value.trim() : "");
+  const payload = {
+    llm: { provider: v("llm.provider"), model: v("llm.model"),
+           api_key: $("llm.api_key").value, base_url: v("llm.base_url"),
+           temperature: v("llm.temperature") === "" ? null : parseFloat(v("llm.temperature")) },
+    behavior: {
+      cli_timeout_seconds: parseInt(v("behavior.cli_timeout_seconds") || "0", 10),
+      context_message_limit: parseInt(v("behavior.context_message_limit") || "0", 10),
+      agent_profile_survey_hours: parseFloat(v("behavior.agent_profile_survey_hours") || "0") },
+  };
+  $("save-hint").textContent = "保存中…";
+  try {
+    await postSettings(payload);
+    $("save-hint").textContent = "";
+    toast("已保存并即时生效");
+    loadSettings();
+  } catch (e) { $("save-hint").textContent = ""; toast("保存失败：" + e.message); }
+}
+async function saveDingtalk() {
+  const payload = { dingtalk: {
+    enabled: $("dingtalk.enabled").checked,
+    app_key: $("dingtalk.app_key").value.trim(),
+    app_secret: $("dingtalk.app_secret").value,
+    robot_code: $("dingtalk.robot_code").value.trim() } };
+  try {
+    await postSettings(payload);
+    toast("钉钉配置已保存，通道自动重连");
+    loadChannels();
+  } catch (e) { toast("保存失败：" + e.message); }
+}
+async function testEndpoint(url, body, el) {
+  el.textContent = "测试中…"; el.style.color = "";
+  try {
+    const r = await fetch(url, {method: "POST",
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const d = await r.json();
+    el.textContent = d.message || (d.ok ? "成功" : "失败");
+    el.style.color = d.ok ? "var(--ok)" : "var(--err)";
+  } catch (e) { el.textContent = "请求失败：" + e.message; el.style.color = "var(--err)"; }
+}
+function testLlm() {
+  testEndpoint("/api/settings/test/llm", {
+    base_url: $("llm.base_url").value.trim(),
+    api_key: $("llm.api_key").value.trim(),
+    model: $("llm.model").value.trim() }, $("llm-test-result"));
+}
+function testDingtalk() {
+  testEndpoint("/api/settings/test/dingtalk", {
+    app_key: $("dingtalk.app_key").value.trim(),
+    app_secret: $("dingtalk.app_secret").value.trim() }, $("dt-test-result"));
+}
+async function loadAgents() {
+  try {
+    const data = await api("agents");
+    $("agents-table").innerHTML = `<table><thead><tr><th>名称</th><th>类型</th><th>启用</th><th>实时状态</th><th>操作</th></tr></thead><tbody>${data.agents.map(a => `<tr><td>${esc(a.label)} (${esc(a.name)})</td><td>${esc(a.type)}</td><td>${a.enabled ? "已启用" : "已停用"}</td><td>${esc(a.health)}</td><td><button class="act" data-agent="${esc(a.name)}" data-enabled="${!a.enabled}">${a.enabled ? "停用" : "启用"}</button></td></tr>`).join("")}</tbody></table>`;
+    $("agents-table").querySelectorAll("button[data-agent]").forEach(b => b.onclick = async () => {
+      b.disabled = true;
+      try { await api("agents/" + encodeURIComponent(b.dataset.agent), {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({enabled:b.dataset.enabled === "true"})}); await loadAgents(); }
+      catch(e) { toast(e.message); b.disabled = false; }
+    });
+  } catch(e) { toast(e.message); }
+}
 
 // ---- 渠道（微信卡片 + 钉钉对照，状态全部来自后端真实检测） ----
 async function refreshWxQr() {
@@ -249,6 +419,8 @@ async function loadChannels() {
       kv("通道启用", dt.enabled ? "是（Stream 长连接）" : "否") +
       kv("绑定文件", dt.bindings_present ? "存在：" + esc(dt.bindings_file)
                                         : "不存在：" + esc(dt.bindings_file));
+    // 钉钉配置表单：同步当前已保存值（敏感字段掩码，留空保持不变）
+    fetchSettings().then(s => applySettings(s, ["dingtalk"])).catch(() => {});
   } catch (e) {
     $("wx-status").innerHTML = `<span class="badge failed">检测失败</span>`;
     toast("渠道状态检测失败：" + e.message);
@@ -444,7 +616,8 @@ function openModal(title, html) {
 }
 
 $("clock").textContent = new Date().toLocaleString("zh-CN");
-loadOverview();
+if (location.hash === "#settings") document.querySelector('[data-tab="settings"]').click();
+else loadOverview();
 </script>
 </body>
 </html>

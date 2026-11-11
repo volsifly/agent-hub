@@ -100,7 +100,6 @@
 <div id="top-float">
   <div id="agent-chips"></div>
   <span class="chip llm" id="llm-chip">LLM 检测中…</span>
-  <button class="mini" onclick="location.href='/settings'" title="配置大模型 / 钉钉 / 调度行为">设置</button>
   <button class="mini" onclick="location.href='/docs/event-api'" title="如何向小满推送事件（POST /api/events）">事件接口</button>
 </div>
 
@@ -114,7 +113,7 @@
 <div id="input-dock">
   <input type="file" id="file-input" multiple style="display:none" />
   <button id="upload-btn" title="上传附件（随消息一起派发）">📎</button>
-  <textarea id="input" rows="1" placeholder="说需求（LLM 已配置时自动调度），或 @codex / @claude / @codebuddy / @opcnode 直接派发…（Enter 发送 · Shift+Enter 换行）"></textarea>
+  <textarea id="input" rows="1" placeholder="说需求（LLM 已配置时自动调度），或 @codex / @codebuddy / @opcnode 直接派发…（Enter 发送 · Shift+Enter 换行）"></textarea>
   <button id="send">发送</button>
 </div>
 
@@ -185,7 +184,7 @@ function setRunStatus(el, status, durMs, exitCode) {
 async function loadAgents() {
   const r = await fetch("/api/agents"); const data = await r.json();
   agents = data.agents;
-  $("#agent-chips").innerHTML = agents.map(a => `<span class="chip on" title="${esc(a.description)}">${esc(a.label)}</span>`).join("");
+  $("#agent-chips").innerHTML = agents.map(a => `<span class="chip ${a.enabled ? 'on' : ''}" title="${esc(a.description)}">${esc(a.label)}${a.enabled ? '' : '（已停用）'}</span>`).join("");
   const chip = $("#llm-chip");
   chip.classList.toggle("on", data.llm_configured);
   chip.textContent = data.llm_configured ? `LLM: ${data.llm_model}` : "LLM 未配置（@前缀模式）";
@@ -418,7 +417,7 @@ function switchView(v) {
     $("#admin-frame").src = "/admin";  // 懒加载：不动问答页首屏速度
     adminLoaded = true;
   }
-  if (!admin) $("#input").focus();
+  if (!admin) { loadAgents(); $("#input").focus(); }
 }
 </script>
 </body>

@@ -121,6 +121,8 @@ async def run_survey() -> str:
     started = time.monotonic()
     sections = []
     for name in SURVEY_COMMANDS:
+        if not config.agent_enabled(name):
+            continue
         try:
             sections.append(await _survey_agent(name))
         except Exception as exc:  # noqa: BLE001

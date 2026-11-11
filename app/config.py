@@ -72,6 +72,20 @@ CHAT_VISION_TIMEOUT_SECONDS = float(os.getenv(
     "CHAT_VISION_TIMEOUT_SECONDS", os.getenv("VISION_TIMEOUT_SECONDS", "60")))
 
 
+# ---------- CLI 派发熔断器（阻止 0 秒失败 → 自动改派 → 无限轮转） ----------
+# 连续多少次"快速失败"（failed/timeout 且 exit=None 或耗时 ≤ 阈值）后熔断该任务
+CLI_FAST_FAIL_THRESHOLD = int(os.getenv("CLI_FAST_FAIL_THRESHOLD", "2"))
+# 快速失败的耗时阈值（毫秒）：0 秒级退出判据
+CLI_FAST_FAIL_MS = int(os.getenv("CLI_FAST_FAIL_MS", "3000"))
+# 熔断退避基数（秒）：第 n 次触发退避 base * 2^(n-1)，退避期内拒绝自动改派
+CLI_BREAKER_BACKOFF_SECONDS = float(os.getenv("CLI_BREAKER_BACKOFF_SECONDS", "30"))
+# session 快速失败后多久内视为可疑（派发前自愈：强制新建 session 不 resume）
+CLI_SESSION_HEAL_COOLDOWN_SECONDS = float(os.getenv("CLI_SESSION_HEAL_COOLDOWN_SECONDS", "600"))
+# 用户停止指令（精确匹配，忽略大小写）：中断该会话在途任务与自动重试链
+STOP_COMMANDS = {s.strip().lower() for s in os.getenv(
+    "AGENT_HUB_STOP_COMMANDS", "停,停止,停下,停下来,stop,取消,别做了,中断").split(",")
+    if s.strip()}
+
 # ---------- 独立视觉模型识图（已弃用：保留兼容，默认不启用，已非主链路） ----------
 # 历史方案：单独调用 VISION_MODEL 生成中文描述再注入上下文；现已由上方 CHAT_VISION_* 取代。
 # 以下配置仅为向后兼容保留（如独立测试 app/vision.py），主对话链路不再调用。
@@ -436,3 +450,16 @@ def get_agent_specs() -> dict:
     if MOCK_AGENT_ENABLED:
         specs["mock"] = MOCK_SPEC
     return specs
+
+
+# Agent switches default to enabled except Claude; settings.json may override them.
+AGENT_ENABLED: dict[str, bool] = {}
+
+def agent_enabled(name: str) -> bool:
+    return AGENT_ENABLED.get(name, name != "claude")
+
+def require_agent_enabled(name: str) -> None:
+    if name not in get_agent_specs():
+        raise ValueError(f"未知 agent：{name}")
+    if not agent_enabled(name):
+        raise ValueError(f"agent {name} 已停用")

@@ -14,6 +14,7 @@
 页面为单文件原生 HTML/JS/CSS（app/static/admin.html），无前端构建链。
 """
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -77,6 +78,36 @@ def _backup(path: Path) -> Path | None:
 async def admin_page(request: Request):
     _check_token(request)
     return FileResponse(_STATIC / "admin.html")
+
+
+@router.get("/api/agents")
+async def agent_list(request: Request):
+    _check_token(request)
+    agents = []
+    for name, spec in config.get_agent_specs().items():
+        executable = (config.OPENCODE_BIN or "opencode") if name == "opcnode" else spec["argv"][0]
+        found = shutil.which(executable) is not None
+        agents.append({"name": name, "label": spec["label"],
+                       "type": "ACP" if name == "opcnode" else "CLI",
+                       "enabled": config.agent_enabled(name), "available": found,
+                       "health": "命令可执行，登录状态未检测" if found else "未找到可执行命令"})
+    return {"agents": agents}
+
+
+@router.put("/api/agents/{name}")
+async def agent_update(name: str, request: Request):
+    _check_token(request)
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON")
+    if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+        raise HTTPException(status_code=400, detail="enabled 必须是布尔值")
+    from . import settings
+    errors = settings.save({"agents": {name: payload["enabled"]}})
+    if errors:
+        raise HTTPException(status_code=400, detail="未知 agent 或无效配置")
+    return {"name": name, "enabled": config.agent_enabled(name)}
 
 
 # ---------- 渠道状态（钉钉对照 + 微信卡片） ----------

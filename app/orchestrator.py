@@ -29,7 +29,7 @@ from agentscope.skill import Skill
 from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
 
-from . import cli_agents, config, db
+from . import cli_agents, config, db, io_layers
 
 # 系统提示模板：{agents_md} 会在每次事件处理时用 AGENTS.md 当前内容替换（默认注入 + 自我可改）
 SYS_PROMPT = """你是 Agent-Hub 的调度员（dispatcher），**事件驱动**：每次被调用都是在处理一条输入事件\
@@ -56,7 +56,7 @@ SYS_PROMPT = """你是 Agent-Hub 的调度员（dispatcher），**事件驱动**
 内容要点与来源，交给用户自己决定是否关注；不要替用户过滤掉任何事件。
 
 ## 派发规则（后台提交式）
-1. run_codex / run_claude_code / run_codebuddy / run_opcnode 都是**后台提交式**：调用后立即返回"已提交"，\
+1. run_codex / run_codebuddy / run_opcnode 都是**后台提交式**：调用后立即返回"已提交"，\
 CLI 在后台执行，完成后系统会以任务完成事件再次调用你来汇报。**不要等待、不要编造执行结果**，\
 调用完工具就给用户简短回执（已派发给谁、计划做什么）。\
 run_opcnode 是 OpenCode agent（经 ACP 协议接入），能力与其余编码 agent 相当，可按任务自由选用。
@@ -74,8 +74,10 @@ CLI session 延续上下文；同一件事的多轮派发建议传相同 session
 ## 上下文（全部按需读取，零自动注入）
 - read_chat_history(limit, keyword)：最近聊天记录。用户提到"之前/刚才/上次"、任务依赖此前产出时先读。
 - read_memory / write_memory：长期记忆 memory.md（偏好、路径、决定、坑）。相关时先读；值得记的就写。
-- send_file(path, filename)：**把本机文件作为附件发到用户钉钉**（媒体上传→file 消息）。\
-用户说"发附件/发文件给我"时直接调用它，不要再回答做不到；失败时如实转达原因并附文件路径。
+- attach_file(path)：**把本机文件挂到本次回复**，随回复发到所有渠道\
+（web 端显示下载链接，钉钉/微信端随回复直接发文件，单文件 ≤20MB）。\
+任务产出的报告/图片要交给用户、或用户说"发附件/发文件给我"时，用它（或 send_file）。
+- send_file(path)：只往钉钉直发文件（不挂回复、web 不显示）。需要全渠道时用 attach_file。
 - read_task_logs(limit, task_id)：任务台账与 CLI 执行记录（状态、退出码、输出摘要）。
 - read_agent_profiles：各 agent 能力摸底报告（版本/MCP/Skills/Session/额度线索，定时更新）。\
 用户问"某 agent 能做什么/有哪些 MCP/额度"时查它回答。
@@ -106,7 +108,7 @@ _AGENTS_MD_HEADER = """# AGENTS.md — 调度员核心记忆（默认注入系�
 ## 行为准则
 - 事件驱动：先判断事件类型与是否需要回复用户，再行动。
 - 派发优先：需要动手的任务直接后台提交给 CLI agent，不亲自做、不连环追问。
-- 发附件：用户要文件/附件时直接用 send_file(path) 发到其钉钉（失败如实说明原因并附路径）。
+- 发附件：用户要文件/附件时用 attach_file(path) 把文件挂到本次回复（全渠道：web 下载链接 + 钉钉/微信直接发文件；单文件 ≤20MB）；失败如实说明原因并附路径。
 """
 
 
@@ -166,7 +168,7 @@ SELF_EVOLVE_BRIEF = """## 项目简报（你要修改的就是这个项目：Age
 
 Agent-Hub 是一个事件驱动的 CLI agent 调度器（Python 3.14 + AgentScope 2.x + FastAPI）。
 用户在网页对话框发消息 → 异步任务队列 → 调度员（DeepSeek ReAct）判断后把任务后台提交给
-本机 codex/claude/codebuddy 执行 → 完成钩子事件触发汇报。
+本机 codex/codebuddy/opcnode 执行 → 完成钩子事件触发汇报。
 
 关键文件（都在项目根目录下）：
 - run.py：入口（uvicorn 启动）
@@ -192,15 +194,15 @@ def _make_program_evolution_tools(session_id: str, message_id: int, emit,
                                    side_effects: dict[str, int] | None = None) -> list:
     """程序级自进化：把自我修改需求交给 CLI agent 执行（附项目简报与安全规则）；重启工具使改动生效。"""
 
-    async def self_evolve(goal: str, agent: str = "claude") -> str:
+    async def self_evolve(goal: str, agent: str = "codex") -> str:
         """程序级自我进化：把进化目标交给指定的 CLI agent 修改调度员自己的项目代码。
 
         Args:
             goal: 要实现的进化目标，一句话到一段话，如"给任务队列加并发上限参数"。
-            agent: 执行修改的 CLI agent，默认 claude，可选 codex / codebuddy。
+            agent: 执行修改的 CLI agent，默认 codex，可选 codex / codebuddy / opcnode。
         """
-        if agent not in ("codex", "claude", "codebuddy"):
-            return f"不支持的 agent：{agent}（可选 codex / claude / codebuddy）"
+        if agent not in ("codex", "codebuddy", "opcnode"):
+            return f"不支持的 agent：{agent}（可选 codex / codebuddy / opcnode）"
         task = (
             f"{SELF_EVOLVE_BRIEF}\n\n## 本次进化目标\n{goal}\n\n"
             "## 完成标准\n"
@@ -269,9 +271,11 @@ description: 调度员自身的程序信息：架构、事件流、工具清单�
 - 身份：Agent-Hub 事件驱动调度员，每次输入事件新建一个 AgentScope Agent 实例（无跨请求内存）。
 - 事件类型：user_message（用户消息，经任务队列）、task_completed（CLI 完成钩子）、email（预留）、system。
 - 判断是否回复用户：需要 → 输出文本；仅在你自己判断无告知价值时 → 以 [静默] 开头（程序层不做过滤）。
-- 当前工具清单：run_codex / run_claude_code / run_codebuddy / run_opcnode（后台提交式派发；\
+- 当前工具清单：run_codex / run_codebuddy / run_opcnode（后台提交式派发；\
   opcnode = OpenCode，经 ACP 协议接入）、
-  read_chat_history、read_task_logs、read_agent_profiles、send_file（本机文件→用户钉钉附件）、
+  read_chat_history、read_task_logs、read_agent_profiles、
+  attach_file（本机文件挂到本次回复→全渠道：web 下载链接 / 钉钉微信随回复发文件）、
+  send_file（本机文件→用户钉钉直发，不挂回复）、
   read_memory、write_memory、
   read_agents_md、write_agents_md、write_skill、self_evolve（委派 CLI agent 修改本项目代码）、
   restart_self（重启使程序改动生效）。
@@ -792,6 +796,15 @@ def _make_dispatch_tool(agent_name: str, session_id: str, message_id: int, emit,
     async def dispatch(task: str, session_key: str = "",
                        session_policy: str = "queue") -> str:
         """由 FunctionTool 注册，docstring 用 _TOOL_DOC 覆盖。"""
+        # 熔断/退避/停止期间拒绝派发（目标 A/C）：不给调度 LLM 自动改派的机会，
+        # 明确指示它如实向用户汇报，而不是换个 agent 继续轮转
+        from . import cli_breaker
+        blocked = cli_breaker.blocked_reason(task_id)
+        if blocked:
+            return (f"⛔ 派发被系统拒绝：{blocked}。"
+                    f"请立即停止尝试改派任何 agent 执行此任务，"
+                    f"如实告知用户：已熔断（CLI 层启动失败），请用户检查环境后"
+                    f"再发新任务；不要无人值守地重试。")
         sub = await cli_agents.schedule_cli_agent(
             agent_name, task, session_id, message_id, emit=emit,
             task_id=task_id, session_key=(session_key or "").strip() or None,
@@ -874,8 +887,9 @@ def _make_send_file_tool(session_id: str):
     async def send_file(path: str, filename: str = "") -> str:
         """把本机文件作为附件发送到用户的钉钉（走钉钉媒体上传→file 消息）。
 
-        用户说"发附件/发文件给我"时直接用这个工具。任意本机路径均可，
-        如 agent_self_reports/*.md、CLI 产出的报告/图片等。
+        注意：这只往钉钉一个渠道直发，不挂到回复上；若想让文件**随本次回复**
+        发到所有渠道（web 显示下载链接、钉钉/微信直接发文件），用 attach_file。
+        用户说"发附件/发文件给我"时两个工具都可以，优先 attach_file（全渠道）。
         失败时返回明确原因（未配置钉钉/会话未绑定钉钉/文件不存在/超 20MB），
         请把原因如实转达用户，并附上文件绝对路径作为替代。
         """
@@ -885,13 +899,57 @@ def _make_send_file_tool(session_id: str):
         try:
             result = await dingtalk.send_file_to_session(
                 session_id, str(p.resolve()), (filename or "").strip() or None)
-            return (f"文件已发送到用户钉钉：{result['filename']}"
-                    f"（{result['size']} 字节）。请简短告知用户已发送。")
+            return (f"钉钉已受理文件发送请求：{result['filename']}"
+                    f"（{result['size']} 字节），请以客户端实际收到为准。")
         except Exception as exc:  # noqa: BLE001  失败原因如实带回给调度员转达
             return f"文件发送失败：{exc}"
 
     send_file.__name__ = "send_file"
     return send_file
+
+
+def _make_attach_file_tool(session_id: str, task_id: str | None,
+                           outbound_atts: list):
+    """attach_file：把本机文件登记为**本次回复的附件**（全渠道出站）。
+
+    登记行为：
+    - 附件行 direction=outbound 落 attachments 表；有 task_id 的按 task_id 挂账，
+      回复落库后 pipeline 按 task_id 回填 message_id；无 task_id 的事件（邮件/
+      系统/外部事件，事件总线串行）先暂存，回复落库后 pop 回填。
+    - 出站效果：web 端该条回复气泡下出现 /files/<token> 下载链接；
+      钉钉推送回复时随回复发文件（已有链路）；微信推送回复时经 ilink
+      上传 CDN 后发 file/image 消息。
+    """
+    async def attach_file(path: str, filename: str = "") -> str:
+        """把本机文件作为附件挂到本次回复，随回复发到所有渠道。
+
+        适合：任务产出的报告/图片/代码文件要交给用户；用户说"发文件/发附件"
+        时也可用它。web 端显示下载链接，钉钉/微信端随回复直接发文件。
+        单文件上限 20MB（钉钉媒体上限）。失败返回明确原因，请如实转达用户。
+        """
+        from pathlib import Path as _P
+        try:
+            p = io_layers.resolve_outgoing_path(path)
+        except (ValueError, OSError) as exc:
+            return f"附件挂载失败：{exc}"
+        size = p.stat().st_size
+        if size <= 0:
+            return f"附件挂载失败：文件为空（0 字节）{p}"
+        if size > 20 * 1024 * 1024:
+            return (f"附件挂载失败：{p.name} 有 {size} 字节，超过单文件上限 20MB"
+                    f"（钉钉/微信媒体发送限制）；请在回复里附上路径 {p} 让用户自取")
+        try:
+            att = io_layers.register_outgoing_file(
+                p, channel="", task_id=(task_id or None))
+        except Exception as exc:  # noqa: BLE001
+            return f"附件挂载失败：{type(exc).__name__}: {exc}"
+        outbound_atts.append(att)
+        return (f"附件已挂到本次回复：{att.orig_name}（{att.size} 字节，"
+                f"web 链接 /files/{att.token}）。"
+                f"回复里提一句已附文件即可，各渠道会随回复发出。")
+
+    attach_file.__name__ = "attach_file"
+    return attach_file
 
 
 def extract_text(msg) -> str:
@@ -922,11 +980,15 @@ async def run_event_dispatcher(session_id: str, message_id: int | None,
     ensure_core_files()
     sys_prompt = SYS_PROMPT.replace("{agents_md}", load_agents_md())
     side_effects = {"dispatched": 0}
+    # 本次事件处理中调度员 attach_file 挂上的出站附件（回复落库后绑定 message_id）
+    outbound_atts: list = []
 
     async def _create_agent(*, multimodal: bool) -> Agent:
         model = _invoke_build_model(multimodal=multimodal)
         toolkit = Toolkit(skills_or_loaders=_build_skills())
-        for name in ("codex", "claude", "codebuddy", "opcnode"):
+        for name in ("codex", "codebuddy", "opcnode"):
+            if not config.agent_enabled(name):
+                continue
             await toolkit.add_tool(FunctionTool(
                 _make_dispatch_tool(name, session_id, message_id, emit,
                                     task_id=task_id, side_effects=side_effects),
@@ -941,6 +1003,7 @@ async def run_event_dispatcher(session_id: str, message_id: int | None,
                    _make_task_logs_tool(session_id),
                    _make_agent_profiles_tool(),
                    _make_send_file_tool(session_id),
+                   _make_attach_file_tool(session_id, task_id, outbound_atts),
                    *_make_memory_tools(),
                    *_make_self_evolution_tools(),
                    *_make_program_evolution_tools(session_id, message_id, emit,
@@ -964,16 +1027,27 @@ async def run_event_dispatcher(session_id: str, message_id: int | None,
             react_config=ReActConfig(max_iters=8),
         )
 
+    def _finish(reply_text: str) -> str:
+        """统一收口：把本次 attach_file 挂上的出站附件转交绑定（回复落库后回填）。"""
+        if outbound_atts and not reply_text.strip().startswith("[静默]"):
+            if task_id:
+                pass  # 附件行已带 task_id，pipeline 按 task_id 回填，无需暂存
+            else:
+                io_layers.stage_pending_outbound(session_id, outbound_atts)
+            print(f"[orchestrator] 本次回复挂了 {len(outbound_atts)} 个附件: "
+                  f"{[a.orig_name for a in outbound_atts]}", flush=True)
+        return reply_text
+
     prepared = prepare_multimodal_user_msg(event_text, attachments)
     if not prepared.has_images:
         agent = await _create_agent(multimodal=False)
         reply = await agent.reply(prepared.user_msg)
-        return extract_text(reply)
+        return _finish(extract_text(reply))
 
     agent = await _create_agent(multimodal=True)
     try:
         reply = await agent.reply(prepared.user_msg)
-        return extract_text(reply)
+        return _finish(extract_text(reply))
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -998,4 +1072,4 @@ async def run_event_dispatcher(session_id: str, message_id: int | None,
         )
         fallback_agent = await _create_agent(multimodal=False)
         reply = await fallback_agent.reply(UserMsg("user", fallback_text))
-        return extract_text(reply)
+        return _finish(extract_text(reply))

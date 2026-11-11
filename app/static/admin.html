@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小满管理页面</title>
+<style>
+:root { --bg:#0f1420; --card:#1a2130; --line:#2a3346; --fg:#dde4f0; --dim:#8a94a8;
+        --acc:#4f8cff; --ok:#3fbf6f; --err:#e06456; --warn:#e0a83f; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--fg);
+       font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex;
+         gap:18px; align-items:center; flex-wrap:wrap; }
+h1 { font-size:18px; margin:0; }
+nav button { background:var(--card); color:var(--fg); border:1px solid var(--line);
+             border-radius:6px; padding:6px 14px; cursor:pointer; margin-right:6px; }
+nav button.active { background:var(--acc); border-color:var(--acc); color:#fff; }
+main { padding:16px 20px; max-width:1200px; margin:0 auto; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:8px;
+        padding:14px 16px; margin-bottom:14px; }
+.card h2 { font-size:15px; margin:0 0 10px; color:var(--acc); }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
+        gap:10px; }
+.kv { font-size:13px; } .kv b { color:var(--dim); font-weight:normal;
+        margin-right:6px; }
+table { width:100%; border-collapse:collapse; font-size:13px; }
+th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line);
+        vertical-align:top; }
+th { color:var(--dim); font-weight:normal; white-space:nowrap; }
+.badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; }
+.badge.done,.badge.ok { background:#173426; color:var(--ok); }
+.badge.failed,.badge.interrupted,.badge.timeout { background:#39201d; color:var(--err); }
+.badge.running,.badge.pending,.badge.queued { background:#1d2c47; color:var(--acc); }
+.badge.cancelled,.badge.retrying { background:#39331d; color:var(--warn); }
+button.act { background:transparent; color:var(--acc); border:1px solid var(--line);
+             border-radius:5px; padding:2px 10px; cursor:pointer; font-size:12px; }
+button.act:hover { border-color:var(--acc); }
+button.act.danger { color:var(--err); }
+pre { background:#0b1018; border:1px solid var(--line); border-radius:6px;
+      padding:10px; overflow:auto; max-height:420px; white-space:pre-wrap;
+      word-break:break-all; font-size:12px; }
+textarea { width:100%; min-height:320px; background:#0b1018; color:var(--fg);
+           border:1px solid var(--line); border-radius:6px; padding:10px;
+           font:12px/1.6 ui-monospace,monospace; }
+select,input { background:var(--card); color:var(--fg); border:1px solid var(--line);
+               border-radius:5px; padding:4px 8px; }
+.row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+.dim { color:var(--dim); font-size:12px; }
+.toast { position:fixed; right:20px; bottom:20px; background:var(--card);
+         border:1px solid var(--acc); padding:10px 16px; border-radius:8px;
+         display:none; max-width:420px; }
+.hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>小满管理页面</h1>
+  <nav id="nav">
+    <button data-tab="overview" class="active">概览</button>
+    <button data-tab="tasks">任务</button>
+    <button data-tab="logs">运行日志</button>
+    <button data-tab="skills">Skills</button>
+    <button data-tab="memory">记忆</button>
+    <button data-tab="channels">渠道</button>
+  </nav>
+  <span class="dim" id="clock"></span>
+</header>
+<main>
+  <section id="tab-overview"></section>
+
+  <section id="tab-tasks" class="hidden">
+    <div class="card">
+      <div class="row">
+        <b>任务台账 & CLI 执行记录</b>
+        <select id="task-status">
+          <option value="">全部状态</option>
+          <option>pending</option><option>running</option><option>retrying</option>
+          <option>done</option><option>failed</option><option>cancelled</option>
+        </select>
+        <button class="act" onclick="loadTasks()">刷新</button>
+        <span class="dim">CLI 执行记录见每行展开 / "执行记录"标签数据也来自 agent_runs</span>
+      </div>
+      <div id="tasks-table"></div>
+    </div>
+    <div class="card">
+      <div class="row"><b>最近 CLI 执行记录（agent_runs）</b>
+        <select id="run-status">
+          <option value="">全部状态</option>
+          <option>running</option><option>done</option><option>failed</option>
+          <option>queued</option><option>canceled</option><option>timeout</option>
+          <option>interrupted</option>
+        </select>
+        <button class="act" onclick="loadRuns()">刷新</button></div>
+      <div id="runs-table"></div>
+    </div>
+  </section>
+
+  <section id="tab-logs" class="hidden">
+    <div class="card">
+      <div class="row"><b>运行日志（logs 目录，只读尾部）</b>
+        <select id="log-name" style="min-width:260px"></select>
+        行数 <input id="log-lines" value="200" style="width:70px">
+        <button class="act" onclick="loadLog()">查看</button>
+        <button class="act" onclick="loadLogs()">刷新列表</button></div>
+      <pre id="log-view">选择日志文件…</pre>
+    </div>
+  </section>
+
+  <section id="tab-skills" class="hidden">
+    <div class="card">
+      <div class="row"><b>Skill 管理（data/skills，即时生效）</b>
+        <select id="skill-name" style="min-width:240px"></select>
+        <button class="act" onclick="loadSkill()">查看/编辑</button>
+        <button class="act" onclick="loadSkills()">刷新列表</button></div>
+      <div id="skills-table"></div>
+      <div id="skill-editor" class="hidden" style="margin-top:12px">
+        <div class="row"><b id="skill-title"></b>
+          <button class="act" onclick="saveSkill()">保存（自动 .bak 备份）</button></div>
+        <textarea id="skill-content"></textarea>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-memory" class="hidden">    <div class="card">
+      <div class="row"><b>记忆管理</b>
+        <select id="mem-file">
+          <option value="memory">memory.md（长期记忆）</option>
+          <option value="agents">AGENTS.md（核心记忆/默认提示词）</option>
+        </select>
+        <button class="act" onclick="loadMemory()">加载</button>
+        <button class="act" onclick="saveMemory()">保存（自动 .bak 备份）</button>
+        <span class="dim">⚠️ 修改即时生效（调度员每次事件处理时重新读取）</span></div>
+      <textarea id="mem-content"></textarea>
+      <div class="dim" id="mem-path" style="margin-top:6px"></div>
+    </div>
+  </section>
+
+  <section id="tab-channels" class="hidden">
+    <div class="card">
+      <div class="row"><b>微信渠道</b><span id="wx-status"></span>
+        <button class="act" onclick="loadChannels()">🔄 检测接入状态</button>
+        <span class="dim" id="wx-checked-at"></span></div>
+      <div class="grid" id="wx-info"></div>
+      <div style="display:flex;gap:18px;margin-top:12px;flex-wrap:wrap">
+        <div style="text-align:center">
+          <div id="wx-qr" style="width:180px;height:180px;background:#0b1018;
+               border:1px dashed var(--line);border-radius:8px;display:flex;
+               align-items:center;justify-content:center;color:var(--dim);
+               font-size:12px;padding:12px;text-align:center"></div>
+          <div class="dim" style="margin-top:6px" id="wx-qr-note"></div>
+          <button class="act" style="margin-top:6px" onclick="refreshWxQr()">刷新二维码</button>
+        </div>
+        <div style="flex:1;min-width:280px">
+          <b style="font-size:13px">接入步骤（需本人操作）</b>
+          <ol id="wx-steps" class="dim" style="padding-left:18px;font-size:12px"></ol>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row"><b>钉钉渠道（对照）</b><span id="dt-status"></span></div>
+      <div class="grid" id="dt-info"></div>
+    </div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => (s ?? "").toString().replace(/[&<>"]/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 3500); }
+async function api(path, opts) {
+  const r = await fetch("/admin/api/" + path, opts);
+  if (!r.ok) { const e = await r.json().catch(() => ({detail: r.statusText}));
+    throw new Error(e.detail || r.statusText); }
+  return r.json();
+}
+const badge = s => `<span class="badge ${esc(s)}">${esc(s)}</span>`;
+const fmt = s => esc(s || "-");
+
+// ---- 导航 ----
+document.querySelectorAll("#nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#nav button").forEach(x => x.classList.remove("active"));
+  b.classList.add("active");
+  document.querySelectorAll("main > section").forEach(s => s.classList.add("hidden"));
+  $("tab-" + b.dataset.tab).classList.remove("hidden");
+  ({overview: loadOverview, tasks: () => { loadTasks(); loadRuns(); },
+    logs: loadLogs, skills: loadSkills, memory: loadMemory,
+    channels: loadChannels})[b.dataset.tab]();
+});
+
+// ---- 渠道（微信卡片 + 钉钉对照，状态全部来自后端真实检测） ----
+async function refreshWxQr() {
+  try {
+    const r = await fetch("/api/wechat/qrcode/refresh", {method: "POST"});
+    const d = await r.json().catch(() => ({}));
+    toast((!r.ok || d.ok === false) ? (d.message || d.error || "刷新失败") : "二维码已刷新");
+  } catch (e) { toast("刷新失败：" + e.message); }
+  await loadChannels();
+}
+async function loadChannels() {
+  try {
+    const d = await api("channels");
+    const w = d.wechat, dt = d.dingtalk;
+    // 微信接入判定：已接入 = 通道启用且（已连接 或 接入层可用）
+    const integrated = w.enabled && (w.connected || w.transport_available);
+    $("wx-status").innerHTML = integrated
+      ? `<span class="badge ok">已接入</span>` + (w.connected ? " <span class='badge ok'>在线</span>" : "")
+      : `<span class="badge cancelled">未接入</span>`;
+    $("wx-checked-at").textContent = "检测时间：" + d.checked_at;
+    const kv = (k, v) => `<div class="kv"><b>${k}</b>${v}</div>`;
+    $("wx-info").innerHTML =
+      kv("通道开关 WECHAT_ENABLED", w.enabled ? "1（启用）" : "0（未启用）") +
+      kv("接入层 transport", esc(w.transport || "none")) +
+      kv("接入层可用", w.transport_available ? "是" :
+        `否（${esc(w.transport_note || "未启用")}）`) +
+      kv("连接状态", w.connected ? "已连接" : "未连接") +
+      kv("协议实现", w.ilink_protocol
+        ? "ilink（Python 直连，无需 openclaw 宿主/Node）" : esc(w.transport || "none")) +
+      kv("登录态", esc(w.qr ? w.qr.login_status : "idle")) +
+      kv("插件本体(协议参考)", w.plugin_installed
+        ? `已装（v${esc(w.plugin_version)}，MIT，项目内 .local/npm）` : "未安装（ilink 不依赖）") +
+      kv("宿主 openclaw", w.openclaw_host ? "已安装" :
+        (w.openclaw_host_required ? "未安装（当前接入层需要）" : "未安装（ilink 不需要）")) +
+      kv("出站 webhook", w.env.webhook_configured ? "已配置" : "未配置（ilink 不需要）") +
+      kv("回调 token", w.env.callback_token_set ? "已设置" : "未设置") +
+      (w.last_error ? kv("最近错误", `<span style="color:var(--err)">${esc(w.last_error)}</span>`) : "");
+    // 二维码位：ilink 由后端生成真实二维码链接；未启用/未生成时占位并说明原因
+    const qr = w.qr || {};
+    if (qr.ilink_connected) {
+      $("wx-qr").innerHTML = "<span style='color:var(--ok)'>已扫码登录 ✓<br>长轮询收发中</span>";
+    } else if (qr.url) {
+      $("wx-qr").innerHTML = "手机微信扫码 / 点开链接授权<br><br>" +
+        `<a href="${esc(qr.url)}" target="_blank" rel="noopener" ` +
+        'style="color:var(--accent);word-break:break-all">打开微信登录链接 ↗</a>';
+    } else {
+      $("wx-qr").textContent = qr.supported
+        ? "二维码待生成\n\n（服务重启后由后端自动生成）"
+        : "二维码占位\n\n（当前接入层非 ilink，设 WECHAT_TRANSPORT=ilink 后可生成）";
+    }
+    $("wx-qr-note").textContent = w.qr_note || (qr.message || "");
+    $("wx-steps").innerHTML = (w.setup_steps || []).map(s => `<li>${esc(s)}</li>`).join("");
+    // 钉钉对照
+    $("dt-status").innerHTML = dt.enabled ? `<span class="badge ok">已接入</span>`
+      : `<span class="badge cancelled">未接入</span>`;
+    $("dt-info").innerHTML =
+      kv("凭据齐全（appKey/secret/robotCode）", dt.credentials_ok ? "是" : "否") +
+      kv("通道启用", dt.enabled ? "是（Stream 长连接）" : "否") +
+      kv("绑定文件", dt.bindings_present ? "存在：" + esc(dt.bindings_file)
+                                        : "不存在：" + esc(dt.bindings_file));
+  } catch (e) {
+    $("wx-status").innerHTML = `<span class="badge failed">检测失败</span>`;
+    toast("渠道状态检测失败：" + e.message);
+  }
+}
+
+// ---- 概览 ----
+async function loadOverview() {
+  try {
+    const d = await api("overview");
+    const kv = (k, v) => `<div class="kv"><b>${k}</b>${v}</div>`;
+    const ev = (d.recent_events || []).map(e =>
+      `<tr><td>${fmt(e.created_at)}</td><td>${fmt(e.event_name)}</td>` +
+      `<td>${esc((e.content || "").slice(0, 80))}</td></tr>`).join("");
+    const bs = Object.entries(d.tasks_by_status || {}).map(([k, v]) =>
+      `${k}:${v}`).join("  ") || "无";
+    const rs = Object.entries(d.runs_by_status || {}).map(([k, v]) =>
+      `${k}:${v}`).join("  ") || "无";
+    $("tab-overview").innerHTML = `
+      <div class="card"><h2>服务</h2><div class="grid">
+        ${kv("状态", `<span class="badge ok">running</span>`)}
+        ${kv("PID", d.service.pid)} ${kv("运行时长", Math.round(d.service.uptime_seconds/60) + " 分钟")}
+        ${kv("监听", d.service.host + ":" + d.service.port)} ${kv("Python", d.service.python)}
+        ${kv("DB", d.service.db_path)}
+      </div></div>
+      <div class="card"><h2>调度 LLM</h2><div class="grid">
+        ${kv("Provider", esc(d.llm.provider))} ${kv("Model", esc(d.llm.model))}
+        ${kv("已配置", d.llm.configured ? "是" : "否（@前缀直连模式）")}
+      </div></div>
+      <div class="card"><h2>任务队列</h2><div class="grid">
+        ${kv("Workers", d.queue.workers)} ${kv("积压", d.queue.backlog < 0 ? "（队列未启动）" : d.queue.backlog)}
+        ${kv("最大尝试", d.queue.max_attempts)}
+        ${kv("任务状态分布", bs)} ${kv("CLI 执行分布", rs)}
+      </div></div>
+      <div class="card"><h2>通道 / Agent</h2><div class="grid">
+        ${kv("钉钉通道", d.channels.dingtalk_enabled ? "启用" : "禁用")}
+        ${kv("完成 hook", esc(d.channels.completion_hook_url))}
+        ${kv("Agents", d.agents.join(", "))} ${kv("Skills 目录", d.skills_dir)}
+        ${kv("日志目录", d.logs_dir)}
+      </div></div>
+      <div class="card"><h2>最近事件</h2><table><tr><th>时间</th><th>事件</th><th>内容</th></tr>${ev}</table></div>`;
+  } catch (e) { $("tab-overview").innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; }
+}
+
+// ---- 任务 ----
+function taskRow(t) {
+  const canAct = ["done","failed","cancelled"].includes(t.status) ||
+                 ["pending","running","retrying"].includes(t.status);
+  return `<tr>
+    <td title="${esc(t.id)}">${esc(t.id.slice(0,8))}…<br><span class="dim">${fmt(t.created_at)}</span></td>
+    <td>${badge(t.status)} <span class="dim">${t.attempts}/${t.max_attempts}</span></td>
+    <td style="max-width:340px">${esc((t.content||"").slice(0,160))}</td>
+    <td>${t.error ? `<span style="color:var(--err)">${esc(t.error.slice(0,120))}</span>` :
+        esc((t.result||"").slice(0,120))}</td>
+    <td>${(t.runs||[]).map(r =>
+      `<div class="dim">#${r.id} ${esc(r.agent_name)} ${badge(r.status)} exit=${r.exit_code ?? "-"} ${r.output_summary ? `<a href="#" onclick="showRun(${r.id});return false">详情</a>` : ""}</div>`).join("")}</td>
+    <td>${canAct ? `<button class="act" onclick="taskAct('${t.id}','retry')">重试</button>
+      <button class="act danger" onclick="taskAct('${t.id}','cancel')">取消</button>` : "-"}</td>
+  </tr>`;
+}
+async function loadTasks() {
+  const st = $("task-status").value;
+  try {
+    const d = await api("tasks" + (st ? `?status=${st}` : ""));
+    $("tasks-table").innerHTML = d.tasks.length ? `<table>
+      <tr><th>任务</th><th>状态</th><th>内容</th><th>结果/错误</th><th>CLI 执行</th><th>操作</th></tr>
+      ${d.tasks.map(taskRow).join("")}</table>` : `<span class="dim">无任务</span>`;
+  } catch (e) { toast("任务加载失败：" + e.message); }
+}
+async function loadRuns() {
+  const st = $("run-status").value;
+  try {
+    const d = await api("runs" + (st ? `?status=${st}` : ""));
+    $("runs-table").innerHTML = d.runs.length ? `<table>
+      <tr><th>#</th><th>Agent</th><th>状态</th><th>退出码</th><th>时间</th><th>任务</th><th>输出摘要</th><th></th></tr>
+      ${d.runs.map(r => `<tr><td>${r.id}</td><td>${esc(r.agent_name)}</td>
+        <td>${badge(r.status)}</td><td>${r.exit_code ?? "-"}</td>
+        <td class="dim">${fmt(r.created_at)}</td>
+        <td style="max-width:220px" class="dim">${esc((r.task||"").slice(0,80))}</td>
+        <td style="max-width:260px" class="dim">${esc((r.output_summary||"").slice(0,120))}</td>
+        <td><a href="#" onclick="showRun(${r.id});return false">全文</a></td></tr>`).join("")}
+      </table>` : `<span class="dim">无执行记录</span>`;
+  } catch (e) { toast("执行记录加载失败：" + e.message); }
+}
+async function showRun(id) {
+  const d = await api("runs/" + id);
+  toast("");
+  openModal(`run #${id} — ${esc(d.agent_name)} ${badge(d.status)} exit=${d.exit_code ?? "-"}`,
+    `<pre>${esc(d.output || "（无输出）")}</pre>`);
+}
+async function taskAct(id, act) {
+  if (!confirm(`${act === "retry" ? "重试" : "取消"}任务 ${id.slice(0,8)}…？`)) return;
+  try {
+    await api(`tasks/${id}/${act}`, {method: "POST"});
+    toast(act === "retry" ? "已重新入队" : "已取消");
+    loadTasks();
+  } catch (e) { toast("操作失败：" + e.message); }
+}
+
+// ---- 日志 ----
+async function loadLogs() {
+  try {
+    const d = await api("logs");
+    $("log-name").innerHTML = d.logs.map(f =>
+      `<option value="${esc(f.name)}">${esc(f.name)}（${(f.size/1024).toFixed(0)}KB · ${esc(f.mtime)}）</option>`).join("")
+      || `<option value="">（目录无文件）</option>`;
+    if (d.note) $("log-view").textContent = d.note;
+  } catch (e) { toast("日志列表失败：" + e.message); }
+}
+async function loadLog() {
+  const name = $("log-name").value;
+  if (!name) return;
+  try {
+    const d = await api(`logs/view?name=${encodeURIComponent(name)}&lines=${$("log-lines").value}`);
+    $("log-view").textContent = d.content +
+      (d.truncated ? "\n…（文件过大，仅显示尾部）" : "");
+  } catch (e) { toast("日志读取失败：" + e.message); }
+}
+
+// ---- Skills ----
+async function loadSkills() {
+  try {
+    const d = await api("skills");
+    $("skill-name").innerHTML = d.skills.map(s =>
+      `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("")
+      || `<option value="">（无 skill）</option>`;
+    $("skills-table").innerHTML = d.skills.length ? `<table>
+      <tr><th>名称</th><th>描述</th><th>修改时间</th></tr>
+      ${d.skills.map(s => `<tr><td>${esc(s.name)}</td>
+        <td class="dim">${esc(s.description)}</td><td class="dim">${esc(s.mtime)}</td></tr>`).join("")}
+      </table><div class="dim">目录：${esc(d.dir)}</div>` : "";
+  } catch (e) { toast("Skills 加载失败：" + e.message); }
+}
+async function loadSkill() {
+  const name = $("skill-name").value;
+  if (!name) return;
+  try {
+    const d = await api(`skills/view?name=${encodeURIComponent(name)}`);
+    $("skill-editor").classList.remove("hidden");
+    $("skill-title").textContent = "编辑：" + name + ".md";
+    $("skill-content").value = d.content;
+  } catch (e) { toast("读取失败：" + e.message); }
+}
+async function saveSkill() {
+  const name = $("skill-name").value;
+  try {
+    const d = await api("skills/save", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name, content: $("skill-content").value})});
+    toast("已保存" + (d.backup ? "（备份 " + d.backup + "）" : "") + "，即时生效");
+    loadSkills();
+  } catch (e) { toast("保存失败：" + e.message); }
+}
+
+// ---- 记忆 ----
+async function loadMemory() {
+  try {
+    const d = await api("memory");
+    const which = $("mem-file").value;
+    $("mem-content").value = d[which].content;
+    $("mem-path").textContent = "路径：" + d[which].path;
+  } catch (e) { toast("记忆加载失败：" + e.message); }
+}
+$("mem-file").onchange = loadMemory;
+async function saveMemory() {
+  const which = $("mem-file").value;
+  if (!confirm("保存修改到 " + (which === "agents" ? "AGENTS.md" : "memory.md") +
+               "？（自动 .bak 备份，修改即时生效）")) return;
+  try {
+    const d = await api("memory/save", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({file: which, content: $("mem-content").value})});
+    toast("已保存（备份 " + (d.backup || "无原文件") + "），即时生效");
+  } catch (e) { toast("保存失败：" + e.message); }
+}
+
+// ---- 简易模态 ----
+function openModal(title, html) {
+  let m = $("modal");
+  if (!m) {
+    m = document.createElement("div"); m.id = "modal";
+    m.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.6);" +
+      "display:flex;align-items:center;justify-content:center;z-index:9";
+    m.innerHTML = `<div class="card" style="width:min(860px,92vw);max-height:86vh;overflow:auto">
+      <div class="row"><b id="m-title"></b>
+      <button class="act" onclick="document.getElementById('modal').remove()">关闭</button></div>
+      <div id="m-body"></div></div>`;
+    document.body.appendChild(m);
+    m.onclick = e => { if (e.target === m) m.remove(); };
+  }
+  $("m-title").textContent = title;
+  $("m-body").innerHTML = html;
+}
+
+$("clock").textContent = new Date().toLocaleString("zh-CN");
+loadOverview();
+</script>
+</body>
+</html>

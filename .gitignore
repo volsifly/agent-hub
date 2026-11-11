@@ -1,0 +1,55 @@
+# Local runtime state, conversations, media, logs and reports
+/data/
+/logs/
+/agent_workspace/
+/agent_self_reports/
+
+# Secrets and environment-specific configuration
+*.env
+.env*
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.kubeconfig
+**/id_rsa*
+**/id_ed25519*
+**/*credential*
+**/*credentials*
+**/*secret*
+**/*token*
+**/.aws/
+**/.ssh/
+**/service-account*.json
+**/service_account*.json
+
+# Local process settings, databases, dumps and backups
+/ecosystem*.config.*
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.sql.gz
+core
+core.*
+*.bak
+*.disabled_by_pm2_migration
+nohup.out
+
+# Dependencies, caches and generated files
+node_modules/
+__pycache__/
+*.py[cod]
+*.log
+venv/
+.venv/
+.local/
+.npm-cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/

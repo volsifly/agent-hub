@@ -333,7 +333,7 @@ async def handle_event(event: events.Event) -> None:
         if config.llm_configured():
             reply_text = await orchestrator.run_event_dispatcher(
                 event.session_id, None, event.describe(), _default_emit,
-                task_id=(p.get("task_id") or None),
+                task_id=(event.payload.get("task_id") or None),
             )
             print(f"[pipeline] 调度员产出 {len(reply_text)} 字符: {reply_text[:60]!r}", flush=True)
             producer = "dispatcher"

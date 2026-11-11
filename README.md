@@ -1,4 +1,8 @@
-# Agent Hub — CLI Agent 调度对话框
+# 小满（Xiaoman）
+
+<img src="assets/xiaoman-avatar.svg" alt="小满，CLI Agent 调度员的形象" width="160">
+
+小满是一套以事件驱动的调度员「小满」为核心的 CLI agent 调度系统。
 
 一个实验项目：在网页对话框里提需求，**调度 agent（dispatcher）自己不干活**，而是把任务派发给本机的
 CLI coding agent（`codex` / `claude` / `codebuddy` / `opcnode`（OpenCode，经 ACP 协议））执行，实时接收它们的输出回调，落库后汇报结果。

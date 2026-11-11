@@ -1,6 +1,6 @@
 # 钉钉机器人通道接入说明
 
-Agent-Hub 支持通过钉钉机器人收发消息：钉钉侧发消息 → 调度员调度 CLI agent 执行 →
+小满（Xiaoman）支持通过钉钉机器人收发消息：钉钉侧发消息 → 调度员调度 CLI agent 执行 →
 回复自动推回钉钉。本地网页聊天与任务钩子链路完全不受影响。
 
 ## 实现方案
@@ -45,7 +45,7 @@ DINGTALK_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
 DINGTALK_ROBOT_CODE=dingxxxxxxxxxxxxxxxx
 
 # 可选
-DINGTALK_REPLY_TITLE=Agent Hub          # markdown 回复默认标题
+DINGTALK_REPLY_TITLE=小满          # markdown 回复默认标题
 DINGTALK_POLL_INTERVAL=1.0              # 出站推送轮询间隔（秒）
 DINGTALK_AT_SENDER=1                    # 群聊回复 @ 触发人
 DINGTALK_ALLOWED_SENDERS=123,456        # 仅允许这些 staffId 触发调度（留空不限）

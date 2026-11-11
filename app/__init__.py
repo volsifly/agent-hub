@@ -1,4 +1,4 @@
 # -*- coding: utf-8 -*-
-"""Agent Hub：CLI Agent 调度对话框。"""
+"""小满（Xiaoman）：CLI Agent 调度系统。"""
 
 # 调度员已学会自我进化

@@ -49,7 +49,7 @@ async def main() -> int:
     events.set_handler(pipeline.handle_event)
     await task_queue.start()
     await events.start()
-    print(f"== Agent Hub 冒烟测试（数据目录: {_tmp}）==\n")
+    print(f"== 小满（Xiaoman）冒烟测试（数据目录: {_tmp}）==\n")
     ok = True
 
     # --- 场景 1：@mock 事件驱动全链路（回执 → 后台执行 → 完成钩子汇报） ---

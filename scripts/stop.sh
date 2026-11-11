@@ -1,5 +1,5 @@
 #!/bin/bash
-# Agent Hub 停止脚本：先停监督进程，再停服务进程
+# 小满（Xiaoman）停止脚本：先停监督进程，再停服务进程
 cd "$(dirname "$0")/.."
 STOPPED=0
 if [ -f data/server.pid ]; then

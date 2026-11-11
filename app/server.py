@@ -83,7 +83,7 @@ async def lifespan(app: FastAPI):
     await task_queue.stop()
 
 
-app = FastAPI(title="Agent Hub", lifespan=lifespan)
+app = FastAPI(title="小满（Xiaoman）", lifespan=lifespan)
 
 # 小满管理页面（/admin）：轻量单页界面，挂在同一端口下，详见 app/admin.py
 from . import admin as _admin

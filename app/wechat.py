@@ -286,18 +286,26 @@ class WechatChannel:
         self.enabled = config.wechat_channel_enabled()
         self.connected = False
         self.last_error = ""
+        self._connect_lock = asyncio.Lock()
+        self._started = False
+        self._retry_at = 0.0
+        self._retry_count = 0
 
     def _save_reply_binding(self, binding: dict) -> None:
         """仅保存 ilink 最近入站的接收方和上下文，文件权限 0600。"""
         if config.WECHAT_TRANSPORT != "ilink" or not binding.get("to") or not binding.get("context_token"):
             return
         try:
+            last_id = self._last_message_id.get(SESSION_ID)
+            if last_id is None:
+                last_id = db.get_max_message_id(SESSION_ID)
             base = Path(config.WECHAT_ILINK_STATE_DIR)
             base.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".reply-binding-", dir=base)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump({"to": binding["to"], "context_token": binding["context_token"]}, f)
+                    json.dump({"to": binding["to"], "context_token": binding["context_token"],
+                               "last_message_id": last_id}, f)
                 os.replace(tmp, base / "reply-binding.json")
             finally:
                 if os.path.exists(tmp):
@@ -313,9 +321,14 @@ class WechatChannel:
             if not isinstance(data, dict) or not isinstance(data.get("to"), str) or not isinstance(data.get("context_token"), str) or not data["to"] or not data["context_token"]:
                 raise ValueError("回复目标不完整")
             self._bindings[SESSION_ID] = data
-            self._last_message_id[SESSION_ID] = db.get_max_message_id(SESSION_ID)
+            saved_id = data.get("last_message_id")
+            if isinstance(saved_id, int) and not isinstance(saved_id, bool) and saved_id >= 0:
+                self._last_message_id[SESSION_ID] = saved_id
+            else:
+                self._last_message_id[SESSION_ID] = db.get_max_message_id(SESSION_ID)
+                _log("旧绑定缺少发送水位，以当前消息为起点；历史消息无法安全补发")
             self._transport.on_inbound({"from": data["to"], "context_token": data["context_token"]})
-            _log("已恢复微信回复目标；历史消息不重发")
+            _log("channel=wechat 已恢复回复目标和发送水位")
         except FileNotFoundError:
             _log("尚无微信回复目标；请从微信发送一条消息建立绑定")
         except (ValueError, OSError, TypeError) as exc:
@@ -327,6 +340,7 @@ class WechatChannel:
         if not self.enabled:
             _log("未启用（WECHAT_ENABLED=0 或 WECHAT_TRANSPORT=none），通道保持关闭")
             return
+        self._stop.clear()
         if self._transport is None:
             try:
                 self._transport = build_transport(config.WECHAT_TRANSPORT)
@@ -334,22 +348,47 @@ class WechatChannel:
                 self.last_error = str(exc)
                 _log(f"接入层构建失败，保持禁用: {exc}")
                 return
-        ok, reason = self._transport.available()
-        if not ok:
-            self.last_error = reason
-            self.connected = False
-            _log(f"接入层不可用，保持禁用: {reason}")
-            return
         await task_queue.start()  # 幂等
-        await self._transport.start(on_message=self.ingest_message)
         self._restore_reply_binding()
         self._http = httpx.AsyncClient(timeout=15, trust_env=False)
         self._tasks.append(asyncio.create_task(self._outbound_loop(), name="wechat-outbound"))
-        # ilink 的 connected 表示「已扫码登录并建立长轮询」；通道刚启动但仍在
-        # 等扫码时应为 False，避免管理页误显示「已接入/在线」。
-        self.connected = bool(getattr(self._transport, "connected", True))
-        _log(f"通道已启动 transport={config.WECHAT_TRANSPORT} "
-             f"connected={self.connected}")
+        await self._ensure_connected()
+
+    async def _ensure_connected(self) -> bool:
+        """启动失败时退避重试；ilink 的长轮询由接入层自行重连。"""
+        if not self._transport:
+            return False
+        async with self._connect_lock:
+            now = asyncio.get_running_loop().time()
+            if now < self._retry_at:
+                return False
+            if not self._started:
+                try:
+                    ok, reason = self._transport.available()
+                    if not ok:
+                        raise RuntimeError(reason or "接入层不可用")
+                    _log("channel=wechat 连接/重连尝试")
+                    await self._transport.start(on_message=self.ingest_message)
+                    self._started = True
+                    self._retry_count = 0
+                    _log("channel=wechat 接入层已启动")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.connected = False
+                    self.last_error = f"连接失败: {type(exc).__name__}: {exc}"
+                    delays = (1, 2, 5, 10, 30, 60)
+                    delay = delays[min(self._retry_count, len(delays) - 1)]
+                    self._retry_count += 1
+                    self._retry_at = now + delay
+                    _log(f"channel=wechat {self.last_error}，{delay}s 后重试")
+                    return False
+            ensure = getattr(self._transport, "ensure_connected", None)
+            if ensure:
+                self.connected = await ensure()
+            else:
+                self.connected = bool(getattr(self._transport, "connected", True))
+            return self.connected
 
     async def stop(self) -> None:
         self._stop.set()
@@ -364,7 +403,8 @@ class WechatChannel:
             await self._http.aclose()
             self._http = None
         self.connected = False
-        _log("通道已停止")
+        self._started = False
+        _log("channel=wechat 通道已停止")
 
     def status(self) -> dict[str, Any]:
         # 不在这里 build 临时 transport：ilink 会创建 HTTP 客户端，status() 被
@@ -506,7 +546,8 @@ class WechatChannel:
             except asyncio.TimeoutError:
                 pass
             try:
-                await self._push_pending_replies()
+                if await self._ensure_connected():
+                    await self._push_pending_replies()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001  推送失败不挂通道
@@ -516,14 +557,18 @@ class WechatChannel:
     async def _push_pending_replies(self) -> None:
         if not self._transport:
             return
+        if not self._bindings:
+            return
         for session_id, binding in list(self._bindings.items()):
             watermark = self._last_message_id.get(session_id, 0)
             # 小满的设计：所有渠道完全共享 —— 推送共享会话里的**全部** assistant
             # 回复，不按 channel 过滤；每条消息自带 channel 标识供区分来源。
             rows = db.get_messages_after(watermark, session_id, limit=50)
             sent = watermark
+            flushed = 0
             for row in rows:
                 if row.get("role") != "assistant":
+                    sent = max(sent, row["id"])
                     continue
                 text = (row.get("content") or "").strip()
                 if not text or text.startswith(SILENT_MARK):
@@ -532,6 +577,7 @@ class WechatChannel:
                 try:
                     # 先发正文，避免媒体接口失败或超时阻断文本。
                     await self._transport.send_text(binding.get("to", ""), text)
+                    _log(f"channel=wechat 文本发送请求成功 session={session_id} id={row['id']}")
                     atts = [a for a in db.attachments_for_message(row["id"])
                             if a.get("direction") == "outbound"]
                     for att in atts:
@@ -547,11 +593,22 @@ class WechatChannel:
                             except Exception as notice_exc:
                                 _log(f"附件失败提示发送失败 session={session_id}: {type(notice_exc).__name__}: {notice_exc}")
                     sent = max(sent, row["id"])
+                    self._last_message_id[session_id] = sent
+                    self._save_reply_binding(binding)
+                    flushed += 1
+                    await asyncio.sleep(0.3)
                 except Exception as exc:  # noqa: BLE001  单条失败下轮重试，不丢
-                    _log(f"回复推送失败 session={session_id} id={row['id']}: {exc}")
+                    self.last_error = f"回复推送失败: {type(exc).__name__}: {exc}"
+                    _log(f"channel=wechat 回复推送失败 session={session_id} id={row['id']}: {exc}")
+                    mark_failed = getattr(self._transport, "mark_disconnected", None)
+                    if mark_failed:
+                        mark_failed()
                     break
             if sent > watermark:
                 self._last_message_id[session_id] = sent
+                self._save_reply_binding(binding)
+            if flushed:
+                _log(f"channel=wechat 队列 flush 成功 {flushed} 条 session={session_id}")
 
     # ---- HTTP 回调入口 ----
 

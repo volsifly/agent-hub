@@ -446,6 +446,8 @@ class IlinkTransport(WechatTransport):
         self.connected = False
         self.last_error = ""
         self.account: dict = {}
+        self._login_retry_at = 0.0
+        self._login_retry_count = 0
 
     # ---- 状态持久化 ----
 
@@ -497,9 +499,10 @@ class IlinkTransport(WechatTransport):
         self._stop.clear()
         self._load_account()
         if self.client.token:
-            self.login_status = "connected"
-            self.connected = True
-            self._tasks.append(asyncio.create_task(self._poll_loop(), name="ilink-poll"))
+            self.login_status = "connecting"
+            self.connected = False
+            if not any(t.get_name() == "ilink-poll" and not t.done() for t in self._tasks):
+                self._tasks.append(asyncio.create_task(self._poll_loop(), name="ilink-poll"))
             await self.client.notify(start=True)
         else:
             await self._start_login()
@@ -514,6 +517,39 @@ class IlinkTransport(WechatTransport):
         if self.client.token:
             await self.client.notify(start=False)
         await self.client.aclose()
+        self.connected = False
+
+    async def ensure_connected(self) -> bool:
+        """恢复意外结束的长轮询；登录失效必须重新扫码。"""
+        if self._stop.is_set():
+            return False
+        if not self.client.token or self.login_status == "expired":
+            # 没有有效凭证时可重试获取二维码，但登录仍需用户扫码。
+            now = asyncio.get_running_loop().time()
+            active_login = any(t.get_name() == "ilink-login" and not t.done() for t in self._tasks)
+            if not active_login and now >= self._login_retry_at:
+                print("[wechat] channel=wechat 尝试恢复登录二维码", flush=True)
+                if self.client.token and self.login_status == "expired":
+                    await self.refresh_qr()
+                else:
+                    await self._start_login()
+                if self.login_status == "waiting":
+                    self._login_retry_count = 0
+                else:
+                    delay = (1, 2, 5, 10, 30, 60)[min(self._login_retry_count, 5)]
+                    self._login_retry_count += 1
+                    self._login_retry_at = now + delay
+                    print(f"[wechat] channel=wechat 登录恢复失败，{delay}s 后重试", flush=True)
+            return False
+        if not any(t.get_name() == "ilink-poll" and not t.done() for t in self._tasks):
+            print("[wechat] channel=wechat 长轮询已停止，尝试重连", flush=True)
+            self.connected = False
+            self._tasks.append(asyncio.create_task(self._poll_loop(), name="ilink-poll"))
+        return self.connected
+
+    def mark_disconnected(self) -> None:
+        if self.connected:
+            print("[wechat] channel=wechat 发送失败，等待长轮询恢复连接", flush=True)
         self.connected = False
 
     def on_inbound(self, payload: dict) -> None:
@@ -730,8 +766,16 @@ class IlinkTransport(WechatTransport):
             if t.get_name() == "ilink-login":
                 t.cancel()
         self._tasks = [t for t in self._tasks if t.get_name() != "ilink-login"]
-        if self.client.token:
+        if self.client.token and self.login_status != "expired":
             return {"ok": False, "message": "已登录，无需二维码"}
+        if self.login_status == "expired":
+            # 失效凭证不可用于发送；停止旧轮询，等待用户重新扫码。
+            for task in list(self._tasks):
+                if task.get_name() == "ilink-poll":
+                    task.cancel()
+            self._tasks = [task for task in self._tasks if task.get_name() != "ilink-poll"]
+            self.client.token = ""
+            self.connected = False
         await self._start_login()
         return {"ok": True, "qr_url": self.qr_url, "status": self.login_status}
 
@@ -753,14 +797,23 @@ class IlinkTransport(WechatTransport):
                         self.last_error = "bot_token 已失效（-14），需重新扫码"
                         self.login_status = "expired"
                         self.connected = False
+                        print("[wechat] channel=wechat 登录已失效，需要重新扫码", flush=True)
                         await asyncio.sleep(config.WECHAT_ILINK_STALE_PAUSE_S)
                     else:
                         failures += 1
                         self.last_error = (f"getUpdates 失败 ret={ret} errcode={code} "
                                            f"errmsg={resp.get('errmsg')}")
-                        await asyncio.sleep(min(2 * failures, 30))
+                        self.mark_disconnected()
+                        delay = (1, 2, 5, 10, 30, 60)[min(failures - 1, 5)]
+                        print(f"[wechat] channel=wechat 长轮询失败，{delay}s 后重连: {self.last_error}", flush=True)
+                        await asyncio.sleep(delay)
                     continue
                 failures = 0
+                if not self.connected:
+                    print("[wechat] channel=wechat 连接建立/重连成功", flush=True)
+                self.connected = True
+                self.login_status = "connected"
+                self.last_error = ""
                 new_buf = resp.get("get_updates_buf")
                 if isinstance(new_buf, str) and new_buf:
                     buf = new_buf
@@ -777,7 +830,10 @@ class IlinkTransport(WechatTransport):
             except Exception as exc:  # noqa: BLE001
                 failures += 1
                 self.last_error = f"getUpdates 异常: {exc}"
-                await asyncio.sleep(min(2 * failures, 30))
+                self.mark_disconnected()
+                delay = (1, 2, 5, 10, 30, 60)[min(failures - 1, 5)]
+                print(f"[wechat] channel=wechat 长轮询异常，{delay}s 后重连: {type(exc).__name__}: {exc}", flush=True)
+                await asyncio.sleep(delay)
 
     async def _deliver(self, msg: dict) -> None:
         payload = normalize_message(msg)

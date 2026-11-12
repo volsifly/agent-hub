@@ -71,8 +71,8 @@ def push_user_message(session_id: str, text: str) -> None:
     """经既有出站通道通知用户：assistant 行写入 messages 表，
     由 dingtalk outbound loop（及 Web 前端轮询）拾取推送。不另造通道。"""
     from app import db  # noqa: PLC0415  轻量导入，复用项目 DB 访问
-    db.insert_message(session_id, "assistant", "restart_check", text)
-    log(f"通知已写入 messages 表 session={session_id}")
+    db.insert_message(session_id, "assistant", "restart_check", text, channel="system")
+    log(f"通知已写入 messages 表 session={session_id} channel=system（广播至已接入渠道）")
 
 
 def pm2_online() -> tuple[bool, str]:

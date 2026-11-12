@@ -173,9 +173,11 @@ async def handle_user_message(session_id: str, content: str,
             session_id, message_id, event_text, emit,
             task_id=task_id, attachments=attachments,
         )
-        if reply_text.strip().startswith(_SILENT_MARK):
-            # 调度员判断无需回复用户
-            return message_id, -1
+        # 用户主动发来的消息必须有可见回复；静默仅供非用户事件使用。
+        if not (reply_text or "").strip() or reply_text.strip().startswith(_SILENT_MARK):
+            print(f"[pipeline] 用户消息回复为空或被标记静默，使用确认回复 "
+                  f"session={session_id} channel={channel} task_id={task_id}", flush=True)
+            reply_text = "收到。"
         producer = "dispatcher"
     else:
         reply_text = _no_llm_hint(content)

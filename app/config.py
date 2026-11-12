@@ -220,9 +220,8 @@ DINGTALK_QUOTE_REPLY = os.getenv("DINGTALK_QUOTE_REPLY", "1").lower() in {"1", "
 DINGTALK_QUOTE_MAX_CHARS = int(os.getenv("DINGTALK_QUOTE_MAX_CHARS", "60"))
 
 # ---------- 钉钉消息标题生成 ----------
-# 默认开启：发送前调用调度 LLM 对正文做一句话总结（≤30 字中文）作为卡片标题；
-# 置 0/false、LLM 未配置、调用失败/超时/返回空时，降级为首句截断（_title_of），
-# 正文为空直接用「小满消息」。复用调度 LLM 的 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL。
+# 标题从回复正文提取，不再调用额外模型。旧 LLM 开关/超时变量保留兼容；
+# DINGTALK_TITLE_MAX_CHARS 继续控制正文标题长度。
 DINGTALK_TITLE_LLM = os.getenv("DINGTALK_TITLE_LLM", "1").lower() in {"1", "true", "yes"}
 DINGTALK_TITLE_LLM_TIMEOUT = float(os.getenv("DINGTALK_TITLE_LLM_TIMEOUT", "4"))
 DINGTALK_TITLE_MAX_CHARS = int(os.getenv("DINGTALK_TITLE_MAX_CHARS", "30"))

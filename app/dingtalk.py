@@ -149,31 +149,27 @@ def _looks_like_markdown(text: str) -> bool:
 
 
 def _title_of(text: str) -> str:
-    """消息卡片标题 = 正文一句话总结。
-    取首个有效内容行：剥掉 markdown 标记（标题/引用/列表/链接/加粗/行内代码），
-    截取第一句（中英文句末标点），无句读取前 40 字；超长加省略号；
-    空文本兜底回退「小满消息」，保证标题非空且不超过钉钉标题长度上限。
-    """
-    if not text or not text.strip():
-        return _MSG_TITLE_FALLBACK
-    for raw in text.strip().splitlines():
-        if raw.lstrip().startswith(">"):
-            continue  # 引用回复行（blockquote）不参与标题
+    """从回复正文首个有效行提取标题，过滤引用、代码块和常见 Markdown。"""
+    limit = max(1, config.DINGTALK_TITLE_MAX_CHARS)
+    in_code = False
+    for raw in (text or "").splitlines():
         line = raw.strip()
-        line = re.sub(r"^[\#>*\-\+\s]+", "", line)            # 标题/引用/列表符号
-        line = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", line)      # 图片
-        line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)  # 链接保留文字
-        line = re.sub(r"`+", "", line)                        # 行内代码标记
-        line = re.sub(r"\*\*?", "", line)                     # 加粗/斜体标记
-        line = line.strip()
+        if line.startswith(("```", "~~~")):
+            in_code = not in_code
+            continue
+        if in_code or not line or line.startswith(">"):
+            continue
+        line = re.sub(r"^\s*(?:#{1,6}\s*|[-+*]\s+|\d+[.)]\s+)", "", line)
+        line = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", line)
+        line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)
+        line = re.sub(r"[`*_~]", "", line).strip()
         if not line:
             continue
-        m = re.match(r"^(.{1,40}?[。！？!?；;）)])(\s|$)", line)  # 第一句（≤40 字）
-        title = (m.group(1) if m else line[:40]).strip()
-        if len(title) < len(line):
-            title += "…"
-        return title or _MSG_TITLE_FALLBACK
-    return _MSG_TITLE_FALLBACK
+        sentence = re.split(r"[。！？!?；;]", line, maxsplit=1)[0].strip()
+        if not sentence:
+            continue
+        return sentence if len(sentence) <= limit else sentence[:max(0, limit - 1)].rstrip() + "…"
+    return (_MSG_TITLE_FALLBACK or "小满")[:limit]
 
 
 def _quote_for_reply(session_id: str, reply_message_id: int) -> str | None:
@@ -205,99 +201,9 @@ def _quote_for_reply(session_id: str, reply_message_id: int) -> str | None:
     return flat
 
 
-# ---------- 标题 LLM 一句话总结（失败降级 _title_of 截断） ----------
-
-# 同正文复用已生成的标题，避免出站重试/多渠道重复调用 LLM（不影响去重等逻辑）
-_TITLE_LLM_CACHE: dict[str, str] = {}
-_TITLE_LLM_CACHE_MAX = 128
-
-# 各 provider 的 OpenAI 兼容 chat/completions 端点兜底（base_url 未配置时）
-_TITLE_LLM_DEFAULT_BASES = {
-    "deepseek": "https://api.deepseek.com",
-    "dashscope": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-}
-
-
-def _chat_completions_url() -> str:
-    base = config.LLM_BASE_URL.rstrip("/")
-    if not base:
-        base = _TITLE_LLM_DEFAULT_BASES.get(config.LLM_PROVIDER, "")
-    if not base:
-        raise RuntimeError("LLM_BASE_URL 未配置且 provider 无默认端点")
-    if base.endswith("/chat/completions"):
-        return base
-    return base + "/chat/completions"
-
-
-def _clean_llm_title(raw: str | None) -> str:
-    """清洗 LLM 输出：去引号/前后缀说明/markdown 标记，截到标题上限。"""
-    if not raw:
-        return ""
-    line = raw.strip().splitlines()[0].strip()
-    line = line.strip("\"'“”「」『』《》*_#` ")
-    line = re.sub(r"^(标题|总结|title)\s*[:：]\s*", "", line)
-    line = line.strip().rstrip("。！？!?；;,，…")
-    limit = max(4, config.DINGTALK_TITLE_MAX_CHARS)
-    return line[:limit].strip()
-
-
 async def summarize_title(text: str) -> str:
-    """钉钉卡片标题：优先 LLM 一句话总结（≤30 字），任何异常降级首句截断。
-
-    保证返回非空标题且绝不影响发送链路：LLM 未开启/未配置/超时/报错/空结果
-    一律回退 _title_of 截断；正文为空直接用「小满消息」。
-    """
-    fallback = _title_of(text)
-    if not text or not text.strip():
-        return _MSG_TITLE_FALLBACK
-    # 本身足够短就不浪费一次 LLM 调用
-    if len(text.strip()) <= config.DINGTALK_TITLE_MAX_CHARS:
-        return fallback
-    if not config.DINGTALK_TITLE_LLM or not config.llm_configured():
-        return fallback
-    cache_key = hashlib.sha1(text[:2000].encode("utf-8")).hexdigest()
-    cached = _TITLE_LLM_CACHE.get(cache_key)
-    if cached:
-        return cached
-    prompt = (
-        f"请为下面这条消息生成一个不超过{config.DINGTALK_TITLE_MAX_CHARS}个字的中文标题，"
-        "概括核心事件，只输出标题本身：不要引号、不要句末标点、不要任何解释。\n\n"
-        f"消息内容：\n{text[:2000]}"
-    )
-    t0 = time.monotonic()
-    try:
-        async with httpx.AsyncClient(
-                timeout=config.DINGTALK_TITLE_LLM_TIMEOUT) as http:
-            resp = await http.post(
-                _chat_completions_url(),
-                headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
-                json={
-                    "model": config.LLM_MODEL,
-                    "temperature": 0.2,
-                    # 推理模型的思考也计入 token，给足余量避免 finish_reason=length 截空
-                    "max_tokens": 512,
-                    "messages": [{"role": "user", "content": prompt}],
-                })
-        resp.raise_for_status()
-        msg = resp.json()["choices"][0]["message"]
-        # 推理模型（如 deepseek-*）正文可能落在 reasoning_content，
-        # content 为空时从思考尾部提取最后一段候选标题
-        content = msg.get("content") or ""
-        if not content.strip():
-            content = (msg.get("reasoning_content") or "").strip().splitlines()[-1] \
-                if (msg.get("reasoning_content") or "").strip() else ""
-        title = _clean_llm_title(content)
-        if not title:
-            raise ValueError("LLM 返回空标题")
-        _TITLE_LLM_CACHE[cache_key] = title
-        if len(_TITLE_LLM_CACHE) > _TITLE_LLM_CACHE_MAX:
-            _TITLE_LLM_CACHE.pop(next(iter(_TITLE_LLM_CACHE)))
-        _log(f"标题 LLM 总结 ok 耗时={time.monotonic() - t0:.1f}s title={title!r}")
-        return title
-    except Exception as exc:  # noqa: BLE001  降级截断，绝不阻断发送
-        _log(f"标题 LLM 总结降级(截断兜底) 耗时={time.monotonic() - t0:.1f}s "
-             f"原因={type(exc).__name__}: {str(exc)[:120]}")
-        return fallback
+    """标题只取已生成的回复正文，避免把提示词或模型思考内容当成标题。"""
+    return _title_of(text)
 
 
 def markdown_msg_param(title: str, text: str) -> tuple[str, str]:
@@ -1084,7 +990,7 @@ class DingTalkChannel:
         def _masked(u: str) -> str:
             return u.split("?")[0] + "?***"
 
-        # 标题：LLM 一句话总结（失败/关闭降级 _title_of 截断，兜底「小满消息」）
+        # 标题从回复正文提取；引用块不会进入标题。
         title, body = await summarize_title(text), text
         payloads = [
             # 新版：与机器人发送接口同构

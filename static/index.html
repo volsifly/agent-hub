@@ -163,7 +163,8 @@ function addUserBubble(content, id, ch) {
 function addAssistantBubble(content, producer, id, ch) {
   const el = document.createElement("div"); el.className = "msg assistant";
   if (id) el.dataset.mid = id;
-  el.innerHTML = `<div class="who">调度助手 · ${esc(producer || "dispatcher")}${chTag(ch)}</div><div class="bubble">${mdRender(content)}</div>`;
+  const who = producer && producer !== "dispatcher" ? `小满 · ${esc(producer)}` : "小满";
+  el.innerHTML = `<div class="who">${who}${chTag(ch)}</div><div class="bubble">${mdRender(content)}</div>`;
   list.appendChild(el); scroll(); return el;
 }
 function addRunCard(ev) {
@@ -191,6 +192,7 @@ async function loadAgents() {
 }
 
 let lastMsgId = 0;  // 增量轮询水位：只拉取比这更新的消息（含事件产出）
+let lastLocal = null;  // 刚发送的本地用户气泡：{bubble, raw}，用于轮询绑定落库 id 防重复渲染
 
 function renderMessage(m) {
   // 先渲染消息气泡，执行卡片跟随其后（"提问 → 执行过程 → 回答"的阅读顺序）
@@ -216,6 +218,7 @@ async function loadHistory() {
   const r = await fetch(`/api/history?session_id=${SESSION}`);
   const data = await r.json();
   list.innerHTML = "";
+  lastLocal = null;
   if (!data.messages.length) { lastMsgId = 0; note("新对话。试试：@codebuddy 在 workspace 写个输出当前时间的脚本并运行"); return; }
   for (const m of data.messages) renderMessage(m);
   lastMsgId = data.messages[data.messages.length - 1].id;
@@ -230,8 +233,15 @@ async function pollNewMessages() {
     const r = await fetch(`/api/messages?session_id=${SESSION}&after_id=${lastMsgId}`);
     const data = await r.json();
     for (const m of (data.messages || [])) {
-      renderMessage(m);
       lastMsgId = Math.max(lastMsgId, m.id);
+      // 去重：该消息已渲染过（按落库 id），或就是刚发送的那条本地气泡（按内容匹配绑定 id）
+      if (m.id && list.querySelector(`.msg[data-mid="${m.id}"]`)) continue;
+      if (m.role === "user" && lastLocal && !lastLocal.bubble.dataset.mid
+          && lastLocal.raw === m.content) {
+        lastLocal.bubble.dataset.mid = m.id;
+        continue;
+      }
+      renderMessage(m);
     }
   } catch {}
   polling = false;
@@ -337,8 +347,9 @@ async function send() {
       && Date.now() - lastSend.at < 3000) return;
   lastSend = { content, at: Date.now() };
   input.value = ""; input.style.height = "auto";
-  addUserBubble(content + (pendingFiles.length
-    ? "\n\n" + pendingFiles.map(f => `📎 ${esc(f.name)}`).join("\n") : ""));
+  lastLocal = { bubble: addUserBubble(content + (pendingFiles.length
+    ? "\n\n" + pendingFiles.map(f => `📎 ${esc(f.name)}`).join("\n") : "")),
+    raw: content };
   const sendBtn = $("#send");
   sendBtn.disabled = true;
   try {

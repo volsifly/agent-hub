@@ -2,5 +2,6 @@ agentscope>=2.0
 fastapi>=0.110
 uvicorn[standard]>=0.29
 python-dotenv>=1.0
+apscheduler>=3.10  # 定时任务调度器（app/scheduler.py；缺失时自动降级内置轮询实现）
 # 钉钉通道（可选）：Stream 模式用到的 websockets/cryptography/httpx 已随现有依赖可用，无需额外安装
 socksio>=1.0  # httpx[socks]：SOCKS 代理环境下 httpx 客户端（调度 LLM/钉钉）需要

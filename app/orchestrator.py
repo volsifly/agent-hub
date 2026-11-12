@@ -7,10 +7,13 @@
 """
 import asyncio
 import mimetypes
+import os
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from agentscope.agent import Agent, ContextConfig, ReActConfig
 from agentscope.credential import (
@@ -30,6 +33,53 @@ from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
 
 from . import cli_agents, config, db, io_layers
+
+# 用户默认看到的时区；保留 IANA 名称，便于以后调整。
+DEFAULT_SHOW_TZ = "Asia/Shanghai"
+
+
+def _local_timezone_name(local_time: datetime) -> str:
+    """尽可能保留系统时区的 IANA 名称，无法获取时使用时区缩写。"""
+    configured = os.environ.get("TZ", "").lstrip(":")
+    if configured and not configured.startswith("/"):
+        try:
+            ZoneInfo(configured)
+            return configured
+        except (ZoneInfoNotFoundError, ValueError):
+            return local_time.tzname() or "local"
+    if configured:
+        return local_time.tzname() or "local"
+    try:
+        path = Path("/etc/localtime").resolve()
+        marker = "/zoneinfo/"
+        if marker in str(path):
+            return str(path).split(marker, 1)[1]
+    except OSError:
+        pass
+    return local_time.tzname() or "local"
+
+
+def _system_time_reminder(now: datetime | None = None) -> str:
+    """同一时间点的 UTC、服务器本地和默认展示时区。"""
+    utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    local = utc.astimezone()
+    local_name = _local_timezone_name(local)
+    try:
+        show_zone = ZoneInfo(DEFAULT_SHOW_TZ)
+        show_name = DEFAULT_SHOW_TZ
+    except (ZoneInfoNotFoundError, ValueError):
+        show_zone = timezone(timedelta(hours=8))
+        show_name = "UTC+08:00 (Asia/Shanghai 时区数据不可用)"
+    shown = utc.astimezone(show_zone)
+    lines = ["<system-reminder>",
+             f"<current-time>{utc.isoformat(timespec='seconds')}</current-time>",
+             "<timezone>UTC</timezone>",
+             f"<current-time-local>{local.isoformat(timespec='seconds')} {local_name}</current-time-local>"]
+    if local_name != show_name:
+        lines.append(f"<current-time-default>{shown.isoformat(timespec='seconds')} {show_name}</current-time-default>")
+    lines.append("</system-reminder>")
+    return "\n".join(lines)
+
 
 # 系统提示模板：{agents_md} 会在每次事件处理时用 AGENTS.md 当前内容替换（默认注入 + 自我可改）
 SYS_PROMPT = """你是 Agent-Hub 的调度员（dispatcher），**事件驱动**：每次被调用都是在处理一条输入事件\
@@ -81,6 +131,8 @@ CLI session 延续上下文；同一件事的多轮派发建议传相同 session
 - read_task_logs(limit, task_id)：任务台账与 CLI 执行记录（状态、退出码、输出摘要）。
 - read_agent_profiles：各 agent 能力摸底报告（版本/MCP/Skills/Session/额度线索，定时更新）。\
 用户问"某 agent 能做什么/有哪些 MCP/额度"时查它回答。
+- schedule_*（create/list/update/delete/run_now/logs）：定时任务管理。用户要"定时/每天/\
+每隔一段时间执行某命令"或"定时让小满干活"时用它们，写法见 scheduled-tasks skill。
 
 ## 自我进化（记忆 → Skill → 程序，三级递进）
 - **记忆级**：AGENTS.md（核心记忆）**默认注入**你的系统提示；用 write_agents_md 修改来沉淀\
@@ -278,7 +330,10 @@ description: 调度员自身的程序信息：架构、事件流、工具清单�
   send_file（本机文件→用户钉钉直发，不挂回复）、
   read_memory、write_memory、
   read_agents_md、write_agents_md、write_skill、self_evolve（委派 CLI agent 修改本项目代码）、
-  restart_self（重启使程序改动生效）。
+  restart_self（重启使程序改动生效）、
+  schedule_create / schedule_list / schedule_update / schedule_delete / \
+  schedule_run_now / schedule_logs（定时任务：cron 或固定间隔触发 command/agent 两类，\
+  详见 scheduled-tasks skill）。
 - 自进化三级通道：①write_agents_md 改 AGENTS.md（默认注入的核心记忆，即时生效）；
   ②write_skill 写自定义 skill（目录 {config.CUSTOM_SKILLS_DIR}，即时加载）；
   ③程序级：self_evolve(goal, agent) 委派 CLI agent 修改项目代码（自动附项目简报与安全规则，
@@ -416,14 +471,18 @@ def _build_skills() -> list["Skill"]:
         for n, d, md in mds
     ]
     skills.append(_build_dispatcher_self_skill())
-    # 调度员自建 skill（data/skills/*.md）：自我进化产物，每次事件处理动态加载
+    # 调度员自建 skill：data/skills/*.md（write_skill 写入）与 data/skills/<name>/SKILL.md
+    # （目录式，含多文件资料），每次事件处理动态加载
     if config.CUSTOM_SKILLS_DIR.exists():
-        for f in sorted(config.CUSTOM_SKILLS_DIR.glob("*.md")):
+        for f in sorted(list(config.CUSTOM_SKILLS_DIR.glob("*.md"))
+                        + list(config.CUSTOM_SKILLS_DIR.glob("*/SKILL.md"))):
             try:
                 md = f.read_text(encoding="utf-8")
                 desc = md.split("description:")[-1].splitlines()[0].strip() or f.stem
-                skills.append(Skill(name=f.stem, description=desc[:120], dir=str(f.parent),
-                                    markdown=md, updated_at=f.stat().st_mtime))
+                name = f.parent.name if f.name == "SKILL.md" else f.stem
+                skills.append(Skill(name=name, description=desc[:120],
+                                    dir=str(f.parent), markdown=md,
+                                    updated_at=f.stat().st_mtime))
             except Exception:  # noqa: BLE001
                 continue
     return skills
@@ -952,6 +1011,134 @@ def _make_attach_file_tool(session_id: str, task_id: str | None,
     return attach_file
 
 
+def _fmt_job_row(row: dict) -> str:
+    """scheduled_jobs 行 → 给 LLM 看的单行摘要。"""
+    trig = (f"cron {row['cron']}" if row["trigger_type"] == "cron"
+            else f"每 {row['interval_seconds']} 秒")
+    state = "启用" if row["enabled"] else "禁用"
+    payload = (row["payload"] or "").replace("\n", " ")[:80]
+    extra = f" session_key={row['session_key']}" if row.get("session_key") else ""
+    if row["kind"] == "command":
+        extra += f" timeout={row['timeout_seconds']}s"
+    return (f"#{row['id']} [{row['kind']}] {row['name']}｜{trig}｜{state}"
+            f"｜上次: {row['last_run_at'] or '—'} {row['last_status'] or ''}"
+            f"｜下次: {row['next_run_at'] or '—'}{extra}\n    payload: {payload}")
+
+
+def _make_schedule_tools() -> list:
+    """定时任务管理工具（数据在 scheduled_jobs / scheduled_job_runs 表，见 app/scheduler.py）。"""
+    from . import scheduler
+
+    async def schedule_create(name: str, kind: str, trigger: str, payload: str,
+                              session_key: str = "",
+                              timeout_seconds: int = 300) -> str:
+        """创建一个定时任务（cron 或固定间隔触发）。
+
+        Args:
+            name: 任务名（唯一，中文/英文均可，后续按 id 或名字管理）。
+            kind: 任务类型。"command"=直接执行 shell 命令；"agent"=把 payload 作为
+                一条用户消息交给调度员（小满）按正常流程判断并派发 CLI agent。
+            trigger: 触发规则。cron 写标准 5 段表达式（"分 时 日 月 周"，如
+                "0 9 * * 1-5"=工作日 9 点、"*/10 * * * *"=每 10 分钟），可直接传
+                或加前缀 "cron:"；固定间隔写 "interval:秒数"（也接受 5m/1h，如
+                "interval:300"=每 5 分钟）。最短间隔 10 秒。
+            payload: 任务内容。command=要执行的 shell 命令；agent=给调度员的
+                prompt（自包含的任务说明，调度员会像收到用户消息一样处理）。
+            session_key: 可选，仅 agent 类型：CLI session 复用 key，同一件事的
+                周期任务传相同值可延续上下文。
+            timeout_seconds: 可选，仅 command 类型：单次执行超时秒数，默认 300。
+        """
+        try:
+            row = scheduler.create_job(name, kind, trigger, payload,
+                                       session_key=session_key,
+                                       timeout_seconds=timeout_seconds)
+        except ValueError as exc:
+            return f"创建失败：{exc}"
+        return (f"定时任务已创建：#{row['id']} 「{row['name']}」（{row['kind']}，"
+                f"下次触发 {row['next_run_at']}）。"
+                f"{'注意：调度器按周期自动执行。' if row['enabled'] else ''}")
+
+    async def schedule_list() -> str:
+        """列出全部定时任务：id/名称/类型/触发规则/启用状态/上次执行/下次执行。"""
+        rows = scheduler.list_jobs()
+        if not rows:
+            return "（还没有定时任务。用 schedule_create 创建；触发写法见其说明。）"
+        return (f"共 {len(rows)} 个定时任务（时区 Asia/Shanghai，"
+                f"调度后端 {scheduler.backend_name()}）：\n"
+                + "\n".join(_fmt_job_row(r) for r in rows))
+
+    async def schedule_update(id: int, name: str = "", kind: str = "",
+                              trigger: str = "", payload: str = "",
+                              session_key: str = "", timeout_seconds: int = 0,
+                              enabled: bool | None = None) -> str:
+        """修改定时任务（只传要改的字段；空值=不改）。改触发规则即时生效。
+
+        Args:
+            id: 任务 id（schedule_list 里的 #编号）。
+            name: 新任务名（可选）。
+            kind: 新类型 command / agent（可选）。
+            trigger: 新触发规则，写法同 schedule_create（可选）。
+            payload: 新任务内容（可选）。
+            session_key: agent 类型的 CLI session 复用 key（可选）。
+            timeout_seconds: command 单次执行超时秒数（可选，0=不改）。
+            enabled: 启用/禁用。传 true 启用、false 禁用；禁用后到点不触发，
+                配置保留，随时可再启用。
+        """
+        fields: dict = {"name": name, "kind": kind, "trigger": trigger,
+                        "payload": payload, "session_key": session_key,
+                        "timeout_seconds": timeout_seconds or ""}
+        if enabled is not None:
+            fields["enabled"] = bool(enabled)
+        try:
+            row = scheduler.update_job(int(id), **fields)
+        except ValueError as exc:
+            return f"更新失败：{exc}"
+        return (f"已更新定时任务 #{row['id']} 「{row['name']}」"
+                f"（{'启用' if row['enabled'] else '禁用'}，"
+                f"下次触发 {row['next_run_at'] or '—'}）。")
+
+    async def schedule_delete(id: int) -> str:
+        """删除定时任务（连同其执行历史，不可恢复；想暂停用 schedule_update 禁用）。"""
+        if not scheduler.delete_job(int(id)):
+            return f"删除失败：定时任务 {id} 不存在"
+        return f"定时任务 {id} 已删除（含执行历史）。"
+
+    async def schedule_run_now(id: int) -> str:
+        """立即手动触发一次定时任务（不影响周期排程；也会记入执行历史）。"""
+        result = await scheduler.run_job_once(int(id), manual=True)
+        if not result.get("ok"):
+            return f"触发失败：{result.get('error')}"
+        if result.get("task_id"):
+            return (f"已触发（agent 类）：注入调度员事件队列 task_id={result['task_id']}，"
+                    f"小满正在按正常流程处理，完成后按任务完成钩子汇报。")
+        return (f"已触发（command 类）：status={result['status']} "
+                f"exit={result.get('exit_code')} 耗时 {result['duration_ms']}ms"
+                + (f"；错误：{result['error']}" if result.get("error") else ""))
+
+    async def schedule_logs(id: int, limit: int = 5) -> str:
+        """查看定时任务的执行历史（stdout/stderr/退出码/耗时，新→旧）。
+
+        Args:
+            id: 任务 id。
+            limit: 最近多少条，默认 5，最大 50。
+        """
+        rows = scheduler.list_runs(int(id), limit)
+        if not rows:
+            return f"（定时任务 {id} 还没有执行记录）"
+        lines = []
+        for r in rows:
+            head = (f"[{r['started_at']}] #{r['id']} {r['trigger']} {r['status']}"
+                    f" exit={r['exit_code']} {r['duration_ms']}ms")
+            if r.get("error"):
+                head += f" 错误：{r['error']}"
+            body = (r.get("stdout") or "").strip()[-600:]
+            lines.append(head + (f"\n    输出：{body}" if body else ""))
+        return "\n".join(lines)
+
+    return [schedule_create, schedule_list, schedule_update, schedule_delete,
+            schedule_run_now, schedule_logs]
+
+
 def extract_text(msg) -> str:
     """从 Msg.content 提取纯文本（content 可能是 str 或 block 列表）。"""
     content = getattr(msg, "content", "")
@@ -978,7 +1165,7 @@ async def run_event_dispatcher(session_id: str, message_id: int | None,
     一次纯文本（附带本地图片路径）并记录日志，不阻塞事件流。
     """
     ensure_core_files()
-    sys_prompt = SYS_PROMPT.replace("{agents_md}", load_agents_md())
+    sys_prompt = SYS_PROMPT.replace("{agents_md}", load_agents_md()) + "\n\n" + _system_time_reminder()
     side_effects = {"dispatched": 0}
     # 本次事件处理中调度员 attach_file 挂上的出站附件（回复落库后绑定 message_id）
     outbound_atts: list = []
@@ -1006,6 +1193,7 @@ async def run_event_dispatcher(session_id: str, message_id: int | None,
                    _make_attach_file_tool(session_id, task_id, outbound_atts),
                    *_make_memory_tools(),
                    *_make_self_evolution_tools(),
+                   *_make_schedule_tools(),
                    *_make_program_evolution_tools(session_id, message_id, emit,
                                                  side_effects=side_effects)):
             await toolkit.add_tool(FunctionTool(

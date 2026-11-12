@@ -148,6 +148,44 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_event_logs_created
                 ON event_logs(created_at);
+
+            CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                name            TEXT NOT NULL UNIQUE,       -- 任务名（唯一，便于人读）
+                kind            TEXT NOT NULL DEFAULT 'command'
+                                CHECK(kind IN ('command', 'agent')),   -- command=shell | agent=呼叫调度员
+                trigger_type    TEXT NOT NULL DEFAULT 'cron'
+                                CHECK(trigger_type IN ('cron', 'interval')),
+                cron            TEXT NOT NULL DEFAULT '',   -- 标准 5 段 cron 表达式（trigger_type=cron 时）
+                interval_seconds INTEGER,                   -- 固定间隔秒数（trigger_type=interval 时）
+                payload         TEXT NOT NULL,              -- command: shell 命令；agent: 注入调度员的 prompt
+                session_key     TEXT NOT NULL DEFAULT '',   -- agent 可选：CLI session 复用 key
+                timeout_seconds INTEGER NOT NULL DEFAULT 300,  -- command 单次执行超时（秒）
+                enabled         INTEGER NOT NULL DEFAULT 1,
+                last_run_at     TEXT,                       -- 上次触发时间（ISO 本地）
+                last_status     TEXT NOT NULL DEFAULT '',   -- 上次结果：ok|failed|timeout|dispatched
+                next_run_at     TEXT,                       -- 下次触发时间（展示用，重启后重算）
+                created_at      TEXT NOT NULL,
+                updated_at      TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_enabled
+                ON scheduled_jobs(enabled, id);
+
+            CREATE TABLE IF NOT EXISTS scheduled_job_runs (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id      INTEGER NOT NULL,
+                trigger     TEXT NOT NULL DEFAULT 'schedule',  -- schedule=按周期 | manual=手动立即执行
+                status      TEXT NOT NULL DEFAULT 'running',  -- running|ok|failed|timeout|dispatched
+                exit_code   INTEGER,                          -- command 的退出码（agent 类为空）
+                stdout      TEXT NOT NULL DEFAULT '',         -- command 输出（agent 类为注入说明）
+                stderr      TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER,
+                error       TEXT,
+                started_at  TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_job
+                ON scheduled_job_runs(job_id, id);
             """
         )
         # 幂等列迁移：旧库缺列时补齐（不影响既有数据与启动）

@@ -21,7 +21,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
-from . import config, db, task_queue
+from . import config, db, scheduler, task_queue
 
 router = APIRouter(prefix="/admin")
 
@@ -330,6 +330,87 @@ async def admin_get_run(request: Request, run_id: int):
     return row
 
 
+# ---------- 1.5) 定时任务管理（scheduled_jobs / scheduled_job_runs） ----------
+
+def _job_view(row: dict) -> dict:
+    """scheduled_jobs 行 → API 出参（payload 截断，触发规则转人话）。"""
+    trig = (f"cron {row['cron']}" if row["trigger_type"] == "cron"
+            else f"每 {row['interval_seconds']} 秒")
+    return {**row,
+            "payload": (row.get("payload") or "")[:300],
+            "trigger_desc": trig}
+
+
+@router.get("/api/schedules")
+async def admin_list_schedules(request: Request):
+    _check_token(request)
+    jobs = [_job_view(r) for r in scheduler.list_jobs()]
+    return {"jobs": jobs, "count": len(jobs),
+            "scheduler_running": scheduler.scheduler_running(),
+            "backend": scheduler.backend_name(), "timezone": scheduler.TZ_NAME}
+
+
+@router.post("/api/schedules")
+async def admin_create_schedule(request: Request):
+    _check_token(request)
+    body = await request.json()
+    try:
+        row = scheduler.create_job(
+            (body.get("name") or "").strip(), (body.get("kind") or "").strip(),
+            (body.get("trigger") or "").strip(), (body.get("payload") or "").strip(),
+            session_key=(body.get("session_key") or "").strip(),
+            timeout_seconds=body.get("timeout_seconds") or None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "job": _job_view(row)}
+
+
+@router.post("/api/schedules/{job_id}/update")
+async def admin_update_schedule(request: Request, job_id: int):
+    _check_token(request)
+    body = await request.json()
+    allowed = {"name", "kind", "trigger", "payload", "session_key",
+               "timeout_seconds", "enabled"}
+    fields = {k: body[k] for k in allowed if k in body}
+    if not fields:
+        raise HTTPException(status_code=400, detail="没有要更新的字段")
+    try:
+        row = scheduler.update_job(job_id, **fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "job": _job_view(row)}
+
+
+@router.post("/api/schedules/{job_id}/run")
+async def admin_run_schedule(request: Request, job_id: int):
+    """立即手动触发一次：后台执行（command 可能耗时），结果落 scheduled_job_runs。"""
+    _check_token(request)
+    row = scheduler.get_job(job_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="定时任务不存在")
+    import asyncio
+    asyncio.create_task(scheduler.run_job_once(job_id, manual=True))
+    return {"ok": True, "job_id": job_id, "name": row["name"],
+            "note": "已在后台触发，稍后点「日志」查看执行结果"}
+
+
+@router.delete("/api/schedules/{job_id}")
+async def admin_delete_schedule(request: Request, job_id: int):
+    _check_token(request)
+    if not scheduler.delete_job(job_id):
+        raise HTTPException(status_code=404, detail="定时任务不存在")
+    return {"ok": True, "job_id": job_id, "note": "已删除（含执行历史）"}
+
+
+@router.get("/api/schedules/{job_id}/runs")
+async def admin_schedule_runs(request: Request, job_id: int, limit: int = 10):
+    _check_token(request)
+    limit = max(1, min(limit, 50))
+    row = scheduler.get_job(job_id)
+    return {"job": _job_view(row) if row else None,
+            "runs": scheduler.list_runs(job_id, limit)}
+
+
 # ---------- 2) 运行日志 ----------
 
 @router.get("/api/logs")
@@ -372,47 +453,90 @@ def _skill_dir() -> Path:
     return config.CUSTOM_SKILLS_DIR.resolve()
 
 
+def _skill_files() -> list[Path]:
+    """全部 skill 文件：平铺 *.md（write_skill 产物）+ 目录式 */SKILL.md。"""
+    d = _skill_dir()
+    return sorted(list(d.glob("*.md")) + list(d.glob("*/SKILL.md")))
+
+
+def _resolve_skill_path(name: str = "", rel_path: str = "") -> Path:
+    """按 name（平铺 <name>.md）或相对路径（如 scheduled-tasks/SKILL.md）定位文件。
+
+    全部做 resolve 后前缀校验，只允许 *.md，杜绝目录穿越。
+    """
+    d = _skill_dir()
+    if rel_path:
+        p = (d / rel_path).resolve()
+        if not str(p).startswith(str(d) + os.sep):
+            raise HTTPException(status_code=400, detail="路径越界")
+    else:
+        p = _safe_child(d, f"{name}.md", must_exist=False)
+    if p.suffix != ".md":
+        raise HTTPException(status_code=400, detail="只允许编辑 .md 文件")
+    return p
+
+
 def _describe_skill(path: Path) -> dict:
     text = path.read_text(encoding="utf-8", errors="replace")
     desc = ""
-    for line in text.splitlines():
-        s = line.strip()
-        if s.startswith(("# ", "## ")) and len(s) > 2:
-            desc = s.lstrip("# ").strip()
-            break
+    m = None
+    import re as _re
+    fm = _re.match(r"\A---\s*\n(.*?)\n---", text, _re.DOTALL)
+    if fm:  # frontmatter 里的 description 优先
+        for line in fm.group(1).splitlines():
+            if line.strip().startswith("description:"):
+                desc = line.split("description:", 1)[1].strip()
+                break
+    if not desc:
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith(("# ", "## ")) and len(s) > 2:
+                desc = s.lstrip("# ").strip()
+                break
+    d = _skill_dir()
+    rel = path.relative_to(d).as_posix()
+    is_dir_style = path.name == "SKILL.md"
     st = path.stat()
-    return {"name": path.stem, "file": path.name, "description": desc[:120],
-            "size": st.st_size, "mtime": time.strftime(
-                "%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))}
+    return {"name": path.parent.name if is_dir_style else path.stem,
+            "file": path.name, "path": rel, "dir_style": is_dir_style,
+            "description": desc[:120], "size": st.st_size,
+            "mtime": time.strftime("%Y-%m-%d %H:%M:%S",
+                                   time.localtime(st.st_mtime))}
 
 
 @router.get("/api/skills")
 async def admin_list_skills(request: Request):
     _check_token(request)
     d = _skill_dir()
-    return {"skills": [_describe_skill(p) for p in sorted(d.glob("*.md"))],
+    return {"skills": [_describe_skill(p) for p in _skill_files()],
             "dir": str(d)}
 
 
 @router.get("/api/skills/view")
-async def admin_view_skill(request: Request, name: str):
+async def admin_view_skill(request: Request, name: str = "", path: str = ""):
     _check_token(request)
-    p = _safe_child(_skill_dir(), f"{name}.md")
-    return {"name": name, "content": p.read_text(encoding="utf-8",
-                                                 errors="replace")}
+    p = _resolve_skill_path(name, path)
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return {"name": name or p.stem, "path": p.relative_to(_skill_dir()).as_posix(),
+            "content": p.read_text(encoding="utf-8", errors="replace")}
 
 
 @router.post("/api/skills/save")
 async def admin_save_skill(request: Request):
     _check_token(request)
     body = await request.json()
-    name, content = (body.get("name") or "").strip(), body.get("content")
-    if not name or content is None or len(content) > EDIT_MAX_BYTES:
+    name = (body.get("name") or "").strip()
+    rel_path = (body.get("path") or "").strip()
+    content = body.get("content")
+    if not (name or rel_path) or content is None or len(content) > EDIT_MAX_BYTES:
         raise HTTPException(status_code=400, detail="参数缺失或内容过大")
-    p = _safe_child(_skill_dir(), f"{name}.md", must_exist=False)
+    p = _resolve_skill_path(name, rel_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
     bak = _backup(p)
     p.write_text(content, encoding="utf-8")  # skill 每次事件处理动态加载，即时生效
-    return {"ok": True, "name": name, "backup": str(bak) if bak else None,
+    return {"ok": True, "name": name or p.stem, "path": p.relative_to(_skill_dir()).as_posix(),
+            "backup": str(bak) if bak else None,
             "note": "保存即时生效（调度员每次事件处理时动态加载 data/skills）"}
 
 

@@ -65,6 +65,7 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
     <button data-tab="agents">Agent 管理</button>
     <button data-tab="settings">设置</button>
     <button data-tab="tasks">任务</button>
+    <button data-tab="schedules">定时任务</button>
     <button data-tab="logs">运行日志</button>
     <button data-tab="skills">Skills</button>
     <button data-tab="memory">记忆</button>
@@ -146,6 +147,38 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
         </select>
         <button class="act" onclick="loadRuns()">刷新</button></div>
       <div id="runs-table"></div>
+    </div>
+  </section>
+
+  <section id="tab-schedules" class="hidden">
+    <div class="card">
+      <div class="row"><b>定时任务（scheduled_jobs，时区 Asia/Shanghai）</b>
+        <button class="act" onclick="loadSchedules()">刷新</button>
+        <span class="dim" id="sched-status"></span></div>
+      <div id="schedules-table"></div>
+    </div>
+    <div class="card">
+      <div class="row"><b>新建定时任务</b>
+        <span class="dim">trigger 写法：cron 五段 "0 9 * * 1-5"，或固定间隔 "interval:300"（也接受 5m/1h），最短 10 秒</span></div>
+      <div class="row">
+        <div class="field"><label>名称（唯一）</label><input id="sched.name" placeholder="每日备份"></div>
+        <div class="field"><label>类型</label>
+          <select id="sched.kind">
+            <option value="command">command（执行 shell 命令）</option>
+            <option value="agent">agent（呼叫小满干活）</option>
+          </select></div>
+        <div class="field"><label>触发规则</label><input id="sched.trigger" placeholder="0 9 * * 1-5 或 interval:300"></div>
+      </div>
+      <div class="field"><label>payload — command=shell 命令；agent=给小满的任务说明</label>
+        <textarea id="sched.payload" style="min-height:70px"></textarea></div>
+      <div class="row">
+        <div class="field"><label>session_key（可选，agent 类复用 CLI 会话）</label><input id="sched.session_key"></div>
+        <div class="field"><label>超时秒数（可选，仅 command，默认 300）</label>
+          <input type="number" id="sched.timeout_seconds" min="1" step="1"></div>
+        <div class="field" style="justify-content:flex-end">
+          <label>&nbsp;</label>
+          <button class="act" onclick="createSchedule()">创建</button></div>
+      </div>
     </div>
   </section>
 
@@ -259,6 +292,7 @@ document.querySelectorAll("#nav button").forEach(b => b.onclick = () => {
   document.querySelectorAll("main > section").forEach(s => s.classList.add("hidden"));
   $("tab-" + b.dataset.tab).classList.remove("hidden");
   ({overview: loadOverview, tasks: () => { loadTasks(); loadRuns(); },
+    schedules: loadSchedules,
     logs: loadLogs, skills: loadSkills, memory: loadMemory,
     channels: loadChannels, agents: loadAgents, settings: loadSettings})[b.dataset.tab]();
 });
@@ -520,6 +554,82 @@ async function taskAct(id, act) {
   } catch (e) { toast("操作失败：" + e.message); }
 }
 
+// ---- 定时任务 ----
+async function loadSchedules() {
+  try {
+    const d = await api("schedules");
+    $("sched-status").innerHTML =
+      `调度器 ${d.scheduler_running ? `<span class="badge ok">运行中</span>` : `<span class="badge failed">未运行</span>`}（${esc(d.backend)} · ${esc(d.timezone)}）`;
+    $("schedules-table").innerHTML = d.jobs.length ? `<table>
+      <tr><th>#</th><th>名称</th><th>类型</th><th>触发</th><th>状态</th>
+      <th>上次执行</th><th>下次执行</th><th>payload</th><th>操作</th></tr>
+      ${d.jobs.map(j => `<tr>
+        <td>${j.id}</td>
+        <td title="${esc(j.payload)}">${esc(j.name)}</td>
+        <td>${j.kind === "command" ? "command" : "agent"}</td>
+        <td class="dim">${esc(j.trigger_desc)}${j.timeout_seconds ? `<br><span class="dim">超时 ${j.timeout_seconds}s</span>` : ""}${j.session_key ? `<br><span class="dim">key: ${esc(j.session_key)}</span>` : ""}</td>
+        <td>${j.enabled ? `<span class="badge ok">启用</span>` : `<span class="badge cancelled">禁用</span>`}</td>
+        <td class="dim">${fmt(j.last_run_at)}${j.last_status ? ` ${badge(j.last_status)}` : ""}</td>
+        <td class="dim">${fmt(j.next_run_at)}</td>
+        <td style="max-width:240px" class="dim">${esc((j.payload||"").slice(0,100))}</td>
+        <td style="white-space:nowrap">
+          <button class="act" onclick="scheduleRun(${j.id})">立即执行</button>
+          <button class="act" onclick="scheduleToggle(${j.id}, ${j.enabled ? "false" : "true"})">${j.enabled ? "禁用" : "启用"}</button>
+          <button class="act" onclick="scheduleLogs(${j.id})">日志</button>
+          <button class="act danger" onclick="scheduleDelete(${j.id})">删除</button>
+        </td></tr>`).join("")}</table>` : `<span class="dim">暂无定时任务，用下方表单创建</span>`;
+  } catch (e) { toast("定时任务加载失败：" + e.message); }
+}
+async function createSchedule() {
+  const v = id => $(id).value.trim();
+  try {
+    const d = await api("schedules", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name: v("sched.name"), kind: v("sched.kind"),
+        trigger: v("sched.trigger"), payload: $("sched.payload").value.trim(),
+        session_key: v("sched.session_key"),
+        timeout_seconds: parseInt(v("sched.timeout_seconds") || "0", 10) || null})});
+    toast(`已创建「${d.job.name}」，下次触发 ${d.job.next_run_at || "-"}`);
+    ["sched.name","sched.trigger","sched.payload","sched.session_key","sched.timeout_seconds"].forEach(id => $(id).value = "");
+    loadSchedules();
+  } catch (e) { toast("创建失败：" + e.message); }
+}
+async function scheduleToggle(id, enabled) {
+  try {
+    await api(`schedules/${id}/update`, {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({enabled})});
+    toast(enabled ? "已启用" : "已禁用（配置保留，随时可再启用）");
+    loadSchedules();
+  } catch (e) { toast("操作失败：" + e.message); }
+}
+async function scheduleRun(id) {
+  try {
+    const d = await api(`schedules/${id}/run`, {method: "POST"});
+    toast(d.note || "已触发");
+  } catch (e) { toast("触发失败：" + e.message); }
+}
+async function scheduleDelete(id) {
+  if (!confirm(`删除定时任务 #${id}？（连同执行历史，不可恢复；只想暂停请用「禁用」）`)) return;
+  try {
+    await api(`schedules/${id}`, {method: "DELETE"});
+    toast("已删除");
+    loadSchedules();
+  } catch (e) { toast("删除失败：" + e.message); }
+}
+async function scheduleLogs(id) {
+  try {
+    const d = await api(`schedules/${id}/runs?limit=20`);
+    const rows = (d.runs || []).map(r => `<tr>
+      <td class="dim">${fmt(r.started_at)}</td><td>${r.trigger === "manual" ? "手动" : "周期"}</td>
+      <td>${badge(r.status)}</td><td>${r.exit_code ?? "-"}</td><td>${r.duration_ms ?? "-"}ms</td>
+      <td style="max-width:420px" class="dim">${esc((r.stdout||"").slice(-200) || (r.stderr||"").slice(-120) || (r.error||""))}</td></tr>`).join("");
+    openModal(`定时任务 #${id}「${esc((d.job||{}).name || "")}」执行历史（新→旧）`,
+      rows ? `<table><tr><th>开始时间</th><th>触发</th><th>状态</th><th>退出码</th><th>耗时</th><th>输出尾部</th></tr>${rows}</table>`
+           : `<span class="dim">还没有执行记录</span>`);
+  } catch (e) { toast("日志加载失败：" + e.message); }
+}
+
 // ---- 日志 ----
 async function loadLogs() {
   try {
@@ -545,31 +655,33 @@ async function loadSkills() {
   try {
     const d = await api("skills");
     $("skill-name").innerHTML = d.skills.map(s =>
-      `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("")
+      `<option value="${esc(s.path)}">${esc(s.name)}（${s.dir_style ? "目录" : "平铺"}）</option>`).join("")
       || `<option value="">（无 skill）</option>`;
     $("skills-table").innerHTML = d.skills.length ? `<table>
-      <tr><th>名称</th><th>描述</th><th>修改时间</th></tr>
+      <tr><th>名称</th><th>文件</th><th>描述</th><th>修改时间</th></tr>
       ${d.skills.map(s => `<tr><td>${esc(s.name)}</td>
+        <td class="dim">${esc(s.path)}</td>
         <td class="dim">${esc(s.description)}</td><td class="dim">${esc(s.mtime)}</td></tr>`).join("")}
-      </table><div class="dim">目录：${esc(d.dir)}</div>` : "";
+      </table><div class="dim">目录：${esc(d.dir)}（平铺 *.md 与目录式 <name>/SKILL.md 均加载，即时生效）</div>` : "";
   } catch (e) { toast("Skills 加载失败：" + e.message); }
 }
 async function loadSkill() {
-  const name = $("skill-name").value;
-  if (!name) return;
+  const path = $("skill-name").value;
+  if (!path) return;
   try {
-    const d = await api(`skills/view?name=${encodeURIComponent(name)}`);
+    const d = await api(`skills/view?path=${encodeURIComponent(path)}`);
     $("skill-editor").classList.remove("hidden");
-    $("skill-title").textContent = "编辑：" + name + ".md";
+    $("skill-title").textContent = "编辑：" + path;
     $("skill-content").value = d.content;
   } catch (e) { toast("读取失败：" + e.message); }
 }
 async function saveSkill() {
-  const name = $("skill-name").value;
+  const path = $("skill-name").value;
+  if (!confirm("保存修改到 " + path + "？（自动 .bak 备份，即时生效）")) return;
   try {
     const d = await api("skills/save", {method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({name, content: $("skill-content").value})});
+      body: JSON.stringify({path, content: $("skill-content").value})});
     toast("已保存" + (d.backup ? "（备份 " + d.backup + "）" : "") + "，即时生效");
     loadSkills();
   } catch (e) { toast("保存失败：" + e.message); }

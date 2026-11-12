@@ -14,7 +14,7 @@ from pathlib import Path
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import agent_profiles, config, db, dingtalk, events, orchestrator, pipeline, profile_sessions, settings, task_queue, wechat
+from . import agent_profiles, config, db, dingtalk, events, orchestrator, pipeline, profile_sessions, scheduler, settings, task_queue, wechat
 
 
 def _safe_sync_profile_sessions() -> None:
@@ -59,6 +59,8 @@ async def lifespan(app: FastAPI):
         print(f"[server] 启动对账失败（忽略）: {type(exc).__name__}: {exc}",
               flush=True)
     agent_profiles.start_background_survey()
+    # 定时任务调度器（cron / 固定间隔；command + agent 两类，重启自动恢复）
+    await scheduler.start()
     # 用量快照自动清理（默认每 6 小时，保留 7 天；失败只记日志不影响服务）
     from . import quota
     quota.start_cleanup_task()
@@ -77,6 +79,7 @@ async def lifespan(app: FastAPI):
     await dingtalk.stop()
     email_task.cancel()
     await agent_profiles.stop_background_survey()
+    await scheduler.stop()
     from . import quota
     await quota.stop_cleanup_task()
     await events.stop()

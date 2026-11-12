@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from pathlib import Path
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 from . import agent_profiles, config, db, dingtalk, events, orchestrator, pipeline, profile_sessions, settings, task_queue, wechat
@@ -303,6 +303,45 @@ async def messages_after(session_id: str = "default", after_id: int = 0, limit: 
     """增量拉取新消息（含关联执行记录与附件）——前端轮询事件产出用。"""
     msgs = _with_attachments(db.get_messages_after(after_id, session_id, limit))
     return {"session_id": session_id, "after_id": after_id, "messages": msgs}
+
+
+@app.get("/api/stream")
+async def message_stream(request: Request, session_id: str = "default", after_id: int = 0):
+    """SSE 实时推送新消息（web 前端用 EventSource 订阅，替代定时轮询）。
+
+    实现取的是"服务端代劳的增量检查"：每秒查一次 db 增量（在线程池，不阻塞事件
+    循环），有新消息立即以 SSE 事件下发——客户端体感即"推送"，且没有跨线程
+    消息总线的复杂性（db.insert_message 的调用点分散在异步/同步多种上下文）。
+    EventSource 断线自动重连（同 URL 旧 after_id 重投，前端按消息 id 去重兜底）；
+    每约 15s 发一行注释心跳防中间层断开空闲连接。
+    """
+    async def gen():
+        last = after_id
+        ticks = 0
+        while True:
+            try:
+                msgs = await asyncio.to_thread(
+                    lambda: _with_attachments(
+                        db.get_messages_after(last, session_id, 50)))
+                for m in msgs:
+                    last = max(last, m["id"])
+                    yield f"id: {m['id']}\ndata: {json.dumps(m, ensure_ascii=False)}\n\n"
+            except Exception as exc:  # 单连接读取失败不断流
+                print(f"[stream] 增量读取失败（忽略）: {type(exc).__name__}: {exc}",
+                      flush=True)
+            if ticks % 15 == 14:
+                yield ": ping\n\n"
+            ticks += 1
+            try:
+                if await request.is_disconnected():
+                    return
+            except Exception:
+                return
+            await asyncio.sleep(1)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store",
+                                      "X-Accel-Buffering": "no"})
 
 
 # ---------- 异步任务队列 API ----------

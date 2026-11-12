@@ -225,6 +225,19 @@ async function loadHistory() {
   scroll();
 }
 
+// 新消息统一入口：更新水位 → 去重 → 渲染（SSE 与轮询兜底共用）
+function handleIncoming(m) {
+  lastMsgId = Math.max(lastMsgId, m.id);
+  // 去重：该消息已渲染过（按落库 id），或就是刚发送的那条本地气泡（按内容匹配绑定 id）
+  if (m.id && list.querySelector(`.msg[data-mid="${m.id}"]`)) return;
+  if (m.role === "user" && lastLocal && !lastLocal.bubble.dataset.mid
+      && lastLocal.raw === m.content) {
+    lastLocal.bubble.dataset.mid = m.id;
+    return;
+  }
+  renderMessage(m);
+}
+
 // 事件产出的新消息（任务完成钩子汇报、静默跳过的不存在）经增量轮询进入线程
 async function pollNewMessages() {
   if (polling) return;
@@ -232,19 +245,30 @@ async function pollNewMessages() {
   try {
     const r = await fetch(`/api/messages?session_id=${SESSION}&after_id=${lastMsgId}`);
     const data = await r.json();
-    for (const m of (data.messages || [])) {
-      lastMsgId = Math.max(lastMsgId, m.id);
-      // 去重：该消息已渲染过（按落库 id），或就是刚发送的那条本地气泡（按内容匹配绑定 id）
-      if (m.id && list.querySelector(`.msg[data-mid="${m.id}"]`)) continue;
-      if (m.role === "user" && lastLocal && !lastLocal.bubble.dataset.mid
-          && lastLocal.raw === m.content) {
-        lastLocal.bubble.dataset.mid = m.id;
-        continue;
-      }
-      renderMessage(m);
-    }
+    for (const m of (data.messages || [])) handleIncoming(m);
   } catch {}
   polling = false;
+}
+
+// SSE 实时推送（优先）：/api/stream 每秒检查服务端增量，新消息即时下发。
+// EventSource 断线自动重连（旧 after_id 重投由 id 去重兜底）；彻底失败退回轮询。
+let sse = null;
+let pollFallback = null;
+function startStream() {
+  if (!window.EventSource) return false;
+  try {
+    sse = new EventSource(`/api/stream?session_id=${SESSION}&after_id=${lastMsgId}`);
+  } catch { return false; }
+  sse.onmessage = (e) => {
+    try { handleIncoming(JSON.parse(e.data)); } catch {}
+  };
+  sse.onerror = () => {
+    if (sse && sse.readyState === EventSource.CLOSED) {  // 重连放弃 → 轮询兜底
+      sse = null;
+      if (!pollFallback) pollFallback = setInterval(pollNewMessages, 4000);
+    }
+  };
+  return true;
 }
 
 function errorNote(text) {
@@ -413,8 +437,12 @@ $("#input").addEventListener("keydown", e => {
 $("#input").addEventListener("input", function () { this.style.height = "auto"; this.style.height = Math.min(this.scrollHeight, 160) + "px"; });
 
 loadAgents();
-loadHistory().then(restoreTasks);
-setInterval(pollNewMessages, 4000);  // 事件产出（钩子汇报/邮件回复等）增量进入线程
+// 历史水位就绪后再订阅 SSE；不支持/启动失败时退回定时轮询
+// （事件产出：钩子汇报/邮件回复等增量进入线程）
+loadHistory().then(() => {
+  restoreTasks();
+  if (!startStream()) setInterval(pollNewMessages, 4000);
+});
 
 // ---------- 视图切换：问答 / 管理（同页切换，管理内嵌 /admin，首次切入才加载） ----------
 let adminLoaded = false;

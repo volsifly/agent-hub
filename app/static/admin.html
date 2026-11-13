@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>小满管理页面</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 64x64">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
 :root { --bg:#0f1420; --card:#1a2130; --line:#2a3346; --fg:#dde4f0; --dim:#8a94a8;
         --acc:#4f8cff; --ok:#3fbf6f; --err:#e06456; --warn:#e0a83f; }
@@ -12,7 +17,8 @@ body { margin:0; background:var(--bg); color:var(--fg);
        font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
 header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex;
          gap:18px; align-items:center; flex-wrap:wrap; }
-h1 { font-size:18px; margin:0; }
+h1 { font-size:18px; margin:0; display:flex; align-items:center; gap:8px; }
+h1 img { width:28px; height:28px; border-radius:50%; }
 nav button { background:var(--card); color:var(--fg); border:1px solid var(--line);
              border-radius:6px; padding:6px 14px; cursor:pointer; margin-right:6px; }
 nav button.active { background:var(--acc); border-color:var(--acc); color:#fff; }
@@ -58,7 +64,7 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
 </head>
 <body>
 <header>
-  <h1>小满管理与设置</h1>
+  <h1><img src="/xiaoman-avatar.svg" alt="">小满管理与设置</h1>
   <button class="act" onclick="if (window.parent !== window) window.parent.switchView('qa'); else location.href='/'">返回对话</button>
   <nav id="nav">
     <button data-tab="overview" class="active">概览</button>

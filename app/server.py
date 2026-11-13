@@ -125,6 +125,43 @@ async def index_page():
                         headers={"Cache-Control": "no-store"})
 
 
+# 小满形象 icon：矢量头像（favicon/xiaoman-avatar）+ 位图兜底 + 触摸图标
+async def _serve_icon(name: str, media_type: str):
+    return FileResponse(config.BASE_DIR / "static" / name,
+                        media_type=media_type,
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/favicon.svg")
+async def favicon_svg():
+    return await _serve_icon("favicon.svg", "image/svg+xml")
+
+
+@app.get("/xiaoman-avatar.svg")
+async def xiaoman_avatar_svg():
+    return await _serve_icon("xiaoman-avatar.svg", "image/svg+xml")
+
+
+@app.get("/favicon.ico")
+async def favicon_ico():
+    return await _serve_icon("favicon.ico", "image/x-icon")
+
+
+@app.get("/favicon-32.png")
+async def favicon_32():
+    return await _serve_icon("favicon-32.png", "image/png")
+
+
+@app.get("/favicon-64.png")
+async def favicon_64():
+    return await _serve_icon("favicon-64.png", "image/png")
+
+
+@app.get("/apple-touch-icon.png")
+async def apple_touch_icon():
+    return await _serve_icon("apple-touch-icon.png", "image/png")
+
+
 @app.get("/api/agents")
 async def list_agents():
     specs = config.get_agent_specs()

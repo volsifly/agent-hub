@@ -4,6 +4,11 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>小满（Xiaoman）— CLI Agent 调度系统</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 64x64">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
   :root {
     --bg: #0f1117; --panel: #171a23; --panel2: #1d212e; --border: #2a2f3f;
@@ -29,6 +34,7 @@
 
   .msg { display: flex; flex-direction: column; }
   .msg .who { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .msg .who img { width: 16px; height: 16px; border-radius: 50%; vertical-align: -3px; margin-right: 4px; }
   .msg .who .ch { display: inline-block; margin-left: 6px; padding: 0 5px;
     border: 1px solid var(--border); border-radius: 8px; font-size: 10px; color: var(--muted); }
   .msg .bubble { padding: 10px 14px; border-radius: 12px; max-width: 92%; overflow-wrap: anywhere; }
@@ -164,7 +170,7 @@ function addAssistantBubble(content, producer, id, ch) {
   const el = document.createElement("div"); el.className = "msg assistant";
   if (id) el.dataset.mid = id;
   const who = producer && producer !== "dispatcher" ? `小满 · ${esc(producer)}` : "小满";
-  el.innerHTML = `<div class="who">${who}${chTag(ch)}</div><div class="bubble">${mdRender(content)}</div>`;
+  el.innerHTML = `<div class="who"><img src="/xiaoman-avatar.svg" alt="">${who}${chTag(ch)}</div><div class="bubble">${mdRender(content)}</div>`;
   list.appendChild(el); scroll(); return el;
 }
 function addRunCard(ev) {

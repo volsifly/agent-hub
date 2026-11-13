@@ -18,7 +18,7 @@
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: var(--bg); color: var(--text); font: 14px/1.6 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; }
 
-  #chat { flex: 1; overflow-y: auto; padding: 10px 14px 140px; scroll-behavior: smooth; }
+  #chat { flex: 1; overflow-y: auto; padding: 10px 14px 140px; overflow-anchor: none; }
   #chat .inner { max-width: none; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
 
   /* 顶部控件压缩为浮动层，不占布局高度 */
@@ -67,6 +67,7 @@
   .task-card .cancel-btn { align-self: flex-start; }
 
   .sysnote { align-self: center; font-size: 12px; color: var(--muted); background: var(--panel); border: 1px dashed var(--border); padding: 4px 14px; border-radius: 999px; }
+  #history-status:not(:disabled) { cursor: pointer; }
   .error-bubble { align-self: center; color: var(--bad); font-size: 13px; background: color-mix(in srgb, var(--bad) 10%, transparent); border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); padding: 8px 16px; border-radius: 10px; max-width: 92%; }
 
   /* 输入区改为浮动叠层，不占固定布局高度 */
@@ -108,7 +109,9 @@
   <button class="mini" onclick="location.href='/docs/event-api'" title="如何向小满推送事件（POST /api/events）">事件接口</button>
 </div>
 
-<div id="chat"><div class="inner" id="msg-list"></div></div>
+<div id="chat"><div class="inner" id="msg-list">
+  <button type="button" class="sysnote" id="history-status" aria-live="polite" disabled>加载中…</button>
+</div></div>
 
 <div id="file-chips"></div>
 
@@ -119,12 +122,14 @@
   <input type="file" id="file-input" multiple style="display:none" />
   <button id="upload-btn" title="上传附件（随消息一起派发）">📎</button>
   <textarea id="input" rows="1" placeholder="说需求（LLM 已配置时自动调度），或 @codex / @codebuddy / @opcnode 直接派发…（Enter 发送 · Shift+Enter 换行）"></textarea>
-  <button id="send">发送</button>
+  <button id="send" disabled>发送</button>
 </div>
 
 <script>
 const $ = s => document.querySelector(s);
+const chat = $("#chat");
 const list = $("#msg-list");
+const historyStatus = $("#history-status");
 // 单一会话线程：网页与钉钉所有对话共用 default 线程
 const SESSION = "default";
 let agents = [];
@@ -149,8 +154,11 @@ function mdRender(text) {
   });
   return html;
 }
-function scroll() { const c = $("#chat"); c.scrollTop = c.scrollHeight; }
-function note(text) { const el = document.createElement("div"); el.className = "sysnote"; el.textContent = text; list.appendChild(el); scroll(); return el; }
+let lastScrollTop = 0;
+function setScrollTop(top) { chat.scrollTop = top; lastScrollTop = chat.scrollTop; }
+function scroll() { setScrollTop(chat.scrollHeight); }
+function nearBottom() { return chat.scrollHeight - chat.clientHeight - chat.scrollTop < 64; }
+function note(text) { const el = document.createElement("div"); el.className = "sysnote"; el.textContent = text; const follow = nearBottom(); list.appendChild(el); if (follow) scroll(); return el; }
 
 // 所有渠道共享同一会话，每条消息显式标注来源渠道
 const CH_LABEL = { web: "网页", dingtalk: "钉钉", wechat: "微信", email: "邮件",
@@ -159,25 +167,25 @@ function chTag(ch) {
   if (!ch) return "";
   return ` · <span class="ch" title="来源渠道">${esc(CH_LABEL[ch] || ch)}</span>`;
 }
-function addUserBubble(content, id, ch) {
+function addUserBubble(content, id, ch, target = list) {
   const el = document.createElement("div"); el.className = "msg user";
   if (id) el.dataset.mid = id;
   el.innerHTML = `<div class="who">你${chTag(ch)}</div><div class="bubble">${mdRender(content)}</div>`;
-  list.appendChild(el); scroll(); return el;
+  target.appendChild(el); return el;
 }
-function addAssistantBubble(content, producer, id, ch) {
+function addAssistantBubble(content, producer, id, ch, target) {
   const el = document.createElement("div"); el.className = "msg assistant";
   if (id) el.dataset.mid = id;
   const who = producer && producer !== "dispatcher" ? `小满 · ${esc(producer)}` : "小满";
   el.innerHTML = `<div class="who"><img src="/favicon-64.png" alt="">${who}${chTag(ch)}</div><div class="bubble">${mdRender(content)}</div>`;
-  list.appendChild(el); scroll(); return el;
+  target.appendChild(el); return el;
 }
-function addRunCard(ev) {
+function addRunCard(ev, target) {
   const el = document.createElement("div"); el.className = "run-card"; el.dataset.runId = ev.run_id;
   el.innerHTML = `<div class="head"><span class="name">${esc(ev.label || ev.agent)}</span>
     <span class="status st-running">运行中</span><span class="cmd" title="${esc(ev.command)}">${esc(ev.command)}</span></div>
     <details open><summary>输出（实时回流）</summary><pre></pre></details>`;
-  list.appendChild(el); scroll(); return el;
+  target.appendChild(el); return el;
 }
 function runCard(runId) { return list.querySelector(`.run-card[data-run-id="${runId}"]`); }
 function setRunStatus(el, status, durMs, exitCode) {
@@ -198,11 +206,15 @@ async function loadAgents() {
 
 let lastMsgId = 0;  // 增量轮询水位：只拉取比这更新的消息（含事件产出）
 let lastLocal = null;  // 刚发送的本地用户气泡：{bubble, raw}，用于轮询绑定落库 id 防重复渲染
+const HISTORY_PAGE_SIZE = 30;
+let nextBeforeId = null;
+let historyReady = false;
+let historyLoading = false;
 
-function renderMessage(m) {
+function renderMessage(m, target = list) {
   // 先渲染消息气泡，执行卡片跟随其后（"提问 → 执行过程 → 回答"的阅读顺序）
-  const bubble = m.role === "user" ? addUserBubble(m.content, m.id, m.channel)
-                                   : addAssistantBubble(m.content, m.agent_name, m.id, m.channel);
+  const bubble = m.role === "user" ? addUserBubble(m.content, m.id, m.channel, target)
+                                   : addAssistantBubble(m.content, m.agent_name, m.id, m.channel, target);
   // 输出层：消息带附件时渲染下载链接（/files/<token>）
   if ((m.attachments || []).length && bubble) {
     const att = document.createElement("div"); att.className = "att-link";
@@ -211,24 +223,65 @@ function renderMessage(m) {
     bubble.appendChild(att);
   }
   for (const run of (m.runs || [])) {
-    const el = addRunCard({ run_id: run.id, agent: run.agent_name, command: run.command, cwd: run.cwd });
+    const el = addRunCard({ run_id: run.id, agent: run.agent_name, command: run.command, cwd: run.cwd }, target);
     const pre = el.querySelector("pre"); pre.textContent = run.output || "";
     setRunStatus(el, run.status, run.duration_ms, run.exit_code);
     if (run.status === "done") { el.querySelector("details").open = false; }
   }
 }
 
-// 会话下拉已移除：单会话模式，所有对话共用 default 线程
 async function loadHistory() {
-  const r = await fetch(`/api/history?session_id=${SESSION}`);
-  const data = await r.json();
-  list.innerHTML = "";
-  lastLocal = null;
-  if (!data.messages.length) { lastMsgId = 0; note("新对话。试试：@codebuddy 在 workspace 写个输出当前时间的脚本并运行"); return; }
-  for (const m of data.messages) renderMessage(m);
-  lastMsgId = data.messages[data.messages.length - 1].id;
-  scroll();
+  const firstPage = !historyReady;
+  if (historyLoading || (!firstPage && nextBeforeId === null)) return;
+  historyLoading = true;
+  historyStatus.disabled = true;
+  historyStatus.textContent = "加载中…";
+  try {
+    const cursor = firstPage ? "" : `&before_id=${nextBeforeId}`;
+    const r = await fetch(`/api/history?session_id=${SESSION}&limit=${HISTORY_PAGE_SIZE}${cursor}`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    const batch = document.createDocumentFragment();
+    for (const m of data.messages) renderMessage(m, batch);
+
+    // 等响应回来再记录位置；用户可能已滚动，期间也可能有实时消息到达。
+    const heightBefore = chat.scrollHeight;
+    const topBefore = chat.scrollTop;
+    historyStatus.after(batch);
+    nextBeforeId = data.has_more ? data.next_before_id : null;
+    historyStatus.textContent = nextBeforeId !== null ? "加载更早消息"
+      : data.has_more === undefined ? "服务更新后可加载更早消息" : "已到最早的消息";
+    historyStatus.disabled = nextBeforeId === null;
+
+    if (firstPage) {
+      lastMsgId = data.messages.at(-1)?.id ?? 0;
+      historyReady = true;
+      $("#send").disabled = false;
+      if (!data.messages.length) note("新对话。试试：@codebuddy 在 workspace 写个输出当前时间的脚本并运行");
+      scroll();
+      restoreTasks();
+      if (!startStream()) setInterval(pollNewMessages, 4000);
+    } else {
+      setScrollTop(topBefore + chat.scrollHeight - heightBefore);
+    }
+  } catch {
+    historyStatus.textContent = "历史消息加载失败，点击重试";
+    historyStatus.disabled = false;
+  } finally {
+    historyLoading = false;
+  }
 }
+
+historyStatus.onclick = loadHistory;
+chat.addEventListener("scroll", () => {
+  const top = chat.scrollTop;
+  if (top < lastScrollTop && top <= 64 && nextBeforeId !== null) loadHistory();
+  lastScrollTop = top;
+}, { passive: true });
+chat.addEventListener("wheel", e => {
+  // 窗口很高时首屏可能没有滚动条，向上滚轮也应能翻页。
+  if (e.deltaY < 0 && chat.scrollTop === 0 && nextBeforeId !== null) loadHistory();
+}, { passive: true });
 
 // 新消息统一入口：更新水位 → 去重 → 渲染（SSE 与轮询兜底共用）
 function handleIncoming(m) {
@@ -240,7 +293,9 @@ function handleIncoming(m) {
     lastLocal.bubble.dataset.mid = m.id;
     return;
   }
+  const follow = nearBottom();
   renderMessage(m);
+  if (follow) scroll();
 }
 
 // 事件产出的新消息（任务完成钩子汇报、静默跳过的不存在）经增量轮询进入线程
@@ -278,7 +333,8 @@ function startStream() {
 
 function errorNote(text) {
   const el = document.createElement("div"); el.className = "error-bubble";
-  el.textContent = text; list.appendChild(el); scroll();
+  const follow = nearBottom();
+  el.textContent = text; list.appendChild(el); if (follow) scroll();
 }
 
 // ---------- 异步任务流：POST /api/tasks 即返回，轮询拿状态，刷新可恢复 ----------
@@ -305,7 +361,8 @@ function addTaskCard(t) {
       if (!r.ok) throw new Error((await r.json()).error || `HTTP ${r.status}`);
     } catch (e) { errorNote("取消失败：" + e.message); }
   };
-  list.appendChild(el); scroll(); return el;
+  const follow = nearBottom();
+  list.appendChild(el); if (follow) scroll(); return el;
 }
 function taskCard(taskId) { return list.querySelector(`.task-card[data-task-id="${taskId}"]`); }
 function setTaskStatus(el, t) {
@@ -369,6 +426,7 @@ $("#file-input").onchange = e => {
 };
 
 async function send() {
+  if (!historyReady) return;  // 等首屏水位就绪，避免乐观气泡与刚加载的历史重复
   const input = $("#input");
   const content = input.value.trim();
   if (!content && !pendingFiles.length) return;
@@ -379,6 +437,7 @@ async function send() {
   lastLocal = { bubble: addUserBubble(content + (pendingFiles.length
     ? "\n\n" + pendingFiles.map(f => `📎 ${esc(f.name)}`).join("\n") : "")),
     raw: content };
+  scroll();
   const sendBtn = $("#send");
   sendBtn.disabled = true;
   try {
@@ -444,10 +503,7 @@ $("#input").addEventListener("input", function () { this.style.height = "auto"; 
 loadAgents();
 // 历史水位就绪后再订阅 SSE；不支持/启动失败时退回定时轮询
 // （事件产出：钩子汇报/邮件回复等增量进入线程）
-loadHistory().then(() => {
-  restoreTasks();
-  if (!startStream()) setInterval(pollNewMessages, 4000);
-});
+loadHistory();
 
 // ---------- 视图切换：问答 / 管理（同页切换，管理内嵌 /admin，首次切入才加载） ----------
 let adminLoaded = false;

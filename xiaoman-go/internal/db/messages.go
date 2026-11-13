@@ -57,9 +57,17 @@ const messageCols = `id, session_id, role, agent_name, content, channel, created
 
 // GetRecentMessages 最近 limit 条（旧→新），对应 db.get_recent_messages。
 func (d *DB) GetRecentMessages(sessionID string, limit int) ([]Message, error) {
-	rows, err := d.conn.Query(
-		`SELECT `+messageCols+` FROM messages WHERE session_id = ?
-		 ORDER BY id DESC LIMIT ?`, sessionID, limit)
+	return d.getRecentMessages(sessionID, limit, nil)
+}
+
+func (d *DB) getRecentMessages(sessionID string, limit int, beforeID *int64) ([]Message, error) {
+	q := `SELECT ` + messageCols + ` FROM messages WHERE session_id = ?`
+	args := []any{sessionID}
+	if beforeID != nil {
+		q += ` AND id < ?`
+		args = append(args, *beforeID)
+	}
+	rows, err := d.conn.Query(q+` ORDER BY id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -75,12 +83,24 @@ func (d *DB) GetRecentMessages(sessionID string, limit int) ([]Message, error) {
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // GetHistory 页面历史：消息列表（旧→新），对应 db.get_history（runs 由调用方附）。
 func (d *DB) GetHistory(sessionID string, limit int) ([]Message, error) {
 	return d.GetRecentMessages(sessionID, limit)
+}
+
+// GetHistoryPage 额外读一条确定是否还有更早的消息，返回的消息仍是旧→新。
+func (d *DB) GetHistoryPage(sessionID string, limit int, beforeID *int64) ([]Message, bool, error) {
+	msgs, err := d.getRecentMessages(sessionID, limit+1, beforeID)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(msgs) > limit {
+		return msgs[1:], true, nil
+	}
+	return msgs, false, nil
 }
 
 // GetMessagesAfter 增量拉取 id > afterID 的消息（旧→新），对应 db.get_messages_after。

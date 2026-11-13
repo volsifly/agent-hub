@@ -331,9 +331,15 @@ async def event_api_docs_page():
 
 
 @app.get("/api/history")
-async def history(session_id: str = "default", limit: int = 100):
-    return {"session_id": session_id,
-            "messages": _with_attachments(db.get_history(session_id, limit))}
+async def history(session_id: str = "default", limit: int | None = None,
+                  before_id: int | None = None):
+    if limit is None and before_id is None:
+        return {"session_id": session_id,
+                "messages": _with_attachments(db.get_history(session_id))}
+    page_size = 30 if limit is None else max(1, min(limit, 500))
+    rows, has_more = db.get_history_page(session_id, page_size, before_id)
+    return {"session_id": session_id, "messages": _with_attachments(rows),
+            "has_more": has_more, "next_before_id": rows[0]["id"] if has_more else None}
 
 
 @app.get("/api/messages")

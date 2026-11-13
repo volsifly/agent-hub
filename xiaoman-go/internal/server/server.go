@@ -440,14 +440,40 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	sessionID := queryDefault(r, "session_id", s.cfg.SharedSessionID)
-	limit := clampInt(queryInt(r, "limit", 100), 1, 500)
-	msgs, err := s.database.GetHistory(sessionID, limit)
+	q := r.URL.Query()
+	if !q.Has("limit") && !q.Has("before_id") {
+		msgs, err := s.database.GetHistory(sessionID, 100)
+		if err != nil {
+			errJSON(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session_id": sessionID, "messages": s.withAttachments(msgs),
+		})
+		return
+	}
+	var beforeID *int64
+	if q.Has("before_id") {
+		id, err := strconv.ParseInt(q.Get("before_id"), 10, 64)
+		if err != nil {
+			errJSON(w, 400, "before_id 必须是整数")
+			return
+		}
+		beforeID = &id
+	}
+	limit := clampInt(queryInt(r, "limit", 30), 1, 500)
+	msgs, hasMore, err := s.database.GetHistoryPage(sessionID, limit, beforeID)
 	if err != nil {
 		errJSON(w, 500, err.Error())
 		return
 	}
+	var nextBeforeID *int64
+	if hasMore {
+		nextBeforeID = &msgs[0].ID
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session_id": sessionID, "messages": s.withAttachments(msgs),
+		"has_more": hasMore, "next_before_id": nextBeforeID,
 	})
 }
 

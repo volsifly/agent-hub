@@ -207,7 +207,8 @@ def case8():
     html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
     ok("前端定义了渠道标签映射", "CH_LABEL" in html and "chTag" in html)
     ok("前端渲染时传入 m.channel",
-       "addUserBubble(m.content, m.id, m.channel)" in html
+       "addUserBubble(m.content, m.id, m.channel" in html
+       and "addAssistantBubble(m.content, m.agent_name, m.id, m.channel" in html
        and "m.channel" in html)
     ok("前端有 .ch 样式", ".msg .who .ch" in html)
 

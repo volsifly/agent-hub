@@ -327,16 +327,18 @@ def attachments_for_task(task_id: str) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def get_recent_messages(session_id: str, limit: int) -> list[dict]:
+def get_recent_messages(session_id: str, limit: int, before_id: int | None = None) -> list[dict]:
     """取某会话最近 limit 条消息，按时间升序返回（旧→新）。"""
+    where, params = "session_id = ?", [session_id]
+    if before_id is not None:
+        where += " AND id < ?"
+        params.append(before_id)
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT * FROM ("
-            "  SELECT * FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?"
-            ") ORDER BY id ASC",
-            (session_id, limit),
+            f"SELECT * FROM messages WHERE {where} ORDER BY id DESC LIMIT ?",
+            (*params, limit),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in reversed(rows)]
 
 
 def insert_run(session_id: str, message_id: int | None, agent_name: str, task: str,
@@ -572,6 +574,16 @@ def get_max_message_id(session_id: str | None = None) -> int:
 def get_history(session_id: str, limit: int = 100) -> list[dict]:
     """页面历史：消息 + 每条消息关联的执行记录。"""
     messages = get_recent_messages(session_id, limit)
+    return _with_runs(messages)
+
+
+def get_history_page(session_id: str, limit: int, before_id: int | None) -> tuple[list[dict], bool]:
+    messages = get_recent_messages(session_id, limit + 1, before_id)
+    has_more = len(messages) > limit
+    return _with_runs(messages[-limit:]), has_more
+
+
+def _with_runs(messages: list[dict]) -> list[dict]:
     for m in messages:
         m["runs"] = get_runs_for_message(m["id"])
     return messages

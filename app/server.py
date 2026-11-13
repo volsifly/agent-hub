@@ -125,21 +125,11 @@ async def index_page():
                         headers={"Cache-Control": "no-store"})
 
 
-# 小满形象 icon：矢量头像（favicon/xiaoman-avatar）+ 位图兜底 + 触摸图标
+# 小满形象 icon（源图 assets/xiaoman.jpg）：PNG 兜底 + 触摸图标
 async def _serve_icon(name: str, media_type: str):
     return FileResponse(config.BASE_DIR / "static" / name,
                         media_type=media_type,
                         headers={"Cache-Control": "public, max-age=86400"})
-
-
-@app.get("/favicon.svg")
-async def favicon_svg():
-    return await _serve_icon("favicon.svg", "image/svg+xml")
-
-
-@app.get("/xiaoman-avatar.svg")
-async def xiaoman_avatar_svg():
-    return await _serve_icon("xiaoman-avatar.svg", "image/svg+xml")
 
 
 @app.get("/favicon.ico")

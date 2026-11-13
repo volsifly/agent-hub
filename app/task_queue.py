@@ -49,59 +49,64 @@ def create_task(session_id: str, content: str,
     return db.get_task(task_id)
 
 
+def _cancel_pending_task(row: dict) -> bool:
+    if row["status"] in ("done", "failed", "cancelled"):
+        return False
+    task_id = row["id"]
+    timer = _retry_timers.pop(task_id, None)
+    if timer:
+        timer.cancel()
+    runner = _running.get(task_id)
+    if runner:
+        runner.cancel()
+    db.update_task(task_id, status="cancelled", error="用户停止", finished_at=db._now())
+    return True
+
+
+def _stop_runs(session_id: str, task_id: str | None = None) -> dict:
+    from . import cli_agents, cli_breaker
+
+    with cli_agents.run_lifecycle():
+        cli_agents.cancel_pending_dispatches(session_id, task_id)
+        tasks = ([db.get_task(task_id)] if task_id else db.get_unfinished_tasks(session_id))
+        stopped_tasks = []
+        for row in tasks:
+            if row:
+                cli_breaker.stop_task(row["id"])
+                if _cancel_pending_task(row):
+                    stopped_tasks.append(row["id"])
+        task_message_id = tasks[0].get("message_id") if task_id and tasks[0] else None
+        rows = db.get_runs_by_session(session_id, ("queued", "running", "stopping"))
+        stopped_runs, stopping_runs = [], []
+        # 先封住队列，再停止活进程；不触发该会话的其他排队项。
+        for row in sorted(rows, key=lambda row: row["status"] != "queued"):
+            owner = cli_agents.run_task_id(row)
+            if task_id and owner != task_id and (
+                    owner or not task_message_id or row["message_id"] != task_message_id):
+                continue
+            cli_breaker.stop_task(owner)
+            if cli_agents.stop_run(row, "用户停止"):
+                stopped_runs.append(row["id"])
+            else:
+                stopping_runs.append(row["id"])
+        _log(f"会话 {session_id} 停止结果：任务 {stopped_tasks}，已停止 run {stopped_runs}，"
+             f"未确认退出 run {stopping_runs}")
+        return {"stopped_tasks": stopped_tasks, "stopped_runs": stopped_runs,
+                "stopping_runs": stopping_runs}
+
+
 def cancel_task(task_id: str) -> dict | None:
-    """取消任务。pending → 直接置 cancelled；running → 取消协程。"""
+    """取消队列任务及其已提交的 CLI 执行。"""
     row = db.get_task(task_id)
     if not row:
         return None
-    status = row["status"]
-    if status in ("done", "failed", "cancelled"):
-        return row
-    if status == "running" and task_id in _running:
-        _running[task_id].cancel()
-        return db.get_task(task_id)
-    # pending / retrying：置终态，worker 取到后会跳过
-    db.update_task(task_id, status="cancelled", finished_at=db._now())
-    _log(f"任务已取消 task_id={task_id}")
-    return db.get_task(task_id)
+    result = _stop_runs(row["session_id"], task_id)
+    return {**db.get_task(task_id), "stopping_runs": result["stopping_runs"]}
 
 
 def stop_session_tasks(session_id: str) -> dict:
-    """用户"停/停止/stop"（目标 C）：中断该会话全部在途任务与自动重试链。
-
-    - 队列层：pending/retrying 任务置 cancelled 并撤掉重试定时器；
-      running 任务的执行协程取消（CancelledError → 台账置 cancelled）；
-    - CLI 层：该会话 running 的 run 按台账 pid killpg、queued 的直接取消；
-    - 熔断层：任务打 stop 标记，之后迟到的 hook 只静默收账，不再汇报。
-    返回摘要 dict（stopped_tasks / stopped_runs）。
-    """
-    from . import cli_agents, cli_breaker
-
-    stopped_tasks: list[str] = []
-    for row in db.get_unfinished_tasks(session_id):
-        task_id = row["id"]
-        stopped_tasks.append(task_id)
-        cli_breaker.stop_task(task_id)  # 迟到 hook 静默收账、dispatch 拒绝
-        timer = _retry_timers.pop(task_id, None)
-        if timer:
-            timer.cancel()
-        runner = _running.get(task_id)
-        if runner:
-            runner.cancel()  # _execute 的 CancelledError 分支负责落账
-        elif row["status"] in ("pending", "retrying"):
-            db.update_task(task_id, status="cancelled", error="用户停止",
-                           finished_at=db._now())
-    stopped_runs: list[int] = []
-    for row in db.get_runs_by_session(session_id, ("running", "queued")):
-        cli_breaker.stop_task(row.get("task_id") or "")
-        if row["status"] == "running" and row.get("pid"):
-            cli_agents._kill_pid_tree(row["pid"])
-            db.finish_run(row["id"], "canceled", None, "用户停止", 0, "")
-        elif row["status"] == "queued":
-            db.finish_run(row["id"], "canceled", None, "用户停止", 0, "")
-        stopped_runs.append(row["id"])
-    _log(f"会话 {session_id} 已停止：任务 {stopped_tasks}，run {stopped_runs}")
-    return {"stopped_tasks": stopped_tasks, "stopped_runs": stopped_runs}
+    """停止调度会话的任务、排队执行及正在运行的 CLI。"""
+    return _stop_runs(session_id)
 
 
 def retry_task(task_id: str) -> dict | None:

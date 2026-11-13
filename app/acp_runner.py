@@ -429,6 +429,10 @@ def main() -> int:
         conn.close()
 
 
+def _handle_terminate(_signum, _frame):
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    signal.signal(signal.SIGTERM, _handle_terminate)
     sys.exit(main())

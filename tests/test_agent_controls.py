@@ -53,7 +53,9 @@ class AgentControlTests(unittest.TestCase):
     def test_queued_disabled_never_starts(self):
         config.AGENT_ENABLED["codex"] = False
         rows = [{"id": 42, "agent_name": "codex"}]
-        with patch.object(cli_agents.db, "get_queued_runs_by_cli_session", side_effect=[rows, []]), \
+        with patch.object(cli_agents.db, "get_queue_runs", return_value=rows), \
+             patch.object(cli_agents, "_run_meta_path"), \
+             patch.object(cli_agents.cli_processes, "read_json", return_value={"argv": ["codex"]}), \
              patch.object(cli_agents.db, "finish_run") as finish, \
              patch.object(cli_agents, "_submit_detached") as submit:
             self.assertIsNone(cli_agents._promote_next_queued("session"))

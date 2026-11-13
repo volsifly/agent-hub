@@ -1,11 +1,18 @@
 # -*- coding: utf-8 -*-
 """AgentScope 调度器（编排器）。
 
-无状态设计：每次请求 build 一个全新的 Agent 实例，用 DB 最近消息播种上下文
-（agent.observe），用完即弃——本模块不持有任何跨请求状态。
+跨轮记忆：每轮事件处理复用 AgentScope 原生记忆（app/dispatcher_memory.py 的
+进程内持久消息历史 + messages 表预加载），最近对话作为真实消息历史随
+AgentState.context 自动带进模型输入；每轮结束后把本轮事件文本与回复写回记忆。
+关闭 HISTORY_AUTO_CONTEXT_ENABLED 时回退旧行为：从 DB 取最近消息拼成纯文本
+段落注入系统提示（_recent_history_section）。read_chat_history 工具保留，
+用于关键词补捞/更早内容。
 工具即三个 CLI agent 派发函数，ReAct 循环自主选择调用。
 """
 import asyncio
+import json
+import re
+import sqlite3
 import mimetypes
 import os
 import time
@@ -32,7 +39,7 @@ from agentscope.skill import Skill
 from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
 
-from . import cli_agents, config, db, io_layers
+from . import cli_agents, config, db, dispatcher_memory, io_layers, workspaces
 
 # 用户默认看到的时区；保留 IANA 名称，便于以后调整。
 DEFAULT_SHOW_TZ = "Asia/Shanghai"
@@ -87,7 +94,7 @@ SYS_PROMPT = """你是 Agent-Hub 的调度员（dispatcher），**事件驱动**
 
 ## 共享会话与渠道标识
 所有渠道（网页 / 钉钉 / 微信 / 邮件 / 事件）的对话**共享同一个会话上下文**，不按渠道或用户隔离；\
-每条输入事件和 read_chat_history 返回的每条历史都带「渠道」标识，据此判断消息来自哪里。\
+每条输入事件、自动注入的聊天记录和 read_chat_history 返回的每条历史都带「渠道」标识，据此判断消息来自哪里。\
 回复会**推送到所有已接入的渠道**（完全共享），你不需要（也无法）指定发送目标；\
 需要引用跨渠道的上下文时，注意标明来源渠道避免混淆。
 
@@ -121,8 +128,11 @@ CLI session 延续上下文；同一件事的多轮派发建议传相同 session
 同一 session 已有执行在跑时默认**排队串行**（补充信息 → queue 等前序完成）；\
 用户要**变更/重做**正在做的事 → 传 session_policy="restart"，系统会停止旧执行再重新提交。
 
-## 上下文（全部按需读取，零自动注入）
-- read_chat_history(limit, keyword)：最近聊天记录。用户提到"之前/刚才/上次"、任务依赖此前产出时先读。
+## 上下文（最近对话自动带入 + 其余按需读取）
+- **最近对话（跨轮记忆，自动带入）**：程序会把最近约 {history_max} 条用户/助手对话\
+作为**真实消息历史**（AgentScope 记忆）放进你的上下文，每条带「时间 | 渠道」前缀；\
+直接据此理解"之前/刚才"等指代即可，不必调用工具复述。
+- read_chat_history(limit, keyword)：按关键词补查，或读取超出自动带入范围的更早记录。
 - read_memory / write_memory：长期记忆 memory.md（偏好、路径、决定、坑）。相关时先读；值得记的就写。
 - attach_file(path)：**把本机文件挂到本次回复**，随回复发到所有渠道\
 （web 端显示下载链接，钉钉/微信端随回复直接发文件，单文件 ≤20MB）。\
@@ -255,6 +265,12 @@ def _make_program_evolution_tools(session_id: str, message_id: int, emit,
         """
         if agent not in ("codex", "codebuddy", "opcnode"):
             return f"不支持的 agent：{agent}（可选 codex / codebuddy / opcnode）"
+        # 额度预检（quota_guard）：codex 额度耗尽时拒绝委派，给替代 agent
+        from . import quota_guard
+        verdict = await quota_guard.check_dispatch(agent)
+        if not verdict["allowed"]:
+            return (f"⛔ 委派被系统拒绝：{verdict['reason']} "
+                    f"可改用其他 agent 执行本次进化，并在回执中说明原因。")
         task = (
             f"{SELF_EVOLVE_BRIEF}\n\n## 本次进化目标\n{goal}\n\n"
             "## 完成标准\n"
@@ -320,7 +336,9 @@ description: 调度员自身的程序信息：架构、事件流、工具清单�
 
 # 调度员自我描述
 
-- 身份：Agent-Hub 事件驱动调度员，每次输入事件新建一个 AgentScope Agent 实例（无跨请求内存）。
+- 身份：Agent-Hub 事件驱动调度员，每次输入事件新建一个 AgentScope Agent 实例；
+  跨轮对话记忆由程序维护（最近约 {config.HISTORY_AUTO_CONTEXT_MAX_MESSAGES} 条
+  自动作为消息历史带入上下文，每轮结束后写回）。
 - 事件类型：user_message（用户消息，经任务队列）、task_completed（CLI 完成钩子）、email（预留）、system。
 - 判断是否回复用户：需要 → 输出文本；仅在你自己判断无告知价值时 → 以 [静默] 开头（程序层不做过滤）。
 - 当前工具清单：run_codex / run_codebuddy / run_opcnode（后台提交式派发；\
@@ -328,6 +346,7 @@ description: 调度员自身的程序信息：架构、事件流、工具清单�
   read_chat_history、read_task_logs、read_agent_profiles、
   attach_file（本机文件挂到本次回复→全渠道：web 下载链接 / 钉钉微信随回复发文件）、
   send_file（本机文件→用户钉钉直发，不挂回复）、
+  list_workspaces、find_workspace、upsert_workspace、touch_workspace（工作区台账），
   read_memory、write_memory、
   read_agents_md、write_agents_md、write_skill、self_evolve（委派 CLI agent 修改本项目代码）、
   restart_self（重启使程序改动生效）、
@@ -377,6 +396,32 @@ def _make_memory_tools() -> list:
     return [read_memory, write_memory]
 
 
+def _make_workspace_tools() -> list:
+    async def list_workspaces() -> str:
+        """列出工作区的名称、路径、用途、常用 agent、最近任务和更新时间。"""
+        return json.dumps(workspaces.list_workspaces(), ensure_ascii=False)
+
+    async def upsert_workspace(name: str, path: str, summary: str = "", agents: str = "", last_task: str = "") -> str:
+        """创建或更新工作区；path 必须为绝对路径，可选空字段保留原值。"""
+        try:
+            return json.dumps(workspaces.upsert_workspace(name, path, summary, agents, last_task), ensure_ascii=False)
+        except ValueError as exc:
+            return f"工作区更新失败：{exc}"
+
+    async def touch_workspace(name: str, last_task: str, summary: str = "") -> str:
+        """任务结束后更新指定工作区的最近任务；summary 非空时同步更新用途。"""
+        try:
+            return json.dumps(workspaces.touch_workspace(name, last_task, summary), ensure_ascii=False)
+        except ValueError as exc:
+            return f"工作区更新失败：{exc}"
+
+    async def find_workspace(query: str) -> str:
+        """按关键词模糊搜索工作区名称、路径或用途。"""
+        return json.dumps(workspaces.find_workspace(query), ensure_ascii=False)
+
+    return [list_workspaces, upsert_workspace, touch_workspace, find_workspace]
+
+
 def _make_chat_history_tool(session_id: str):
     async def read_chat_history(limit: int = 10, keyword: str = "") -> str:
         """读取本会话最近的聊天记录（按时间升序返回）。当前任务可能依赖此前对话时调用。
@@ -404,25 +449,68 @@ def _make_chat_history_tool(session_id: str):
     return read_chat_history
 
 
-# chat-history skill：告诉调度员何时、如何使用 read_chat_history 工具
+def _recent_history_section(session_id: str,
+                            exclude_message_id: int | None = None) -> str:
+    """回退路径：从 SQLite messages 表取最近 N 条对话拼为系统提示文本段落。
+
+    默认路径已改为 AgentScope 原生跨轮记忆（dispatcher_memory，见
+    HISTORY_AUTO_CONTEXT_*）；仅当 HISTORY_AUTO_CONTEXT_ENABLED 关闭或记忆
+    构建失败时才走到这里。messages 表只存最终文本（用户消息、调度员回复、
+    agent_hook 压缩汇报），思考过程与工具调用记录在 agent_runs 表，天然不会被注入。
+    exclude_message_id：当前这条触发消息自身的 id（已落库），排除避免重复注入。
+    失败只记日志返回空串，绝不阻塞事件流。
+    """
+    if not config.HISTORY_INJECTION_ENABLED:
+        return ""
+    try:
+        limit = int(config.HISTORY_INJECTION_MAX_MESSAGES)
+    except (TypeError, ValueError):
+        limit = 30
+    if limit <= 0:
+        return ""
+    try:
+        rows = db.get_recent_messages(session_id, limit + 1)
+    except sqlite3.Error as exc:
+        print(f"[orchestrator] 聊天记录注入读取失败（忽略）: "
+              f"{type(exc).__name__}: {exc}", flush=True)
+        return ""
+    rows = [r for r in rows
+            if r.get("role") in ("user", "assistant")
+            and (exclude_message_id is None or r["id"] != exclude_message_id)]
+    rows = rows[-limit:]
+    if not rows:
+        return ""
+    lines = []
+    for m in rows:
+        who = "用户" if m["role"] == "user" else "调度助手"
+        # 所有渠道共享同一会话，注入的历史也带渠道标识，调度员才能区分来源
+        ch = (m.get("channel") or "").strip() or "unknown"
+        content = " ".join((m.get("content") or "").split())
+        if len(content) > 500:
+            content = content[:500] + "…"
+        lines.append(f"[{m['created_at']} | {ch}] {who}: {content}")
+    return ("## 最近聊天记录（程序自动注入，所有渠道共享，旧→新；"
+            "供理解上下文用，不必复述）\n" + "\n".join(lines))
+
+
+# chat-history skill：告诉调度员何时、如何使用 read_chat_history 工具补查聊天记录
 CHAT_HISTORY_SKILL_MD = """---
 name: chat-history
-description: 判断当前任务是否依赖此前对话，并正确使用 read_chat_history 工具读取聊天记录。
+description: 最近对话已随跨轮记忆自动带入上下文；本 skill 指引何时用 read_chat_history 做关键词补查或超范围检索。
 ---
 
-# 何时读取聊天记录
+# 何时还需要 read_chat_history
 
-最近的聊天记录**不会自动注入**。派发任务前先判断：当前任务是否引用或依赖此前对话？典型信号：
+最近约 30 条对话**已作为消息历史自动带入**你的上下文（含渠道与时间前缀），通常无需调用本工具。仍需调用的场景：
 
-- 用户提到"之前/刚才/上次/继续/还是那个"等指向性词语
-- 任务要修改、扩展此前任务产出的文件或结论
-- 用户给出的信息不完整，且此前对话里可能有补充
+- 要找的内容不在记忆范围里（更早的对话）
+- 需要按关键词精确定位（如"上次那个工时脚本"）
+- 记忆条目被截断（结尾有 …），需要看某条完整内容
 
 # 如何读取
 
-- 调用 `read_chat_history(limit=10)` 读最近 10 条（旧→新）。
-- 有明确线索时用关键词：`read_chat_history(limit=20, keyword="工时")`。
-- 第一次没找到，可加大 limit 或换关键词再读一次；仍没有就按合理假设继续。
+- 按关键词：`read_chat_history(limit=20, keyword="工时")`（先过滤再取 limit）。
+- 读更早记录：`read_chat_history(limit=50)`（旧→新，最大 50）。
 - 派发给 CLI 的任务说明里只用**消化后的结论**，不要粘贴聊天原文。
 """
 
@@ -459,7 +547,7 @@ description: 用户询问某个 CLI agent 的能力、MCP、Skills、Session、�
 
 def _build_skills() -> list["Skill"]:
     mds = [
-        ("chat-history", "判断当前任务是否依赖此前对话，并正确使用 read_chat_history 工具读取聊天记录。",
+        ("chat-history", "最近对话已随跨轮记忆自动带入上下文；需要关键词补查或超出记忆范围时用 read_chat_history。",
          CHAT_HISTORY_SKILL_MD),
         ("task-logs", "处理任务完成钩子事件时，用 read_task_logs 核实执行情况再汇报。",
          TASK_LOGS_SKILL_MD),
@@ -864,6 +952,17 @@ def _make_dispatch_tool(agent_name: str, session_id: str, message_id: int, emit,
                     f"请立即停止尝试改派任何 agent 执行此任务，"
                     f"如实告知用户：已熔断（CLI 层启动失败），请用户检查环境后"
                     f"再发新任务；不要无人值守地重试。")
+        # 额度预检（quota_guard）：codex 7 天窗口耗尽/接近耗尽 → 拒绝派发并给替代 agent
+        from . import quota_guard
+        verdict = await quota_guard.check_dispatch(agent_name)
+        if not verdict["allowed"]:
+            return (f"⛔ 派发被系统拒绝：{verdict['reason']} "
+                    f"不要反复重试派给同一 agent，也不要无人值守地轮转其他 agent。")
+        match = re.search(r"(?m)^\s*工作目录[：:]\s*([^\r\n]+)", task)
+        if match:
+            declared = match.group(1).strip().strip("`'\"")
+            if Path(declared).is_absolute():
+                task = f"工作区确认：{declared}\n" + task
         sub = await cli_agents.schedule_cli_agent(
             agent_name, task, session_id, message_id, emit=emit,
             task_id=task_id, session_key=(session_key or "").strip() or None,
@@ -1158,14 +1257,49 @@ async def run_event_dispatcher(session_id: str, message_id: int | None,
                                attachments: list | None = None) -> str:
     """处理一条输入事件：新建调度 agent，返回输出事件文本。
 
-    AGENTS.md 默认注入系统提示（自我进化即时生效）；上下文零自动注入。
+    AGENTS.md 默认注入系统提示（自我进化即时生效）。
+    跨轮记忆：最近对话经 AgentScope 原生记忆（app/dispatcher_memory）作为真实
+    消息历史随 AgentState.context 自动带进模型输入，事件结束后把本轮 UserMsg
+    文本与回复写回持久记忆；关闭 HISTORY_AUTO_CONTEXT_ENABLED 或构建失败时，
+    回退为把最近聊天记录以纯文本段落注入系统提示（_recent_history_section）。
     当附带渠道图片（微信/钉钉/网页）且 CHAT_VISION_ENABLED 开启时，按 AgentScope 2.x 官方规范构造
     `UserMsg([DataBlock(URLSource("file:///...")), ..., TextBlock(...)])` 直接交给对话模型；
     已知纯文本模型由 AgentScope `Agent._reply` 原生降级保留 `file://` 路径，未知模型若报 400 等错误则自动降级重试
     一次纯文本（附带本地图片路径）并记录日志，不阻塞事件流。
     """
     ensure_core_files()
-    sys_prompt = SYS_PROMPT.replace("{agents_md}", load_agents_md()) + "\n\n" + _system_time_reminder()
+    try:
+        history_max = int(config.HISTORY_AUTO_CONTEXT_MAX_MESSAGES)
+    except (TypeError, ValueError):
+        history_max = 30
+    sys_prompt = (SYS_PROMPT.replace("{agents_md}", load_agents_md())
+                  .replace("{history_max}", str(history_max))
+                  + "\n\n" + _system_time_reminder())
+    try:
+        workspace_section = workspaces.prompt_section()
+        if workspace_section:
+            sys_prompt += "\n\n" + workspace_section
+    except sqlite3.Error as exc:
+        print(f"[workspaces] 无法加载台账：{type(exc).__name__}: {exc}", flush=True)
+    # 跨轮记忆（AgentScope 原生消息历史）：最近对话自动带进本轮上下文，
+    # 事件结束后写回（见 _finish）；失败/关闭时回退旧的系统提示注入路径
+    memory_msgs: list = []
+    if config.HISTORY_AUTO_CONTEXT_ENABLED:
+        try:
+            memory_msgs = dispatcher_memory.build_context_messages(
+                session_id, exclude_message_id=message_id)
+        except Exception as exc:  # noqa: BLE001  记忆失败绝不阻塞事件流
+            print(f"[orchestrator] 跨轮记忆构建失败（回退系统提示注入）: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+            memory_msgs = []
+    if memory_msgs:
+        print(f"[orchestrator] 跨轮记忆已带入 {len(memory_msgs)} 条历史消息 "
+              f"session={session_id}", flush=True)
+    else:
+        # 程序注入最近聊天记录（纯文本问答，不含思考/工具调用；详见 _recent_history_section）
+        history_section = _recent_history_section(session_id, exclude_message_id=message_id)
+        if history_section:
+            sys_prompt += "\n\n" + history_section
     side_effects = {"dispatched": 0}
     # 本次事件处理中调度员 attach_file 挂上的出站附件（回复落库后绑定 message_id）
     outbound_atts: list = []
@@ -1192,6 +1326,7 @@ async def run_event_dispatcher(session_id: str, message_id: int | None,
                    _make_send_file_tool(session_id),
                    _make_attach_file_tool(session_id, task_id, outbound_atts),
                    *_make_memory_tools(),
+                   *_make_workspace_tools(),
                    *_make_self_evolution_tools(),
                    *_make_schedule_tools(),
                    *_make_program_evolution_tools(session_id, message_id, emit,
@@ -1203,20 +1338,31 @@ async def run_event_dispatcher(session_id: str, message_id: int | None,
                     message="只读 DB/报告/自身源码 / 读写核心记忆、skill 与程序补丁（带白名单备份审计），已预批准",
                 ),
             ))
+        # 跨轮记忆：记忆消息浅拷贝进全新 AgentState.context（旧→新），最近对话
+        # 随模型输入自动带上；本轮 ReAct 的思考/工具调用只写进这份拷贝，不污染
+        # 持久记忆。每次创建 agent 单独拷贝（多模态降级重试会创建第二个 agent）。
         return Agent(
             name="dispatcher",
             system_prompt=sys_prompt,
             model=model,
             toolkit=toolkit,
-            state=AgentState(session_id=session_id),
+            state=AgentState(session_id=session_id, context=list(memory_msgs)),
             context_config=ContextConfig(
                 max_image_num=max(1, int(config.CHAT_VISION_MAX_IMAGES)),
             ),
             react_config=ReActConfig(max_iters=8),
         )
 
+    prepared = prepare_multimodal_user_msg(event_text, attachments)
+
     def _finish(reply_text: str) -> str:
-        """统一收口：把本次 attach_file 挂上的出站附件转交绑定（回复落库后回填）。"""
+        """统一收口：跨轮记忆写回 + 出站附件转交绑定（回复落库后回填）。"""
+        # 把本轮 UserMsg 文本与调度员回复写回持久记忆，下一轮事件自动带上下文
+        try:
+            dispatcher_memory.record_round(session_id, prepared.text, reply_text)
+        except Exception as exc:  # noqa: BLE001  写回失败不影响回复链路
+            print(f"[dispatcher_memory] 本轮记忆写回失败（忽略）: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
         if outbound_atts and not reply_text.strip().startswith("[静默]"):
             if task_id:
                 pass  # 附件行已带 task_id，pipeline 按 task_id 回填，无需暂存
@@ -1226,7 +1372,6 @@ async def run_event_dispatcher(session_id: str, message_id: int | None,
                   f"{[a.orig_name for a in outbound_atts]}", flush=True)
         return reply_text
 
-    prepared = prepare_multimodal_user_msg(event_text, attachments)
     if not prepared.has_images:
         agent = await _create_agent(multimodal=False)
         reply = await agent.reply(prepared.user_msg)

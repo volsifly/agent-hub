@@ -25,6 +25,7 @@ config.DATA_DIR = _TMP / "data"
 config.DB_PATH = _TMP / "db.sqlite3"
 config.UPLOAD_DIR = _TMP / "uploads"
 config.WORKSPACE_DIR = _TMP / "ws"
+config.WECHAT_ILINK_STATE_DIR = _TMP / "data" / "wechat-state"  # 出站策略状态文件隔离到临时目录
 for d in (config.DATA_DIR, config.UPLOAD_DIR, config.WORKSPACE_DIR):
     d.mkdir(parents=True, exist_ok=True)
 

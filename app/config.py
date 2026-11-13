@@ -72,6 +72,45 @@ CHAT_VISION_TIMEOUT_SECONDS = float(os.getenv(
     "CHAT_VISION_TIMEOUT_SECONDS", os.getenv("VISION_TIMEOUT_SECONDS", "60")))
 
 
+# ---------- 调度员跨轮记忆（AgentScope 原生消息历史，自动带入上下文） ----------
+# 每轮事件处理时，把最近 N 条用户/助手对话作为真实消息历史（AgentScope Msg）
+# 放进调度员 AgentState.context 随模型输入自动带上（app/dispatcher_memory.py）：
+# 进程内持久记忆跨请求复用，事件结束后把本轮 UserMsg/回复写回记忆；冷启动/重启后
+# 从 messages 表预加载。历史文本带「时间 | 渠道」前缀，与 read_chat_history 一致。
+# 关闭时回退旧行为：最近聊天记录以纯文本段落注入系统提示（HISTORY_INJECTION_*）。
+HISTORY_AUTO_CONTEXT_ENABLED = os.getenv(
+    "HISTORY_AUTO_CONTEXT_ENABLED", "1").lower() in {"1", "true", "yes", "on"}
+# 记忆保留最近多少条（默认 30）；≤0 视为关闭
+HISTORY_AUTO_CONTEXT_MAX_MESSAGES = int(os.getenv("HISTORY_AUTO_CONTEXT_MAX_MESSAGES", "30"))
+
+
+# ---------- 程序注入最近聊天记录（旧机制，记忆关闭时的回退路径） ----------
+# 由调度员程序自己在构造每轮模型输入时，从 SQLite messages 表读取最近 N 条
+# 用户/助手纯文本对话，按「[时间 | 渠道] 角色: 内容」格式拼进系统提示。
+# messages 表只存最终文本（用户消息与调度员回复），不含思考过程与工具调用记录
+# （那些在 agent_runs 表，天然不注入）；agent_hook 的任务汇报是压缩摘要，保留。
+# 默认路径已改为 AgentScope 原生记忆（HISTORY_AUTO_CONTEXT_*）。
+HISTORY_INJECTION_ENABLED = os.getenv(
+    "HISTORY_INJECTION_ENABLED", "1").lower() in {"1", "true", "yes", "on"}
+# 注入最近多少条（默认 30）；≤0 视为关闭
+HISTORY_INJECTION_MAX_MESSAGES = int(os.getenv("HISTORY_INJECTION_MAX_MESSAGES", "30"))
+
+
+# ---------- 调度员跨轮记忆（AgentScope 原生消息历史，自动带入上下文） ----------
+# 每轮事件处理时，把最近 N 条对话作为**真实消息历史**（AgentScope Msg）随
+# AgentState.context 带进调度员的模型输入（见 app/dispatcher_memory.py）：
+# - 进程内持久记忆跨请求复用，每轮事件结束后把本轮事件文本与回复写回记忆；
+# - 冷启动/重启后从 messages 表预加载最近 N 条，文本带渠道前缀，
+#   格式与 read_chat_history 输出一致。
+# 关闭或预加载失败时回退旧行为：最近聊天记录以纯文本段落注入系统提示
+# （HISTORY_INJECTION_* 仍然生效）。read_chat_history 工具保留，用于关键词
+# 补捞或读取超出记忆范围的更早记录。
+HISTORY_AUTO_CONTEXT_ENABLED = os.getenv(
+    "HISTORY_AUTO_CONTEXT_ENABLED", "1").lower() in {"1", "true", "yes", "on"}
+# 跨轮记忆保留最近多少条（默认 30）；≤0 视为关闭
+HISTORY_AUTO_CONTEXT_MAX_MESSAGES = int(os.getenv("HISTORY_AUTO_CONTEXT_MAX_MESSAGES", "30"))
+
+
 # ---------- CLI 派发熔断器（阻止 0 秒失败 → 自动改派 → 无限轮转） ----------
 # 连续多少次"快速失败"（failed/timeout 且 exit=None 或耗时 ≤ 阈值）后熔断该任务
 CLI_FAST_FAIL_THRESHOLD = int(os.getenv("CLI_FAST_FAIL_THRESHOLD", "2"))
@@ -86,32 +125,25 @@ STOP_COMMANDS = {s.strip().lower() for s in os.getenv(
     "AGENT_HUB_STOP_COMMANDS", "停,停止,停下,停下来,stop,取消,别做了,中断").split(",")
     if s.strip()}
 
-# ---------- 独立视觉模型识图（已弃用：保留兼容，默认不启用，已非主链路） ----------
-# 历史方案：单独调用 VISION_MODEL 生成中文描述再注入上下文；现已由上方 CHAT_VISION_* 取代。
-# 以下配置仅为向后兼容保留（如独立测试 app/vision.py），主对话链路不再调用。
-VISION_ENABLED = os.getenv("AGENT_HUB_VISION", "0").lower() in {"1", "true", "yes"}
-VISION_PROVIDER = os.getenv("VISION_PROVIDER", "openai_compatible")
-VISION_MODEL = os.getenv("VISION_MODEL", "")
-VISION_API_KEY = os.getenv("VISION_API_KEY", "")
-VISION_BASE_URL = os.getenv("VISION_BASE_URL", "")
-VISION_MAX_IMAGES = int(os.getenv("VISION_MAX_IMAGES", "4"))
+# ---------- 独立视觉模型识图（微信/钉钉图片 → 中文描述，主流程前注入上下文） ----------
+# OpenAI 兼容 /v1/chat/completions 多模态端点。三项核心配置齐全才启用；任一为空
+# 则功能自动禁用（不报错、不调用，仅注入「识别失败: 原因」占位文本，见 app/vision.py）。
+#   VISION_BASE_URL：形如 https://<兼容端点>/v1（代码自动补 /chat/completions）
+#   VISION_API_KEY ：该端点的 API Key（与调度 LLM 的 LLM_API_KEY 相互独立）
+#   VISION_MODEL   ：支持图片输入的多模态模型名（如 qwen-vl-max / gpt-4o / glm-4v）
+VISION_BASE_URL = os.getenv("VISION_BASE_URL", "").strip()
+VISION_API_KEY = os.getenv("VISION_API_KEY", "").strip()
+VISION_MODEL = os.getenv("VISION_MODEL", "").strip()
+# 单张图片大小上限 MB（默认 20）；单次识别超时秒（默认 60）
 VISION_MAX_IMAGE_MB = float(os.getenv("VISION_MAX_IMAGE_MB", "20"))
 VISION_TIMEOUT_SECONDS = float(os.getenv("VISION_TIMEOUT_SECONDS", "60"))
-VISION_FALLBACK_CLI = os.getenv("VISION_FALLBACK_CLI", "")
+# 总开关（兼容旧 AGENT_HUB_VISION）：显式置 0/false 可强制关闭；留空按三项配置自动判定
+VISION_ENABLED = os.getenv("AGENT_HUB_VISION", "").strip().lower() not in {"0", "false", "no", "off"}
 
 
-def vision_api_ready() -> bool:
-    """（已弃用兼容）独立视觉模型 API 是否可用。"""
-    return bool(VISION_MODEL and (VISION_API_KEY or LLM_API_KEY))
-
-
-def vision_ready() -> bool:
-    """（已弃用兼容）独立识图模块是否可用。主对话链路已改走 CHAT_VISION_ENABLED。"""
-    if not VISION_ENABLED:
-        return False
-    if vision_api_ready():
-        return True
-    return bool(VISION_FALLBACK_CLI and VISION_FALLBACK_CLI in get_agent_specs())
+def vision_configured() -> bool:
+    """独立视觉模型是否可用：总开关打开且三项核心配置齐全。"""
+    return bool(VISION_ENABLED and VISION_BASE_URL and VISION_API_KEY and VISION_MODEL)
 
 
 # ---------- 调度行为 ----------
@@ -169,6 +201,11 @@ QUOTA_RETENTION_DAYS = float(os.getenv("QUOTA_RETENTION_DAYS", "7"))
 QUOTA_CLEANUP_INTERVAL_HOURS = float(os.getenv("QUOTA_CLEANUP_INTERVAL_HOURS", "6"))
 # 清理后是否回收空间（VACUUM）；在大库上可能有短暂 IO 开销，默认关闭
 QUOTA_CLEANUP_VACUUM = os.getenv("QUOTA_CLEANUP_VACUUM", "").lower() in {"1", "true", "yes"}
+
+# ---------- 派发前额度预检（quota_guard） ----------
+# codex 7 天窗口剩余低于该百分比（%）时拒绝派发 codex（走 quota.py 快照，60s 缓存）；
+# 0 = 关闭预检。面板不可达时按本地 usage-limit 失败记录（data/codex_quota_guard.json）兜底
+CODEX_WEEKLY_BLOCK_REMAINING_PCT = float(os.getenv("CODEX_WEEKLY_BLOCK_REMAINING_PCT", "5"))
 
 # ---------- 外部事件处理策略（POST /api/events → 调度员判断 / 播报） ----------
 # 默认开启：外部事件统一交给调度员（LLM agent）判断是否播报及播报内容；
@@ -266,6 +303,29 @@ WECHAT_ILINK_QR_TIMEOUT_MS = int(os.getenv("WECHAT_ILINK_QR_TIMEOUT_MS", "35000"
 WECHAT_ILINK_LOGIN_TTL_S = int(os.getenv("WECHAT_ILINK_LOGIN_TTL_S", "480"))
 # token 失效（errcode=-14）后的暂停时长（秒），与官方 session-guard 一致
 WECHAT_ILINK_STALE_PAUSE_S = int(os.getenv("WECHAT_ILINK_STALE_PAUSE_S", "3600"))
+
+# ---------- 微信出站投递策略（应对 ilink context_token 配额限制） ----------
+# 平台限制（2026-11-12 诊断报告 agent_workspace/default/wechat_delivery_diagnosis.md）：
+# ilink 个人微信 bot 每条出站必须挂用户最近一条入站消息的 context_token，每个
+# token 约 10 条额度，耗尽后 sendmessage ret=-2（prepare failed）拒收，直到下一条
+# 入站消息签发新 token。
+# 1) ret=-2 不再按轮询间隔无限重试：按下面退避序列暂停出站（1m→5m→15m→1h 封顶），
+#    收到新的微信入站消息（携带新 context_token）后立即复位恢复；
+# 2) 微信只推「用户刚在微信说话后的即时回复」（messages.channel='wechat' 的
+#    assistant 回复）；任务完成钩子/外部事件/系统通知等推送类消息不再挤占微信
+#    出站配额，钉钉与 Web 的全渠道推送保持不变；channel 为空/未知一律按推送类
+#    处理（宁可少发微信）。设 WECHAT_IMMEDIATE_REPLY_ONLY=0 回退旧行为。
+# 3) 即时回复保鲜期：待发回复超过该秒数（token 长期耗尽/通道离线期间积压的）
+#    视为过期，直接放弃并记录（日志 + outbound-policy.json 状态文件），避免把
+#    几小时前的旧回复突兀送达。
+# 4) 积压合并：一次待发的即时回复达到该条数时合并为一条消息发送，节省配额。
+#    设为 1 或 0 = 不合并，逐条发送。
+WECHAT_SEND_BACKOFF_SCHEDULE_S = [int(x) for x in os.getenv(
+    "WECHAT_SEND_BACKOFF_SCHEDULE_S", "60,300,900,3600").split(",") if x.strip()]
+WECHAT_IMMEDIATE_REPLY_ONLY = os.getenv(
+    "WECHAT_IMMEDIATE_REPLY_ONLY", "1").lower() in {"1", "true", "yes"}
+WECHAT_REPLY_MAX_AGE_S = int(os.getenv("WECHAT_REPLY_MAX_AGE_S", "1800"))
+WECHAT_BACKLOG_MERGE_THRESHOLD = int(os.getenv("WECHAT_BACKLOG_MERGE_THRESHOLD", "3"))
 
 
 def wechat_channel_enabled() -> bool:

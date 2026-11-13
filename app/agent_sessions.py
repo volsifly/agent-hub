@@ -49,7 +49,7 @@ _RESUME_FAIL_RE = re.compile(
     r"(?i)(unknown option|unrecognized option|unknown argument|unrecognized argument|"
     r"no session found|session not found|not a valid session|failed to resume|"
     r"invalid session|cannot resume|unexpected argument|does not belong to cwd|"
-    r"session_load_failed)")
+    r"session_load_failed|thread-store conflict|already has an active writer|thread/resume failed)")
 
 
 def extract_session_key(task: str) -> tuple[str, str]:

@@ -40,9 +40,11 @@ class Attachment:
     mime: str
     size: int
     local_path: str
-    channel: str = ""              # web | dingtalk | api
+    channel: str = ""              # web | dingtalk | wechat | api
     direction: str = "inbound"     # inbound | outbound
     message_id: int | None = None
+    # 图片识别结果（结构化中文描述或「识别失败: 原因」占位）；仅运行时注入上下文，不入库
+    vision_description: str = ""
 
     def to_api(self) -> dict:
         return {
@@ -125,6 +127,10 @@ def attachment_section(attachments: list[Attachment]) -> str:
     lines = ["", "附件文件（可直接读取）："]
     for a in attachments:
         lines.append(f"- {a.local_path}（{a.orig_name}，{a.mime}，{a.size} 字节）")
+        # 图片理解：把视觉模型的中文描述（或降级占位）按附件顺序追加，注入调度员上下文
+        desc = getattr(a, "vision_description", "") or ""
+        if desc:
+            lines.append(f"  图片识别（自动）：{desc}")
     return "\n".join(lines)
 
 

@@ -27,6 +27,20 @@ def init_db() -> None:
     with _connect() as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS workspaces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                path TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                agents TEXT NOT NULL DEFAULT '',
+                last_task TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workspace_memory_imports (
+                name TEXT PRIMARY KEY,
+                source_hash TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS messages (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id  TEXT NOT NULL,
@@ -192,6 +206,11 @@ def init_db() -> None:
         _ensure_column(conn, "agent_runs", "cli_session_id", "TEXT")
         _ensure_column(conn, "agent_runs", "session_reused", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "agent_runs", "pid", "INTEGER")
+        # CLI 子进程真实身份（runner spawn CLI 后由 runner 落库；pid 仍是 runner 的），
+        # 停止/对账可据此直接定位 CLI 自己的进程组（pgid == cli_pid）
+        _ensure_column(conn, "agent_runs", "cli_pid", "INTEGER")
+        _ensure_column(conn, "agent_runs", "cli_pgid", "INTEGER")
+        _ensure_column(conn, "agent_runs", "queue_key", "TEXT")
         # 派发解耦：独立会话运行的输出/退出码文件路径（hook 回调与对账扫描使用）
         _ensure_column(conn, "agent_runs", "log_path", "TEXT")
         _ensure_column(conn, "agent_runs", "exit_path", "TEXT")
@@ -320,18 +339,19 @@ def get_recent_messages(session_id: str, limit: int) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def insert_run(session_id: str, message_id: int, agent_name: str, task: str,
+def insert_run(session_id: str, message_id: int | None, agent_name: str, task: str,
                prompt: str, command: str, cwd: str,
                cli_session_id: str | None = None,
                session_reused: bool = False,
-               status: str = "running") -> int:
+               status: str = "running", queue_key: str | None = None) -> int:
+    # 系统事件可以没有关联的用户消息，0 保留为无关联，不生成聊天记录。
     with _connect() as conn:
         cur = conn.execute(
             "INSERT INTO agent_runs (session_id, message_id, agent_name, task, prompt, "
-            "command, cwd, status, cli_session_id, session_reused, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (session_id, message_id, agent_name, task, prompt, command, cwd, status,
-             cli_session_id, 1 if session_reused else 0, _now()),
+            "command, cwd, status, cli_session_id, session_reused, created_at, queue_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (session_id, message_id or 0, agent_name, task, prompt, command, cwd, status,
+             cli_session_id, 1 if session_reused else 0, _now(), queue_key),
         )
         return cur.lastrowid
 
@@ -343,9 +363,20 @@ def update_run_status(run_id: int, status: str) -> None:
 
 
 def set_run_pid(run_id: int, pid: int) -> None:
-    """记录 CLI 子进程 PID（独立进程组 leader，kill 时用 killpg 连带子进程）。"""
+    """记录 hook runner 的 PID（detached spawner fork 出的执行器进程）。"""
     with _connect() as conn:
         conn.execute("UPDATE agent_runs SET pid = ? WHERE id = ?", (pid, run_id))
+
+
+def set_run_cli_pid(run_id: int, cli_pid: int, cli_pgid: int | None = None) -> None:
+    """记录 CLI 子进程真实 pid/pgid（runner spawn CLI 后落库，幂等可重复写）。
+
+    CLI 以 process_group=0 运行：pgid == cli_pid，与其所属会话（runner 的 sid）
+    内其他组隔离；中断时按 cli_pgid 发信号才能覆盖 CLI 及其派生子进程。
+    """
+    with _connect() as conn:
+        conn.execute("UPDATE agent_runs SET cli_pid = ?, cli_pgid = ? WHERE id = ?",
+                     (cli_pid, cli_pgid, run_id))
 
 
 def set_run_paths(run_id: int, log_path: str, exit_path: str) -> None:
@@ -372,26 +403,53 @@ def get_runs_by_status(*statuses: str) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def get_queued_runs_by_cli_session(cli_session_id: str) -> list[dict]:
-    """某 CLI session 排队中的 run（前序结束后由完成回调/停止回调拉起下一个）。"""
+# 旧行在读取时兼容，新的 run 会保留派发时选定的队列键。
+_RUN_QUEUE = "COALESCE(queue_key, CASE WHEN cli_session_id IS NULL THEN 'conversation:' || session_id ELSE 'cli:' || cli_session_id END)"
+
+
+def run_queue_key(row: dict) -> str:
+    if row.get("queue_key"):
+        return row["queue_key"]
+    if row.get("cli_session_id"):
+        return f"cli:{row['cli_session_id']}"
+    return f"conversation:{row['session_id']}"
+
+
+def get_queue_runs(queue_key: str, *statuses: str) -> list[dict]:
+    marks = ",".join("?" for _ in statuses)
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT id, pid, agent_name, log_path, exit_path FROM agent_runs "
-            "WHERE cli_session_id = ? AND status = 'queued' ORDER BY id ASC",
-            (cli_session_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(row) for row in conn.execute(
+            f"SELECT * FROM agent_runs WHERE {_RUN_QUEUE}=? AND status IN ({marks}) ORDER BY id",
+            (queue_key, *statuses),
+        )]
+
+
+def get_queued_runs_by_cli_session(cli_session_id: str) -> list[dict]:
+    return get_queue_runs(f"cli:{cli_session_id}", "queued")
 
 
 def get_running_runs_by_cli_session(cli_session_id: str) -> list[dict]:
-    """某 CLI session 当前处于 running 的 run（跨进程停止兜底时按 pid kill）。"""
+    return get_queue_runs(f"cli:{cli_session_id}", "running", "stopping")
+
+
+def claim_queued_run(run_id: int, queue_key: str) -> bool:
+    """同一条 UPDATE 检查 FIFO 队首、执行占用和待认领状态。"""
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT id, pid, status FROM agent_runs "
-            "WHERE cli_session_id = ? AND status = 'running' AND pid IS NOT NULL",
-            (cli_session_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        result = conn.execute(
+            f"""UPDATE agent_runs SET status='running'
+                WHERE id=? AND status='queued' AND {_RUN_QUEUE}=?
+                AND id=(SELECT MIN(id) FROM agent_runs WHERE {_RUN_QUEUE}=? AND status='queued')
+                AND NOT EXISTS (
+                    SELECT 1 FROM agent_runs WHERE {_RUN_QUEUE}=? AND status IN ('running','stopping')
+                )""", (run_id, queue_key, queue_key, queue_key),
+        )
+        return result.rowcount == 1
+
+
+def mark_run_stopping(run_id: int, reason: str) -> None:
+    with _connect() as conn:
+        conn.execute("UPDATE agent_runs SET status='stopping', error=? "
+                     "WHERE id=? AND status IN ('running','queued','stopping')", (reason, run_id))
 
 
 def get_runs_by_session(session_id: str,
@@ -423,13 +481,16 @@ def update_run_output(run_id: int, output: str) -> None:
 
 
 def finish_run(run_id: int, status: str, exit_code: int | None,
-               error: str | None, duration_ms: int, output: str) -> None:
+               error: str | None, duration_ms: int, output: str) -> bool:
+    allowed = ("running", "queued", "stopping") if status == "terminated" else ("running", "queued")
+    marks = ",".join("?" for _ in allowed)
     with _connect() as conn:
-        conn.execute(
+        result = conn.execute(
             "UPDATE agent_runs SET status = ?, exit_code = ?, error = ?, "
-            "duration_ms = ?, output = ?, finished_at = ? WHERE id = ?",
-            (status, exit_code, error, duration_ms, output, _now(), run_id),
+            f"duration_ms = ?, output = ?, finished_at = ? WHERE id = ? AND status IN ({marks})",
+            (status, exit_code, error, duration_ms, output, _now(), run_id, *allowed),
         )
+        return result.rowcount == 1
 
 
 def get_runs_for_message(message_id: int) -> list[dict]:
@@ -773,6 +834,27 @@ def upsert_agent_session(agent: str, session_key: str, cli_session_id: str,
             "SELECT id FROM agent_sessions WHERE session_key = ?", (session_key,)
         ).fetchone()
         return int(row["id"])
+
+
+def close_cli_session(agent: str, cli_session_id: str) -> None:
+    """关闭同一个实际 CLI 会话的所有复用记录。"""
+    with _connect() as conn:
+        conn.execute("UPDATE agent_sessions SET status='closed' WHERE agent=? AND cli_session_id=?",
+                     (agent, cli_session_id))
+
+
+def cli_session_is_closed(agent: str, cli_session_id: str) -> bool:
+    with _connect() as conn:
+        row = conn.execute("SELECT COUNT(*), SUM(status='active') FROM agent_sessions "
+                           "WHERE agent=? AND cli_session_id=?", (agent, cli_session_id)).fetchone()
+        return bool(row[0] and not row[1])
+
+
+def reset_queued_cli_session(run_id: int, queue_key: str, command: str) -> None:
+    with _connect() as conn:
+        conn.execute("UPDATE agent_runs SET cli_session_id=NULL, session_reused=0, "
+                     "queue_key=?, command=? WHERE id=? AND status='queued'",
+                     (queue_key, command, run_id))
 
 
 def get_agent_session(session_id: int) -> dict | None:

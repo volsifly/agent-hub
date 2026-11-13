@@ -35,13 +35,19 @@ PROBE_TIMEOUT = 5.0
 
 def log(msg: str) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
-    print(line, flush=True)
     try:
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
         pass
+    # restart_self 拉起时 stdout 已被重定向到同一份日志文件（见 orchestrator
+    # restart_self），此时再 print 会造成每行双写；仅当 stdout 不是该文件才打印。
+    try:
+        if os.fstat(1).st_ino != os.stat(LOG_PATH).st_ino:
+            print(line, flush=True)
+    except OSError:
+        print(line, flush=True)
 
 
 def read_state() -> dict:
@@ -135,8 +141,22 @@ def main() -> int:
     started = args.start_epoch or time.time()
 
     state = read_state()
-    # 手动重复拉起检查器时不继承已成功清零的旧状态；只有失败重试才累积计数
-    attempt = 1 if state.get("result") == "success" else int(state.get("attempt", 0)) + 1
+    # 默认从 attempt=1 开始完整探测。仅当上一条失败记录足够新（10 分钟内，
+    # 即同一轮重启里检查器中途被杀后重拉的现场）才继承计数，且最多继承到
+    # attempts-1，保证本轮至少完整探测一次。旧逻辑无条件继承失败计数：
+    # 某轮失败落盘 attempt=max 后，之后每次重启自检都 attempt=max+1 直接
+    # 跳过 while 循环、零探测就误报「自检最终失败」（2026-11-12 12:44/20:06/20:07）。
+    inherited = 0
+    if state.get("result") == "fail":
+        try:
+            ts = time.mktime(time.strptime(
+                str(state.get("updated_at", "")), "%Y-%m-%d %H:%M:%S"))
+            if time.time() - ts <= 600:
+                inherited = min(int(state.get("attempt", 0)),
+                                max(args.attempts - 1, 0))
+        except (ValueError, OverflowError):
+            pass
+    attempt = inherited + 1
 
     log(f"=== 自检开始 attempt={attempt}/{args.attempts} session={args.session} "
         f"base={base_url} delay={args.delay}s dry_run={args.dry_run} pid={os.getpid()}")

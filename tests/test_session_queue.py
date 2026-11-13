@@ -10,10 +10,11 @@ hook（本地测试回调服务器模拟 POST /api/events → finalize_run_from_
 a) 同 session 两次提交 → 第二个 run 落 status='queued'，第一个的完成 hook 回来后
    自动拉起，且第二个的开始时间 ≥ 第一个的结束时间（严格串行不并发）；
 b) 触发停止（session_policy="restart"）→ 旧 run 进程组按 pid killpg 被杀、状态
-   canceled、错误注明"用户变更内容，已停止"，新 run 立即开始并在旧进程的睡眠
+   terminated、错误注明"用户变更内容，已停止"，新 run 立即开始并在旧进程的睡眠
    时间内完成。
 """
 import asyncio
+import json
 import os
 import re
 import sys
@@ -40,7 +41,7 @@ db.init_db()
 
 # 假 CLI：从 stdin 任务里解析 sleep=<秒>，打印开始/结束的 unix 时间戳
 SLEEP_SCRIPT = """
-import sys, time, uuid
+import fcntl, sys, time, uuid
 _args = sys.argv[1:]
 if '--resume' in _args:
     _sid = _args[_args.index('--resume') + 1]
@@ -49,6 +50,8 @@ elif '--session-id' in _args:
 else:
     _sid = 'untracked'
 print('session_id=' + _sid)
+_lock = open('.fake-writer-' + _sid, 'w')
+fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 _prompt = sys.stdin.read()
 import re as _re
 _n = _re.search(r'sleep=(\\d+)', _prompt)
@@ -135,20 +138,29 @@ async def main() -> None:
 
     # ---- 用例 b：变更内容 → 按 pid killpg 停止旧执行再重跑 ----
     s3 = await cli_agents.run_cli_agent(
-        "sleepagent", "继续，再完善一下 sleep=5", CHAT, 3)
+        "sleepagent", "准备重做回归 sleep=5", CHAT, 3, session_key="restart-regression")
     await asyncio.sleep(0.8)
     row3 = db.get_runs_for_message(3)[0]
     check("run3 运行中", row3["status"] == "running" and row3["pid"],
           f"status={row3['status']} pid={row3['pid']}")
     old_pid = row3["pid"]
+    identities = json.loads((_TMP / "task_runs" / f"{row3['id']}.pids.json").read_text())
+    old_cli = identities["cli"]["pid"]
+    check("真实 CLI 与 runner 分组", identities["cli"]["pgid"] != identities["runner"]["pgid"])
+    waiting = await cli_agents.run_cli_agent(
+        "sleepagent", "队列任务 sleep=1", CHAT, 5, session_key="restart-regression")
+    check("重做前有等待项", waiting["status"] == "queued")
 
     t0 = time.monotonic()
     s4 = await cli_agents.run_cli_agent(
         "sleepagent", "重做一下这个功能 sleep=0.5", CHAT, 4,
-        session_policy="restart")
+        session_policy="restart", session_key="restart-regression")
     dispatch_secs = time.monotonic() - t0
     check("restart 提交即返回 running", s4["status"] == "running",
           f"status={s4['status']}")
+    check("重做提交前旧 runner 与 CLI 均退出",
+          not cli_agents._pid_alive(old_pid) and not cli_agents._pid_alive(old_cli))
+    check("重做提交时不抢跑排队项", db.get_run(waiting["run_id"])["status"] == "queued")
     row4 = await wait_run_done(db, 4)
     elapsed = time.monotonic() - t0
     check("restart 新执行完成", row4["status"] == "done",
@@ -160,11 +172,14 @@ async def main() -> None:
           f"sid={row4['cli_session_id']}")
 
     row3 = db.get_runs_for_message(3)[0]
-    check("run3 状态 canceled", row3["status"] == "canceled",
+    check("run3 状态 terminated", row3["status"] == "terminated",
           f"status={row3['status']}")
     check("run3 错误注明用户变更", "用户变更内容" in (row3["error"] or ""),
           f"error={row3['error']!r}")
-    check("run3 旧进程组已被杀", not _pid_alive(old_pid), f"pid={old_pid}")
+    marker = json.loads(Path(row3["exit_path"]).read_text())
+    check("run3 持久化退出标记", marker["status"] == "terminated")
+    check("旧 writer flock 已释放，同一会话排队项随后完成",
+          (await wait_run_done(db, 5))["status"] == "done")
 
     srv.shutdown()
     print("\n".join(results))

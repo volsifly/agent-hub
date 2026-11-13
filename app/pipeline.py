@@ -114,10 +114,12 @@ async def handle_user_message(session_id: str, content: str,
         channel = (channel or "").strip() or db.channel_of_session(session_id)
         message_id = db.insert_message(session_id, "user", None, content, channel=channel)
         summary = task_queue.stop_session_tasks(session_id)
-        if summary["stopped_tasks"] or summary["stopped_runs"]:
-            reply_text = (f"🛑 已停止：取消任务 {len(summary['stopped_tasks'])} 个、"
-                          f"CLI 执行 {len(summary['stopped_runs'])} 个，"
-                          f"在途的重试链与排队执行已全部中断，之后不会再有这些任务的汇报。")
+        pending = summary.get("stopping_runs", [])
+        if summary["stopped_tasks"] or summary["stopped_runs"] or pending:
+            reply_text = (f"🛑 已取消任务 {len(summary['stopped_tasks'])} 个，"
+                          f"已停止 CLI 执行 {len(summary['stopped_runs'])} 个。")
+            if pending:
+                reply_text += f"尚未确认退出的执行：{pending}。"
         else:
             reply_text = "当前没有在途任务，无需停止。"
         reply_id = db.insert_message(session_id, "assistant", "dispatcher",
@@ -142,6 +144,17 @@ async def handle_user_message(session_id: str, content: str,
         local_path=r["local_path"], channel=r["channel"], direction=r["direction"],
         message_id=r["message_id"],
     ) for r in att_rows]
+    # 图片理解：在事件交给调度员主流程（orchestrator）之前，先把 wechat/dingtalk
+    # 入站图片交给独立视觉模型转成结构化中文描述，写回附件 vision_description，
+    # 由 enrich_task_with_attachments 追加进任务正文（即调度员上下文）。
+    # 未配置 / 超时 / 失败 / 超限一律降级为占位文本，绝不阻塞事件流。
+    if attachments:
+        try:
+            from . import vision
+            await vision.describe_attachments(attachments, channel=channel)
+        except Exception as exc:  # noqa: BLE001  识图任何意外都不允许阻断事件
+            print(f"[pipeline] 图片识别预处理异常（忽略，继续处理事件）: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
     if attachments:
         content = io_layers.enrich_task_with_attachments(content, attachments)
         await emit("attachments_attached", {
@@ -150,7 +163,7 @@ async def handle_user_message(session_id: str, content: str,
         })
 
     # 2. 路由：@前缀直连后台提交 → LLM 事件调度（图片直接走对话模型多模态输入） → 无 LLM 提示
-    #    （聊天记录/任务日志/记忆/摸底全部是调度员工具，按需读取，零自动注入）
+    #    （最近聊天记录由 orchestrator 程序注入模型输入；任务日志/记忆/摸底是调度员工具，按需读取）
     match = _PREFIX_RE.match(content.strip())
     if match:
         agent_name = match.group(1).lower()
@@ -158,11 +171,18 @@ async def handle_user_message(session_id: str, content: str,
         task = match.group(2).strip() or content.strip()
         try:
             config.require_agent_enabled(agent_name)
-            spec = config.get_agent_specs()[agent_name]
-            await cli_agents.schedule_cli_agent(
-                agent_name, task, session_id, message_id, emit=emit, task_id=task_id,
-            )
-            reply_text = _compose_accepted_reply(spec["label"], task)
+            # 额度预检（quota_guard）：codex 7 天窗口耗尽/接近耗尽 → 拒绝派发，
+            # 回执给用户明确原因与可选替代 agent（用户点名也不能派给已耗尽的 codex）
+            from . import quota_guard
+            verdict = await quota_guard.check_dispatch(agent_name)
+            if not verdict["allowed"]:
+                reply_text = f"⛔ 未派发：{verdict['reason']}"
+            else:
+                spec = config.get_agent_specs()[agent_name]
+                await cli_agents.schedule_cli_agent(
+                    agent_name, task, session_id, message_id, emit=emit, task_id=task_id,
+                )
+                reply_text = _compose_accepted_reply(spec["label"], task)
         except ValueError as exc:
             reply_text = str(exc)
         producer = "dispatcher"
@@ -309,7 +329,11 @@ async def handle_event(event: events.Event) -> None:
         # 完成回调落账（hook 驱动）：更新 agent_runs 台账 + 拉起同 session 排队中的
         # 下一个 run。放汇报之前，保证调度员读台账时看到的是终态。
         try:
-            cli_agents.finalize_run_from_event(event.payload)
+            result = cli_agents.finalize_run_from_event(event.payload)
+            # 只跳过"用户已停止"的汇报（落账幂等，不会重复记账）；
+            # already_finalized（迟到/重复钩子）仍要汇报，避免完成汇报被吞
+            if result and result.get("stopped"):
+                return
         except Exception as exc:  # noqa: BLE001  落账失败不阻断汇报
             print(f"[pipeline] 完成事件落账失败（忽略）: "
                   f"{type(exc).__name__}: {exc}", flush=True)

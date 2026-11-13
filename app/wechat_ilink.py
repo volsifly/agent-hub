@@ -32,6 +32,7 @@ import json
 import mimetypes
 import os
 import random
+import re
 import time
 import uuid
 from pathlib import Path
@@ -56,6 +57,10 @@ ITEM_VOICE = 3
 ITEM_FILE = 4
 ITEM_VIDEO = 5
 STALE_TOKEN_ERRCODE = -14
+# sendmessage ret=-2（errmsg=prepare failed）：context_token 缺失/配额耗尽/超出
+# 会话窗口 —— 平台侧拒收，不是连接或凭证问题，重连无效。应停止立即重试，退避
+# 等待下一条入站消息签发新 context_token（见 wechat.py 出站退避逻辑）。
+QUOTA_ERRCODE = -2
 
 _MAGIC_MIME = [
     (b"\x89PNG\r\n\x1a\n", "image/png", ".png"),
@@ -161,7 +166,30 @@ def guess_mime(data: bytes, fallback: str = "application/octet-stream") -> tuple
 
 
 class IlinkApiError(RuntimeError):
-    """ilink 接口返回非 0 的 ret/errcode，或 HTTP 层失败。"""
+    """ilink 接口返回非 0 的 ret/errcode，或 HTTP 层失败。
+
+    ret：协议错误码（可解析时携带，例如 sendmessage ret=-2 → ret=-2；
+    HTTP 层/解析类失败为 None）。通道层用 wechat_ilink.quota_exhausted(exc)
+    识别「配额耗尽」以决定退避暂停，而不是盲目重试。
+    """
+
+    def __init__(self, msg: str, ret: int | None = None):
+        super().__init__(msg)
+        self.ret = ret
+
+
+def quota_exhausted(exc: BaseException) -> bool:
+    """异常是否为 sendmessage ret=-2（context_token 配额耗尽/上下文不可用）。
+
+    优先读 IlinkApiError.ret；兼容只有消息文本的形态（正则解析 ret=-2）。
+    """
+    ret = getattr(exc, "ret", None)
+    if isinstance(ret, bool):
+        return False
+    if isinstance(ret, int):
+        return ret == QUOTA_ERRCODE
+    m = re.search(r"ret=(-?\d+)", str(exc))
+    return bool(m) and int(m.group(1)) == QUOTA_ERRCODE
 
 
 class IlinkClient:
@@ -295,9 +323,14 @@ class IlinkClient:
         resp = await self._post(
             "ilink/bot/sendmessage", body,
             timeout_s=config.WECHAT_ILINK_API_TIMEOUT_MS / 1000)
-        if resp.get("ret") not in (None, 0):
-            raise IlinkApiError(f"sendmessage ret={resp.get('ret')} "
-                                f"errmsg={resp.get('errmsg')}")
+        ret = resp.get("ret")
+        if ret not in (None, 0):
+            try:
+                ret_code: int | None = int(ret)
+            except (TypeError, ValueError):
+                ret_code = None
+            raise IlinkApiError(f"sendmessage ret={ret} errmsg={resp.get('errmsg')}",
+                                ret=ret_code)
         return resp
 
     async def get_upload_url(self, *, filekey: str, media_type: int,
@@ -680,6 +713,8 @@ class IlinkTransport(WechatTransport):
             "ilink_connected": self.connected,
             "bot_id": self.account.get("bot_id") or None,
             "state_dir": str(self._state_dir),
+            # 是否已有可用的出站 context_token（收到过入站/恢复过绑定）
+            "context_token_ready": bool(self._context_tokens),
             "note": self.last_error or None,
         }
 

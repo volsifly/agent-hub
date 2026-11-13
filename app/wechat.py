@@ -8,8 +8,17 @@ pipeline.handle_user_message（即调度员的事件/任务入口），出站由
 transport.send_text 发回微信。
 
 小满的设计：所有渠道共享同一会话 `config.SHARED_SESSION_ID`，不按渠道/用户
-隔离；每条 user/assistant 消息带 `messages.channel` 标识来源；出站推送
-共享会话里的全部回复（所有渠道都推，不按 channel 过滤）。
+隔离；每条 user/assistant 消息带 `messages.channel` 标识来源。出站投递策略
+（2026-11-12，依据 wechat_delivery_diagnosis.md）：
+- 微信**只推「用户刚在微信说话后的即时回复」**（channel='wechat' 的 assistant
+  回复）；任务完成钩子/外部事件/系统通知等推送类消息不再挤占微信出站队列，
+  由钉钉/Web 的全渠道推送承载（config.WECHAT_IMMEDIATE_REPLY_ONLY）。
+- sendmessage ret=-2（context_token 配额耗尽，平台限制）不再按轮询间隔无限
+  重试：按退避序列暂停出站（1m→5m→15m→1h 封顶），收到新的微信入站消息
+  （新 context_token）立即复位恢复（config.WECHAT_SEND_BACKOFF_SCHEDULE_S）。
+- 待发即时回复超保鲜期直接放弃并记录（WECHAT_REPLY_MAX_AGE_S）；积压达到
+  阈值合并为一条发送（WECHAT_BACKLOG_MERGE_THRESHOLD）。计数与退避状态落盘
+  data/wechat/outbound-policy.json，并在 /api/wechat/status 暴露。
 
 接入层（可替换，WECHAT_TRANSPORT 选择）：
 - **ilink（推荐，Python 直连）**：app/wechat_ilink.py，按微信官方 ClawBot/ilink
@@ -38,6 +47,8 @@ import mimetypes
 import os
 import tempfile
 import shutil
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Awaitable
 
@@ -50,6 +61,9 @@ SILENT_MARK = "[静默]"
 # 小满的设计：所有渠道共享同一会话，不按渠道/用户隔离；
 # 来源由 messages.channel='wechat' 显式标识。
 SESSION_ID = config.SHARED_SESSION_ID
+# 即时回复的渠道标识：仅 messages.channel 等于该值的 assistant 回复才推微信
+# （推送类事件抑制，见 config.WECHAT_IMMEDIATE_REPLY_ONLY）。
+IMMEDIATE_REPLY_CHANNEL = "wechat"
 
 
 def _log(msg: str) -> None:
@@ -290,6 +304,15 @@ class WechatChannel:
         self._started = False
         self._retry_at = 0.0
         self._retry_count = 0
+        # ret=-2（context_token 配额耗尽）退避状态：暂停截止时刻（monotonic）、
+        # 当前退避级别、最近一次触发时间；以及抑制/丢弃/合并/发送累计计数
+        # （持久化到 outbound-policy.json，跨重启保留，仅观测用）。
+        self._quota_paused_until = 0.0
+        self._quota_backoff_level = 0
+        self._quota_last_at = ""
+        self._stats = self._load_outbound_policy_state()
+        self._pending_immediate = 0   # 最近一次分诊后的待发即时回复条数
+        self._pause_log_at = 0.0      # 暂停期间限频日志
 
     def _save_reply_binding(self, binding: dict) -> None:
         """仅保存 ilink 最近入站的接收方和上下文，文件权限 0600。"""
@@ -333,6 +356,83 @@ class WechatChannel:
             _log("尚无微信回复目标；请从微信发送一条消息建立绑定")
         except (ValueError, OSError, TypeError) as exc:
             _log(f"微信回复目标恢复失败：{type(exc).__name__}；请从微信重新发消息")
+
+    # ---- 出站投递策略状态（ret=-2 退避 + 抑制/丢弃/合并计数） ----
+
+    def _policy_state_path(self) -> Path:
+        return Path(config.WECHAT_ILINK_STATE_DIR) / "outbound-policy.json"
+
+    def _load_outbound_policy_state(self) -> dict:
+        """加载累计计数（跨重启保留；只做观测，不影响投递语义）。"""
+        try:
+            data = json.loads(self._policy_state_path().read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+        return {"suppressed_total": 0, "dropped_stale_total": 0,
+                "merged_flushes": 0, "merged_messages_total": 0,
+                "sent_total": 0, "quota_backoffs_total": 0, "updated_at": ""}
+
+    def _save_outbound_policy_state(self) -> None:
+        try:
+            path = self._policy_state_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._stats["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            path.write_text(json.dumps(self._stats, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
+        except OSError as exc:
+            _log(f"出站策略状态写入失败（忽略）: {exc}")
+
+    def _quota_paused_remaining(self) -> float:
+        """ret=-2 退避暂停剩余秒数（0 = 未暂停）。"""
+        return max(0.0, self._quota_paused_until - time.monotonic())
+
+    def _enter_quota_backoff(self, message_id: int, exc: Exception) -> None:
+        """sendmessage ret=-2：配额耗尽/上下文不可用 —— 停止立即重试。
+
+        按指数退避暂停出站（1m→5m→15m→1h 封顶）；收到新的微信入站消息
+        （新 context_token）时 _reset_quota_backoff 立即恢复。不再调用
+        mark_disconnected()：此时长轮询与登录都是健康的，重连纯属无效动作，
+        且高频重试可能延长平台侧惩罚（见诊断报告 cc-connect#1640）。
+        """
+        schedule = config.WECHAT_SEND_BACKOFF_SCHEDULE_S or [3600]
+        level = min(self._quota_backoff_level, len(schedule) - 1)
+        delay = max(1, int(schedule[level]))
+        self._quota_backoff_level = min(self._quota_backoff_level + 1, len(schedule))
+        self._quota_paused_until = time.monotonic() + delay
+        self._quota_last_at = datetime.now().isoformat(timespec="seconds")
+        self._stats["quota_backoffs_total"] = int(
+            self._stats.get("quota_backoffs_total") or 0) + 1
+        self._save_outbound_policy_state()
+        self.last_error = (f"微信出站配额不可用（ret=-2）：已暂停出站 {delay}s"
+                           f"（退避第 {level + 1}/{len(schedule)} 级）；"
+                           "收到新的微信入站消息后自动恢复，无需重连")
+        _log(f"channel=wechat 出站配额不可用（{exc}）id={message_id}："
+             f"暂停出站 {delay}s（退避第 {level + 1} 级），不再按轮询间隔重试；"
+             f"待发即时回复 {self._pending_immediate} 条，等待新的微信入站消息恢复")
+
+    def _reset_quota_backoff(self, reason: str) -> None:
+        if self._quota_paused_remaining() <= 0 and self._quota_backoff_level <= 0:
+            return
+        _log(f"channel=wechat 出站退避复位（{reason}），恢复投递尝试")
+        self._quota_backoff_level = 0
+        self._quota_paused_until = 0.0
+
+    @staticmethod
+    def _reply_age_s(row: dict) -> float:
+        """待发回复的年龄（秒）。created_at 缺失/无法解析按新鲜处理（返回 0）：
+        时间元数据异常时宁可照常投递，也不静默丢弃全部回复；正文异常另有
+        静默/空文本过滤兜底。"""
+        raw = str(row.get("created_at") or "")
+        try:
+            created = datetime.fromisoformat(raw)
+        except ValueError:
+            if raw:
+                _log(f"created_at 无法解析（按新鲜处理继续投递）id={row.get('id')} "
+                     f"created_at={raw!r}")
+            return 0.0
+        return max(0.0, (datetime.now() - created).total_seconds())
 
     # ---- 生命周期 ----
 
@@ -423,6 +523,26 @@ class WechatChannel:
             "connected": self.connected,
             "sessions": list(self._bindings),
             "last_error": self.last_error or None,
+        }
+        # 出站投递策略状态：ret=-2 退避暂停 + 抑制/丢弃/合并/发送计数
+        paused = self._quota_paused_remaining()
+        out["outbound_policy"] = {
+            "mode": ("immediate_reply_only" if config.WECHAT_IMMEDIATE_REPLY_ONLY
+                     else "all_channels"),
+            "reply_max_age_s": config.WECHAT_REPLY_MAX_AGE_S,
+            "backlog_merge_threshold": config.WECHAT_BACKLOG_MERGE_THRESHOLD,
+            "quota_backoff": {
+                "paused": paused > 0,
+                "resume_in_s": round(paused) if paused > 0 else 0,
+                "level": self._quota_backoff_level,
+                "schedule_s": list(config.WECHAT_SEND_BACKOFF_SCHEDULE_S),
+                "trigger_count": int(self._stats.get("quota_backoffs_total") or 0),
+                "last_trigger_at": self._quota_last_at or None,
+                "note": ("出站暂停中（ret=-2 配额耗尽）：等你在微信里再说一句话，"
+                         "收到新消息后自动恢复" if paused > 0 else None),
+            },
+            "pending_immediate_replies": self._pending_immediate,
+            "counters": dict(self._stats),
         }
         if self._transport is not None:
             try:
@@ -528,6 +648,9 @@ class WechatChannel:
         }
         self._last_message_id.setdefault(session_id, db.get_max_message_id(session_id))
         self._save_reply_binding(self._bindings[session_id])
+        # 新的微信入站消息 = 平台签发了新 context_token：立即复位 ret=-2 退避，
+        # 下一轮出站循环（≤1s）恢复投递尝试（诊断报告修复方案 1 的恢复路径）。
+        self._reset_quota_backoff("收到新的微信入站消息（新 context_token）")
         if self._transport is not None:
             self._transport.on_inbound(payload)
         _log(f"入站消息 source={source} session={session_id} "
@@ -546,6 +669,8 @@ class WechatChannel:
             except asyncio.TimeoutError:
                 pass
             try:
+                # 连接健康才进入出站；ret=-2 的退避暂停在 _push_pending_replies
+                # 内部处理（此时连接是健康的，仅发送被平台拒收）。
                 if await self._ensure_connected():
                     await self._push_pending_replies()
             except asyncio.CancelledError:
@@ -554,18 +679,98 @@ class WechatChannel:
                 self.last_error = f"推送失败: {exc}"
                 _log(self.last_error)
 
+    def _merge_groups(self, candidates: list[dict]) -> list[list[dict]]:
+        """把待发即时回复分组：达到合并阈值时并为一组（一条消息发出，节省
+        context_token 配额）；未达阈值逐条发送，保持既有单条体验。"""
+        threshold = config.WECHAT_BACKLOG_MERGE_THRESHOLD
+        if threshold >= 2 and len(candidates) >= threshold:
+            return [candidates]
+        return [[row] for row in candidates]
+
+    @staticmethod
+    def _merge_text(group: list[dict]) -> str:
+        """多条待发回复合并为一条：完整保留原文，仅加序号/时间/分隔线，不截断。"""
+        parts = []
+        for i, row in enumerate(group, 1):
+            hhmm = str(row.get("created_at") or "")[11:16]
+            head = f"〔{i}〕{hhmm}" if hhmm else f"〔{i}〕"
+            parts.append(f"{head}\n{(row.get('content') or '').strip()}")
+        header = f"（微信通道积压 {len(group)} 条回复，已合并为一条）"
+        return header + "\n\n" + "\n\n――――――――――\n\n".join(parts)
+
+    async def _send_group(self, session_id: str, binding: dict,
+                          group: list[dict]) -> None:
+        """发送一组待发回复（单条，或合并后的多条）：先正文后附件，正文发送
+        成功即算送达并推进水位（附件失败仅降级提示，与既有行为一致）。"""
+        to = binding.get("to", "")
+        text = ((group[0].get("content") or "").strip() if len(group) == 1
+                else self._merge_text(group))
+        await self._transport.send_text(to, text)
+        ids = [r["id"] for r in group]
+        _log(f"channel=wechat 文本发送请求成功 session={session_id} ids={ids}"
+             + (f"（{len(group)} 条合并为 1 条，省 {len(group) - 1} 条配额）"
+                if len(group) > 1 else ""))
+        atts = []
+        for row in group:
+            atts.extend(a for a in db.attachments_for_message(row["id"])
+                        if a.get("direction") == "outbound")
+        for att in atts:
+            try:
+                await self._transport.send_file(
+                    to, att["local_path"],
+                    att.get("orig_name") or "", att.get("mime") or "")
+            except Exception as att_exc:
+                _log(f"附件下发失败 session={session_id} {att.get('orig_name')}: {type(att_exc).__name__}: {att_exc}")
+                notice = f"附件 {att.get('orig_name')} 发送失败，请在 Web 页面下载。"
+                try:
+                    await self._transport.send_text(to, notice)
+                except Exception as notice_exc:
+                    _log(f"附件失败提示发送失败 session={session_id}: {type(notice_exc).__name__}: {notice_exc}")
+        # 正文已送达：推进水位、累计计数，并复位 ret=-2 退避（能发出去说明
+        # 配额已恢复，退避没有继续升级的理由）。
+        self._last_message_id[session_id] = max(
+            self._last_message_id.get(session_id, 0), group[-1]["id"])
+        self._save_reply_binding(binding)
+        self._stats["sent_total"] = int(self._stats.get("sent_total") or 0) + len(group)
+        if len(group) > 1:
+            self._stats["merged_flushes"] = int(self._stats.get("merged_flushes") or 0) + 1
+            self._stats["merged_messages_total"] = int(
+                self._stats.get("merged_messages_total") or 0) + len(group)
+        self._save_outbound_policy_state()
+        if self._quota_paused_remaining() > 0 or self._quota_backoff_level > 0:
+            _log("channel=wechat 发送恢复成功，ret=-2 退避已复位")
+        self._quota_backoff_level = 0
+        self._quota_paused_until = 0.0
+
     async def _push_pending_replies(self) -> None:
+        """微信出站投递（策略依据 2026-11-12 诊断报告）：
+
+        1. 队列分诊（无论发送是否可用都执行，保证积压不无限卡队头）：
+           - 非即时回复（channel != 'wechat'：任务钩子/外部事件/系统通知等
+             推送类）→ **抑制**：推进水位、计数并记录；钉钉/Web 的全渠道
+             推送完全不受影响；
+           - 即时回复超保鲜期（WECHAT_REPLY_MAX_AGE_S）→ **放弃**并记录；
+           - 其余进入待发候选。
+        2. 发送阶段：候选按阈值合并（省 context_token 配额）后逐组发送；
+           遇 ret=-2（配额耗尽）→ 退避暂停，候选保留在队列，新的微信入站
+           消息（新 context_token）立即复位恢复；其他错误保持原行为
+           （标记断开、下一轮重试）。
+        """
         if not self._transport:
             return
         if not self._bindings:
             return
+        from .wechat_ilink import quota_exhausted  # 延迟导入避免顶层循环依赖
+        self._pending_immediate = 0
         for session_id, binding in list(self._bindings.items()):
             watermark = self._last_message_id.get(session_id, 0)
-            # 小满的设计：所有渠道完全共享 —— 推送共享会话里的**全部** assistant
-            # 回复，不按 channel 过滤；每条消息自带 channel 标识供区分来源。
-            rows = db.get_messages_after(watermark, session_id, limit=50)
+            rows = db.get_messages_after(watermark, session_id, limit=200)
+            if not rows:
+                continue
             sent = watermark
-            flushed = 0
+            candidates: list[dict] = []
+            suppressed: list[dict] = []
+            dropped: list[dict] = []
             for row in rows:
                 if row.get("role") != "assistant":
                     sent = max(sent, row["id"])
@@ -574,41 +779,81 @@ class WechatChannel:
                 if not text or text.startswith(SILENT_MARK):
                     sent = max(sent, row["id"])  # 静默回复不推送，但推进水位
                     continue
-                try:
-                    # 先发正文，避免媒体接口失败或超时阻断文本。
-                    await self._transport.send_text(binding.get("to", ""), text)
-                    _log(f"channel=wechat 文本发送请求成功 session={session_id} id={row['id']}")
-                    atts = [a for a in db.attachments_for_message(row["id"])
-                            if a.get("direction") == "outbound"]
-                    for att in atts:
-                        try:
-                            await self._transport.send_file(
-                                binding.get("to", ""), att["local_path"],
-                                att.get("orig_name") or "", att.get("mime") or "")
-                        except Exception as att_exc:
-                            _log(f"附件下发失败 session={session_id} {att.get('orig_name')}: {type(att_exc).__name__}: {att_exc}")
-                            notice = f"附件 {att.get('orig_name')} 发送失败，请在 Web 页面下载。"
-                            try:
-                                await self._transport.send_text(binding.get("to", ""), notice)
-                            except Exception as notice_exc:
-                                _log(f"附件失败提示发送失败 session={session_id}: {type(notice_exc).__name__}: {notice_exc}")
+                if config.WECHAT_IMMEDIATE_REPLY_ONLY and \
+                        (row.get("channel") or "").strip() != IMMEDIATE_REPLY_CHANNEL:
+                    # 推送类事件：不再推微信（钉钉/Web 全渠道推送不受影响）。
+                    # channel 为空/未知按推送类处理 —— 宁可少发微信。
+                    suppressed.append(row)
                     sent = max(sent, row["id"])
-                    self._last_message_id[session_id] = sent
-                    self._save_reply_binding(binding)
-                    flushed += 1
-                    await asyncio.sleep(0.3)
-                except Exception as exc:  # noqa: BLE001  单条失败下轮重试，不丢
-                    self.last_error = f"回复推送失败: {type(exc).__name__}: {exc}"
-                    _log(f"channel=wechat 回复推送失败 session={session_id} id={row['id']}: {exc}")
-                    mark_failed = getattr(self._transport, "mark_disconnected", None)
-                    if mark_failed:
-                        mark_failed()
-                    break
+                    continue
+                if self._reply_age_s(row) > config.WECHAT_REPLY_MAX_AGE_S:
+                    # 超过保鲜期的积压回复：放弃，避免几小时前的旧回复突兀送达。
+                    dropped.append(row)
+                    sent = max(sent, row["id"])
+                    continue
+                candidates.append(row)
+            if suppressed:
+                self._stats["suppressed_total"] = int(
+                    self._stats.get("suppressed_total") or 0) + len(suppressed)
+                self._save_outbound_policy_state()
+                ids = [r["id"] for r in suppressed]
+                shown = ids[:10]
+                _log(f"channel=wechat 抑制推送类消息 {len(suppressed)} 条 "
+                     f"session={session_id} ids={shown}"
+                     f"{'…' if len(ids) > len(shown) else ''}"
+                     f"（渠道: {sorted({str(r.get('channel')) for r in suppressed})}；"
+                     "钉钉/Web 不受影响）")
+            if dropped:
+                self._stats["dropped_stale_total"] = int(
+                    self._stats.get("dropped_stale_total") or 0) + len(dropped)
+                self._save_outbound_policy_state()
+                for r in dropped:
+                    _log(f"channel=wechat 放弃过期即时回复 session={session_id} "
+                         f"id={r['id']} 渠道={r.get('channel')} "
+                         f"年龄={self._reply_age_s(r):.0f}s"
+                         f"（超过保鲜期 {config.WECHAT_REPLY_MAX_AGE_S}s；"
+                         "内容仍可在 Web/钉钉 查看）")
             if sent > watermark:
                 self._last_message_id[session_id] = sent
                 self._save_reply_binding(binding)
-            if flushed:
-                _log(f"channel=wechat 队列 flush 成功 {flushed} 条 session={session_id}")
+            self._pending_immediate += len(candidates)
+            if not candidates:
+                continue
+            remaining = self._quota_paused_remaining()
+            if remaining > 0:
+                # ret=-2 退避暂停中：不发送、不做无效重试；候选保留在队列，
+                # 新微信入站消息（新 context_token）会立即复位恢复。
+                if time.monotonic() - self._pause_log_at >= 60:
+                    self._pause_log_at = time.monotonic()
+                    _log(f"channel=wechat 出站退避暂停中（剩余 {remaining:.0f}s），"
+                         f"暂缓 {len(candidates)} 条待发即时回复 session={session_id}")
+                continue
+            # 单次 flush 最多 10 组（与单 token ~10 条配额对齐），其余留在
+            # 队列等待下一轮/下一次入站；保鲜期策略会兜底回收超龄者。
+            groups = self._merge_groups(candidates)[:10]
+            flushed_msgs = 0
+            for idx, group in enumerate(groups):
+                if idx:
+                    await asyncio.sleep(0.3)  # 组间限速，避免连发触发风控
+                try:
+                    await self._send_group(session_id, binding, group)
+                    flushed_msgs += len(group)
+                except Exception as exc:  # noqa: BLE001
+                    if quota_exhausted(exc):
+                        # ret=-2：平台配额耗尽 —— 退避暂停，不 mark_disconnected。
+                        self._enter_quota_backoff(group[-1]["id"], exc)
+                    else:
+                        # 其他错误保持既有行为：记录 + 标记断开，下一轮重试。
+                        self.last_error = f"回复推送失败: {type(exc).__name__}: {exc}"
+                        _log(f"channel=wechat 回复推送失败 session={session_id} "
+                             f"id={group[-1]['id']}: {exc}")
+                        mark_failed = getattr(self._transport, "mark_disconnected", None)
+                        if mark_failed:
+                            mark_failed()
+                    break
+            if flushed_msgs:
+                _log(f"channel=wechat 队列 flush 成功 {flushed_msgs} 条 "
+                     f"session={session_id}")
 
     # ---- HTTP 回调入口 ----
 

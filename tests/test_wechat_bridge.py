@@ -21,6 +21,7 @@ config.DB_PATH = _TMP / "test.sqlite3"
 config.UPLOAD_DIR = _TMP / "uploads"
 config.MEDIA_DIR = _TMP / "media"
 config.WECHAT_MEDIA_DIR = _TMP / "media" / "wechat"
+config.WECHAT_ILINK_STATE_DIR = _TMP / "wechat-state"  # 出站策略状态文件隔离到临时目录
 
 from app import db, task_queue, wechat  # noqa: E402
 from app.wechat import (OpenclawCliTransport, WebhookTransport,  # noqa: E402
@@ -160,14 +161,15 @@ print(("PASS" if results[4] else "FAIL") + " 入站图片落盘 + 本地路径�
 for d in d4:
     print("   -", d)
 
-# 5. 出站：assistant 回复经 transport 发回，水位推进不重发
+# 5. 出站：即时回复推回微信；推送类消息（非微信渠道来源）被抑制不推
 async def case5():
     tr = FakeTransport()
     ch = WechatChannel(transport=tr)
     ch._bindings[SESSION_ID] = {"to": "wxid_user", "from": "wxid_user"}
     db.insert_message(SESSION_ID, "assistant", "dispatcher", "这是回复",
                       channel="wechat")
-    # 完全共享：其它渠道的回复也一并推送（带各自 channel 标识）
+    # 2026-11-12 出站策略：微信只推即时回复（channel='wechat'），
+    # web/agent_hook 等推送类消息不再挤占微信配额（钉钉/Web 不受影响）
     db.insert_message(SESSION_ID, "assistant", "dispatcher", "这是网页回复",
                       channel="web")
     ch._last_message_id[SESSION_ID] = 0
@@ -175,13 +177,16 @@ async def case5():
     first = len(tr.sent)
     await ch._push_pending_replies()  # 再推一次不应重发
     texts = [t for _, t in tr.sent]
-    ok = (first == 2 and "这是回复" in texts and "这是网页回复" in texts
-          and len(tr.sent) == 2)
-    return ok, ([] if ok else [f"完全共享推送/去重异常: sent={tr.sent}"])
+    ok = (first == 1 and "这是回复" in texts
+          and "这是网页回复" not in "".join(texts)
+          and ch._last_message_id[SESSION_ID] >= 0
+          and ch._stats.get("suppressed_total", 0) >= 1
+          and len(tr.sent) == 1)
+    return ok, ([] if ok else [f"即时回复过滤/抑制异常: sent={tr.sent}, stats={ch._stats}"])
 
 
 results[5], d5 = asyncio.run(case5())
-print(("PASS" if results[5] else "FAIL") + " 完全共享：所有渠道回复都推送且不重发")
+print(("PASS" if results[5] else "FAIL") + " 即时回复推送 + 推送类消息抑制 + 不重发")
 for d in d5:
     print("   -", d)
 

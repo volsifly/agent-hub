@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-"""识图能力自测：stub 视觉模型/CLI，覆盖五个场景（临时目录，不触碰真实数据）。
+"""图片理解自测：stub 视觉模型 API，覆盖启用/未配置/多图/超限/格式/失败/超时/降级。
 
 运行：.venv/bin/python tests/test_vision.py
-
-用例：无附件 / 单图成功 / 多图部分失败 / 超大图跳过 / 视觉不可用降级。
+临时目录，不触碰真实 data/；不调用任何真实视觉模型端点。
 """
 import asyncio
 import sys
@@ -15,32 +14,19 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import app.config as config  # noqa: E402
+from app import io_layers, vision  # noqa: E402
 
 _TMP = Path(tempfile.mkdtemp(prefix="agent_hub_vision_test_"))
-config.UPLOAD_DIR = _TMP / "uploads"
-config.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-config.WORKSPACE_DIR = _TMP / "ws"
-config.WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 
-from app import vision  # noqa: E402
-
-
-@dataclass
-class FakeAtt:
-    token: str = "t"
-    orig_name: str = "a.png"
-    mime: str = "image/png"
-    size: int = 0
-    local_path: str = ""
-    channel: str = "web"
-    direction: str = "inbound"
-    message_id: int | None = None
-
-
-# 1x1 PNG（合法图片字节，走 base64 编码路径）
+# 1x1 合法 PNG（走真实文件读取 + base64 编码路径）
 PNG_1PX = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000d4944415478da63fcffff3f0300050001a5f645400000000049454e44ae426082")
+
+DESC = ("画面内容：登录页截图，含用户名输入框与登录按钮\n"
+        "可见文字：Error 500: Internal Server Error；表格：Q1 营收 120 万\n"
+        "风格配色：简洁蓝白\n"
+        "用途猜测：报错排查")
 
 results: list[str] = []
 
@@ -51,159 +37,159 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         raise SystemExit("\n".join(results))
 
 
-def make_image(name: str, data: bytes) -> FakeAtt:
-    p = config.UPLOAD_DIR / name
+@dataclass
+class FakeAtt:
+    orig_name: str = "a.png"
+    mime: str = "image/png"
+    size: int = 0
+    local_path: str = ""
+    channel: str = "wechat"
+    vision_description: str = ""
+    direction: str = "inbound"
+    message_id: int | None = None
+    token: str = "t"
+
+
+def make_image(name: str, *, channel: str = "wechat", data: bytes = PNG_1PX,
+               mime: str = "image/png") -> FakeAtt:
+    p = _TMP / name
     p.write_bytes(data)
-    return FakeAtt(orig_name=name, mime="image/png", size=len(data), local_path=str(p))
+    return FakeAtt(orig_name=name, mime=mime, size=len(data),
+                   local_path=str(p), channel=channel)
 
 
 async def main() -> None:
-    # ---- 用例 0：无附件 → 空串，不调用视觉 ----
     calls = {"n": 0}
 
-    async def stub_api(data, mime):
+    async def stub_ok(mime, b64):
         calls["n"] += 1
-        return "画面内容：测试图\n可见文字：HELLO\n风格配色：简洁黑白\n用途猜测：截图示例"
+        assert b64 and mime.startswith("image/")
+        return DESC
 
+    orig_call = vision._call_vision_api
+    vision._call_vision_api = stub_ok
+
+    # 配置齐全
     config.VISION_ENABLED = True
-    config.VISION_MODEL = "test-vision-model"
+    config.VISION_BASE_URL = "https://example.invalid/v1"
     config.VISION_API_KEY = "test-key"
-    config.VISION_BASE_URL = ""
-    config.VISION_MAX_IMAGES = 4
-    config.VISION_MAX_IMAGE_MB = 0.001  # 1KB 上限（用例 4 用）
-    orig_describe_via_api = vision._describe_via_api
-    vision._describe_via_api = stub_api
+    config.VISION_MODEL = "test-vl"
+    config.VISION_MAX_IMAGE_MB = 20.0
+    config.VISION_TIMEOUT_SECONDS = 60.0
 
-    note = await vision.describe_attachments([])
-    check("无附件 → 空串且不调用视觉", note == "" and calls["n"] == 0,
-          f"note={note!r} calls={calls['n']}")
+    # 0：无附件 → 不调用、无副作用
+    await vision.describe_attachments([])
+    check("无附件 → 不调用视觉", calls["n"] == 0)
 
-    # ---- 用例 1：单图成功（含无扩展名附件按 att.mime 透传） ----
-    seen_mimes: list[str] = []
+    # 1：非目标渠道 / 非图片附件 → 原样不动（不改文件消息逻辑）
+    web = make_image("web.png", channel="web")
+    pdf = FakeAtt(orig_name="report.pdf", mime="application/pdf", size=10,
+                  local_path=str(_TMP / "report.pdf"), channel="dingtalk")
+    await vision.describe_attachments([web, pdf])
+    check("web 渠道与非图片附件不处理",
+          web.vision_description == "" and pdf.vision_description == ""
+          and calls["n"] == 0)
 
-    async def stub_api_record_mime(data, mime):
-        calls["n"] += 1
-        seen_mimes.append(mime)
-        return "画面内容：测试图\n可见文字：HELLO\n风格配色：简洁黑白\n用途猜测：截图示例"
+    # 2：单图成功 → 描述写入附件，且由 attachment_section 注入任务正文
+    att = make_image("one.png")
+    await vision.describe_attachments([att], channel="wechat")
+    section = io_layers.attachment_section([att])
+    check("单图成功 → 结构化中文描述写入并注入上下文",
+          calls["n"] == 1 and "画面内容" in att.vision_description
+          and "Error 500" in att.vision_description and "Q1 营收" in att.vision_description
+          and "图片识别（自动）" in section and "Error 500" in section)
 
-    vision._describe_via_api = stub_api_record_mime
-    att1 = make_image("one_no_ext", PNG_1PX)
-    att1.mime = "image/jpeg"
-    note = await vision.describe_attachments([att1])
-    check("单图成功 → 注入 [图片内容识别] 与结构化描述且保留 att.mime",
-          note.startswith("[图片内容识别]") and "画面内容" in note
-          and "可见文字" in note and "HELLO" in note
-          and "one_no_ext" in note and seen_mimes == ["image/jpeg"],
-          f"len={len(note)} mimes={seen_mimes}")
-
-    # ---- 用例 2a：单图瞬时失败 → 0.5s 重试一次后成功 ----
+    # 3：多图逐张、按顺序拼接
     calls["n"] = 0
-
-    async def transient_api(data, mime):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise TimeoutError("首次超时（stub）")
-        return "画面内容：重试成功\n可见文字：OK\n风格配色：绿\n用途猜测：测试"
-
-    vision._describe_via_api = transient_api
-    t_retry = asyncio.get_event_loop().time()
-    note = await vision.describe_attachments([att1])
-    elapsed = asyncio.get_event_loop().time() - t_retry
-    check("单图首次失败 → 0.5s 重试一次成功",
-          calls["n"] == 2 and "重试成功" in note and elapsed >= 0.45,
-          f"calls={calls['n']} elapsed={elapsed:.2f}s")
-
-    # ---- 用例 2b：多图部分失败（第二张重试后仍失败） ----
-    async def second_always_fails_api(data, mime):
-        calls["n"] += 1
-        if calls["n"] >= 2:  # 第一张成功（1 次），第二张连续失败（第 2、3 次）
-            raise TimeoutError("vision API 超时（stub）")
-        return "画面内容：图X\n可见文字：无\n风格配色：蓝\n用途猜测：配图"
-
-    vision._describe_via_api = second_always_fails_api
-    calls["n"] = 0
-    att2 = make_image("two.png", PNG_1PX)
-    att3 = make_image("three.png", PNG_1PX)
-    note = await vision.describe_attachments([att2, att3])
-    check("多图部分失败 → 成功描述与 [图片识别失败: ...] 并存且失败图重试 1 次",
+    a1, a2, a3 = (make_image(f"m{i}.png") for i in range(1, 4))
+    await vision.describe_attachments([a1, a2, a3])
+    section = io_layers.attachment_section([a1, a2, a3])
+    check("多图逐张识别并按顺序拼接",
           calls["n"] == 3
-          and note.startswith("[图片内容识别]")
-          and "### two.png" in note and "画面内容：图X" in note
-          and "[图片识别失败: TimeoutError:" in note and "three.png" in note,
-          f"calls={calls['n']} note[:120]={note[:120]!r}")
+          and all("画面内容" in a.vision_description for a in (a1, a2, a3))
+          and section.index("m1.png") < section.index("m2.png") < section.index("m3.png"))
 
-    # ---- 用例 2c：多图上限 4 张 + 前 4 张全败时仍返回 [图片识别失败: 全部图片识别失败/跳过] ----
-    async def always_fail_api(data, mime):
+    # 4：单图超上限 → 降级占位、不调用 API
+    config.VISION_MAX_IMAGE_MB = 0.001  # 1KB
+    big = make_image("big.png", data=b"\x00" * (2 * 1024))
+    calls["n"] = 0
+    await vision.describe_attachments([big])
+    check("单图超大小上限 → 降级占位且不调用",
+          big.vision_description.startswith("识别失败:")
+          and "超过单图上限" in big.vision_description and calls["n"] == 0)
+    config.VISION_MAX_IMAGE_MB = 20.0
+    (_TMP / "big.png").unlink(missing_ok=True)
+
+    # 5：格式不支持 → 降级占位、不调用 API
+    tiff = make_image("x.tiff", mime="image/tiff")
+    calls["n"] = 0
+    await vision.describe_attachments([tiff])
+    check("不支持格式 → 降级占位且不调用",
+          tiff.vision_description.startswith("识别失败:")
+          and "不支持的图片格式" in tiff.vision_description and calls["n"] == 0)
+
+    # 6：识别失败 → 降级占位、不抛出
+    async def stub_fail(mime, b64):
         calls["n"] += 1
         raise RuntimeError("API 500（stub）")
 
-    five_imgs = [make_image(f"m{i}.png", PNG_1PX) for i in range(5)]
-    vision._describe_via_api = stub_api
-    calls["n"] = 0
-    note = await vision.describe_attachments(five_imgs)
-    check("多图上限 4 张 → 5 张仅识别前 4 张并注明溢出",
-          calls["n"] == 4 and "另有 1 张图片超出单条消息识别上限 4 张" in note,
-          f"calls={calls['n']}")
+    vision._call_vision_api = stub_fail
+    fail = make_image("fail.png")
+    await vision.describe_attachments([fail])
+    check("识别失败 → 降级占位且不抛出",
+          fail.vision_description.startswith("识别失败: RuntimeError"))
 
-    vision._describe_via_api = always_fail_api
-    calls["n"] = 0
-    note = await vision.describe_attachments(five_imgs)
-    check("5 张图前 4 张全败（含溢出提示）→ 注入头仍为 [图片识别失败: 全部图片识别失败/跳过]",
-          calls["n"] == 8 and note.startswith("[图片识别失败: 全部图片识别失败/跳过]"),
-          f"calls={calls['n']} head={note.splitlines()[0]!r}")
+    # 7：识别超时 → 降级占位、不抛出
+    async def stub_timeout(mime, b64):
+        calls["n"] += 1
+        await asyncio.sleep(0.2)
+        return DESC
 
-    # ---- 用例 3：超大图（> 上限且无 Pillow 可压时跳过）----
-    config.VISION_MAX_IMAGE_MB = 5.0
-    big = make_image("big.png", b"\x00" * (6 * 1024 * 1024))  # 6MB 假图
-    try:
-        import PIL  # noqa: F401
-        has_pil = True
-    except ImportError:
-        has_pil = False
-    vision._describe_via_api = stub_api
-    calls["n"] = 0
-    small = make_image("small.png", PNG_1PX)
-    note = await vision.describe_attachments([big, small])
-    if has_pil:
-        check("超大图：Pillow 可用时压缩或跳过，不阻塞其它图片",
-              "[图片识别失败:" in note or "small.png" in note,
-              "has_pil=True")
-    else:
-        check("超大图 → [图片识别失败: ...已跳过] 说明，不影响后续图片",
-              "[图片识别失败:" in note and "已跳过 big.png" in note
-              and "small.png" in note and calls["n"] == 1,
-              f"calls={calls['n']}")
-    # 清理大文件
-    (config.UPLOAD_DIR / "big.png").unlink(missing_ok=True)
+    config.VISION_TIMEOUT_SECONDS = 0.01
+    vision._call_vision_api = stub_timeout
+    slow = make_image("slow.png")
+    await vision.describe_attachments([slow])
+    check("识别超时 → 降级占位且不抛出",
+          slow.vision_description.startswith("识别失败:"))
+    config.VISION_TIMEOUT_SECONDS = 60.0
 
-    # ---- 用例 4：视觉不可用降级（开关关 / 未配置）----
-    config.VISION_ENABLED = False
-    note = await vision.describe_attachments([att1])
-    check("开关关闭 → 空串（当前行为）", note == "")
-    config.VISION_ENABLED = True
+    # 8：多图部分失败互不影响
+    calls["n"] = 0
+
+    async def stub_partial(mime, b64):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("第二张失败（stub）")
+        return DESC
+
+    vision._call_vision_api = stub_partial
+    p1, p2 = make_image("p1.png"), make_image("p2.png")
+    await vision.describe_attachments([p1, p2])
+    check("多图部分失败 → 成功描述与失败占位并存",
+          "画面内容" in p1.vision_description
+          and p2.vision_description.startswith("识别失败:"))
+
+    # 9：未配置 → 自动禁用、不调用、注入占位文本、绝不抛异常
+    vision._call_vision_api = stub_ok
     config.VISION_MODEL = ""
-    config.VISION_API_KEY = ""
-    config.VISION_FALLBACK_CLI = ""
-    note = await vision.describe_attachments([att1])
-    check("视觉未配置 → 优雅降级为空串", note == "")
+    calls["n"] = 0
+    unc = make_image("unc.png")
+    await vision.describe_attachments([unc])
+    check("未配置视觉模型 → 自动禁用 + 降级占位",
+          vision.vision_configured() is False and calls["n"] == 0
+          and unc.vision_description.startswith("识别失败: 未配置视觉模型"))
 
-    # ---- 补充：CLI 兜底通道（真实 mock 子进程端到端验证 stdin 与退出码检查）----
-    config.MOCK_AGENT_ENABLED = True
-    config.VISION_FALLBACK_CLI = "mock"
-    note = await vision.describe_attachments([att1])
-    check("CLI 兜底通道真实子进程可用",
-          note.startswith("[图片内容识别]") and "[mock] 执行完成" in note,
-          f"len={len(note)}")
-    config.MOCK_AGENT_ENABLED = False
-    config.VISION_FALLBACK_CLI = ""
+    # 10：总开关关闭 → 同样自动禁用
+    config.VISION_MODEL = "test-vl"
+    config.VISION_ENABLED = False
+    off = make_image("off.png")
+    await vision.describe_attachments([off])
+    check("AGENT_HUB_VISION 关闭 → 自动禁用 + 降级占位",
+          off.vision_description.startswith("识别失败: 未配置视觉模型"))
 
-    vision._describe_via_api = orig_describe_via_api
-
+    vision._call_vision_api = orig_call
     print("\n".join(results))
-    print("\n全部通过。需真实识图时请配置环境变量：VISION_MODEL（多模态模型名，如 "
-          "qwen-vl-max / gpt-4o-mini / glm-4v），可选 VISION_API_KEY、VISION_BASE_URL"
-          "（留空复用 LLM_API_KEY / LLM_BASE_URL）；或 VISION_FALLBACK_CLI=claude 走本机兜底。"
-          f"\n临时目录（可删）：{_TMP}")
+    print(f"\n全部通过。临时目录（可删）：{_TMP}")
 
 
 asyncio.run(main())

@@ -100,7 +100,7 @@ import app.vision as vision  # noqa: E402
 
 async def case5():
     submitted.clear()
-    async def boom(atts):
+    async def boom(atts, channel=""):
         raise RuntimeError("vision api 挂了")
     vision.describe_attachments = boom
     config.llm_configured = lambda: False  # 无 LLM → 走 no_llm 提示回复，不外呼

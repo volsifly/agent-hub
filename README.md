@@ -118,6 +118,7 @@ CLI 在 `agent_workspace/<session_id>/` 目录内以**可写权限**执行
 | `LLM_API_KEY` / `LLM_MODEL` | 调度 LLM 凭据；留空则进入 @前缀模式 |
 | `LLM_BASE_URL` | openai_compatible 的端点地址 |
 | `CONTEXT_MESSAGE_LIMIT` | 每次取最近多少条 DB 消息做上下文（默认 12） |
+| `HISTORY_INJECTION_ENABLED` / `HISTORY_INJECTION_MAX_MESSAGES` | 程序注入最近聊天记录：每轮事件构造模型输入时，由调度员程序从 SQLite messages 表读取最近 N 条用户/助手纯文本对话（不含思考过程与工具调用记录；agent_hook 压缩汇报保留），按「`[时间 \| 渠道] 角色: 内容`」格式拼进系统提示。默认开关 `true`、`N=30`（1~200 可调，也可在管理页「调度行为」里改，保存即时生效）；`read_chat_history` 工具仍保留用于关键词补查与超范围检索 |
 | `CLI_TIMEOUT_SECONDS` | CLI 执行超时（默认 600s），超时杀进程并记录 `timeout` |
 | `MOCK_AGENT` | `1` 启用 mock 假 agent（联调用） |
 | `AGENT_HUB_HOST/PORT` | 服务监听地址（默认 127.0.0.1:8058） |
@@ -126,8 +127,8 @@ CLI 在 `agent_workspace/<session_id>/` 目录内以**可写权限**执行
 | `TASK_WORKERS` | 后台任务 worker 并发数（默认 2） |
 | `AGENT_HUB_CALLBACK_URL` | 任务终态回调 URL（POST JSON：task_id/status/result 等），留空跳过；`POST /api/tasks` 请求体里的 `callback_url` 可按任务覆盖 |
 | `AGENT_HUB_MEMORY` | 调度员记忆文件路径（默认 `data/memory.md`，启动时自动创建） |
-| `CHAT_VISION_ENABLED` / `CHAT_VISION_MAX_IMAGES` | 对话模型直接多模态看图（主链路，默认 `CHAT_VISION_ENABLED=true`、`CHAT_VISION_MAX_IMAGES=4`）：微信/钉钉/网页发来的已落盘图片按 AgentScope 2.x 官方规范构造为 `DataBlock(source=URLSource(url="file:///...", media_type=...))`，与 `TextBlock` 放进同一条 `UserMsg` 交给对话模型 `LLM_MODEL` 本身理解（底层 OpenAI 兼容 `/chat/completions` 格式由 AgentScope `Formatter` 自动转换），**不再需要单独配置视觉模型，也不在业务层手动转 base64**。单条最多 4 张（按顺序放入，超出截断并在文本注明）；单图上限默认 `CHAT_VISION_MAX_IMAGE_MB=20`（MB）、超时 `CHAT_VISION_TIMEOUT_SECONDS=60`（秒）；读文件失败降级为 `[图片读取失败: 原因，路径 ...]` 文本占位；内置纯文本模型按 `ModelCard` 原生降级保留路径，未知端点若报 400 等错误自动降级重试一次纯文本并记日志 |
-| `VISION_*` / `AGENT_HUB_VISION` | 历史兼容项（默认不启用 `AGENT_HUB_VISION=0`，已非主链路）：旧版「先调用独立视觉模型生成中文描述再注入上下文」的配置，仅保留文件与配置项兼容，主对话流程不再调用 |
+| `CHAT_VISION_ENABLED` / `CHAT_VISION_MAX_IMAGES` | 对话模型直接多模态看图（可选链路，默认 `CHAT_VISION_ENABLED=true`、`CHAT_VISION_MAX_IMAGES=4`）：微信/钉钉/网页发来的已落盘图片按 AgentScope 2.x 官方规范构造为 `DataBlock(source=URLSource(url="file:///...", media_type=...))`，与 `TextBlock` 放进同一条 `UserMsg` 交给对话模型 `LLM_MODEL` 本身理解。单条最多 4 张；单图上限 `CHAT_VISION_MAX_IMAGE_MB=20`（MB）、超时 `CHAT_VISION_TIMEOUT_SECONDS=60`（秒）；读文件失败降级为 `[图片读取失败: 原因，路径 ...]` 文本占位；纯文本模型自动降级保留路径，未知端点报 400 时自动降级重试一次纯文本并记日志。若已启用下方独立视觉模型、只想用中文描述避免重复调用，可设 `CHAT_VISION_ENABLED=false` |
+| `VISION_BASE_URL` / `VISION_API_KEY` / `VISION_MODEL` | 独立视觉模型识图（**图片理解主链路**）：微信/钉钉渠道进来的图片，在事件交给调度员主流程之前先经 OpenAI 兼容 `/chat/completions` 多模态端点转成结构化中文描述（图中文字 / UI 元素 / 报错信息 / 表格数据要点），按图片顺序追加到附件信息并注入调度员上下文。三项齐全才启用；未配置自动禁用、不报错退出，图片降级为「识别失败: 未配置视觉模型」占位文本。限额 `VISION_MAX_IMAGE_MB=20`（MB，超限降级）、`VISION_TIMEOUT_SECONDS=60`（秒，超时降级）；格式不支持/识别失败同样降级并记日志，绝不阻塞事件流。详见 `data/reports/image-vision-feature.md` |
 
 CLI 命令模板在 `app/config.py` 的 `AGENT_SPECS` 里，可按需修改参数。
 

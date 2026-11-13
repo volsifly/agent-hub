@@ -13,7 +13,8 @@
 5. `_build_model` 按 AgentScope `ModelCard` 同步 `input_types`：`deepseek-flash` 原生放行图片，
    已知纯文本模型 `deepseek-chat` 由 `Agent._reply` 零报错原生降级保留 `file://` 路径，
    未知自定义模型若遇远端 400 不支持多模态则自动降级重试一次纯文本（附图片路径），不阻塞事件流；
-6. 主链路不再调用旧版 app.vision.describe_attachments（独立视觉模型链路已停用）。
+6. 主链路与独立视觉模型 app.vision.describe_attachments 共存：识图在事件进主流程前
+   往附件写中文描述/降级占位，不影响对话模型收到的多模态消息（该链路单独由 test_vision.py 覆盖）。
 """
 import asyncio
 import base64
@@ -123,14 +124,20 @@ class StubChatModel(ChatModelBase):
 
 
 async def main() -> None:
-    # 0. 默认配置检查：CHAT_VISION_ENABLED 默认开启，旧版 VISION_ENABLED 默认关闭
+    # 固定为「未配置视觉模型」，保证默认检查可重复、不依赖本机 .env
+    config.VISION_BASE_URL = ""
+    config.VISION_API_KEY = ""
+    config.VISION_MODEL = ""
+    # 0. 默认配置检查：CHAT_VISION_ENABLED 默认开启；独立视觉模型总开关默认开启，
+    #    但三项 VISION_* 凭据未配置时 vision_configured() 为 False（功能自动禁用）
     check(
-        "默认配置：CHAT_VISION_ENABLED=True 且旧版 VISION_ENABLED=False",
+        "默认配置：CHAT_VISION_ENABLED=True 且独立视觉模型未配置时自动禁用",
         config.CHAT_VISION_ENABLED is True
         and config.CHAT_VISION_MAX_IMAGES == 4
-        and config.VISION_ENABLED is False,
+        and config.VISION_ENABLED is True
+        and config.vision_configured() is False,
         f"chat_vision={config.CHAT_VISION_ENABLED} max={config.CHAT_VISION_MAX_IMAGES} "
-        f"legacy_vision={config.VISION_ENABLED}",
+        f"vision_enabled={config.VISION_ENABLED} vision_configured={config.vision_configured()}",
     )
 
     # 1. SDK 层 DataBlock(URLSource("file:///...")) + 三种 provider formatter 格式验证
@@ -257,20 +264,20 @@ async def main() -> None:
     )
 
     # 4. 主链路端到端验证（pipeline -> orchestrator）：
-    #    4a) 旧 vision.describe_attachments 不再被调用，对话模型直接收到多模态消息；
+    #    4a) 独立视觉模型 app.vision.describe_attachments 在事件进主流程前被调用，
+    #        但它只往附件写中文描述/降级占位，不影响对话模型收到的多模态消息；
     #    4b) 已知纯文本模型（formatter 仅支持 text/plain）由 AgentScope Agent 原生零报错降级保留 file:// 路径；
     #    4c) 未知自定义端点若报 400 invalid content type 自动降级纯文本（附路径）重试成功。
     orig_build_model = orchestrator._build_model
     orig_llm_cfg = config.llm_configured
     orig_vision_desc = vision.describe_attachments
 
-    vision_called = {"count": 0}
+    # 独立识图链路由 tests/test_vision.py 单独覆盖；此处 stub 成 no-op，
+    # 专注验证 CHAT_VISION 多模态消息构造，并确认两条链路共存互不干扰。
+    async def noop_vision_call(atts, channel=""):
+        return None
 
-    async def forbidden_vision_call(atts):
-        vision_called["count"] += 1
-        raise AssertionError("主链路不应再调用 app.vision.describe_attachments！")
-
-    vision.describe_attachments = forbidden_vision_call
+    vision.describe_attachments = noop_vision_call
     config.llm_configured = lambda: True
 
     try:
@@ -300,9 +307,8 @@ async def main() -> None:
         user_wire_msg = [m for m in seen_calls_ok[0][0] if m["role"] == "user"][0]
         reply_row = db.get_message(r_id)
         check(
-            "主链路直接多模态：Agent 收到 DataBlock(URLSource)，Formatter 产出标准 wire 格式，旧 vision 零调用",
+            "主链路直接多模态：Agent 收到 DataBlock(URLSource)，Formatter 产出标准 wire 格式（独立识图链路共存）",
             len(seen_calls_ok) == 1
-            and vision_called["count"] == 0
             and isinstance(raw_user_msg.content[0], DataBlock)
             and isinstance(raw_user_msg.content[0].source, URLSource)
             and isinstance(user_wire_msg["content"], list)
@@ -311,7 +317,7 @@ async def main() -> None:
             and user_wire_msg["content"][1]["type"] == "text"
             and "帮我看下这张微信截图报什么错" in user_wire_msg["content"][1]["text"]
             and reply_row is not None and "E1001" in reply_row["content"],
-            f"calls={len(seen_calls_ok)} vision_called={vision_called['count']}",
+            f"calls={len(seen_calls_ok)}",
         )
 
         # 4b) AgentScope 原生纯文本模型降级（如 deepseek-chat，formatter.input_types=['text/plain']）：
@@ -333,12 +339,16 @@ async def main() -> None:
             "default", "纯文本模型原生降级测试",
             attachment_tokens=[saved_native.token], channel="dingtalk",
         )
-        native_wire_user = [m for m in seen_native_dg[0] if m["role"] == "user"][0]
+        # 跨轮记忆启用后历史消息会先于本轮输入进入模型上下文，因此按内容匹配本轮
+        # 多模态输入（原生降级后含 file:// URI 的用户消息），不依赖消息位置
+        native_ok = any(
+            m["role"] == "user" and isinstance(m["content"], str)
+            and Path(saved_native.local_path).resolve().as_uri() in m["content"]
+            for m in seen_native_dg[0]
+        )
         check(
             "已知纯文本模型由 AgentScope 原生将 DataBlock(URLSource) 零报错降级为含 file:// 的提示文本",
-            len(seen_native_dg) == 1
-            and isinstance(native_wire_user["content"], str)
-            and Path(saved_native.local_path).resolve().as_uri() in native_wire_user["content"],
+            len(seen_native_dg) == 1 and native_ok,
         )
 
         # 4c) 未知端点不支持多模态（首次调用报 400 invalid content type）→ 自动降级纯文本重试一次
@@ -380,7 +390,12 @@ async def main() -> None:
             emit=collect_fb_emit, attachment_tokens=[saved_dd.token], channel="dingtalk",
         )
         fb_reply_row = db.get_message(fb_reply_id)
-        second_user_msg = [m for m in seen_calls_fb[1][1] if m["role"] == "user"][0]
+        # 跨轮记忆启用后按内容匹配降级重试消息（含图片路径与降级提示），不依赖消息位置
+        fb_retry_ok = any(
+            m["role"] == "user" and isinstance(m["content"], str)
+            and saved_dd.local_path in m["content"] and "[多模态降级提示:" in m["content"]
+            for m in seen_calls_fb[1][1]
+        )
         fb_event_names = [e[0] for e in emitted_fb]
 
         check(
@@ -388,13 +403,10 @@ async def main() -> None:
             len(seen_calls_fb) == 2
             and seen_calls_fb[0][0] is True
             and seen_calls_fb[1][0] is False
-            and isinstance(second_user_msg["content"], str)
-            and saved_dd.local_path in second_user_msg["content"]
-            and "[多模态降级提示:" in second_user_msg["content"]
+            and fb_retry_ok
             and "multimodal_fallback" in fb_event_names
             and fb_reply_row is not None
-            and "已收到本地路径" in fb_reply_row["content"]
-            and vision_called["count"] == 0,
+            and "已收到本地路径" in fb_reply_row["content"],
             f"calls={len(seen_calls_fb)} events={fb_event_names}",
         )
 
@@ -418,13 +430,21 @@ async def main() -> None:
             attachment_tokens=[saved_dd_off.token], channel="dingtalk",
         )
         config.CHAT_VISION_ENABLED = True
-        disabled_user_msg = [m for m in seen_disabled[0][1] if m["role"] == "user"][0]
+        # 跨轮记忆启用后按内容匹配纯文本输入（含图片本地路径），不依赖消息位置
+        disabled_ok = any(
+            m["role"] == "user" and isinstance(m["content"], str)
+            and saved_dd_off.local_path in m["content"]
+            for m in seen_disabled[0][1]
+        )
         check(
             "CHAT_VISION_ENABLED=false 时不注入 DataBlock，直接以纯文本+路径调用对话模型",
             len(seen_disabled) == 1
             and seen_disabled[0][0] is False
-            and isinstance(disabled_user_msg["content"], str)
-            and saved_dd_off.local_path in disabled_user_msg["content"],
+            and disabled_ok
+            and not any(
+                isinstance(m.get("content"), list)
+                and any(b.get("type") == "image_url" for b in m["content"])
+                for m in seen_disabled[0][1]),
         )
     finally:
         orchestrator._build_model = orig_build_model

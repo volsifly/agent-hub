@@ -89,8 +89,8 @@ class ReconnectTest(unittest.IsolatedAsyncioTestCase):
              patch.object(config, 'WECHAT_POLL_INTERVAL', 0.01), \
              patch.object(wechat.db, 'get_max_message_id', return_value=2), \
              patch.object(wechat.db, 'attachments_for_message', return_value=[]):
-            rows = [{'id': 3, 'role': 'assistant', 'content': 'one'},
-                    {'id': 4, 'role': 'assistant', 'content': 'two'}]
+            rows = [{'id': 3, 'role': 'assistant', 'content': 'one', 'channel': 'wechat'},
+                    {'id': 4, 'role': 'assistant', 'content': 'two', 'channel': 'wechat'}]
             def messages(watermark, session, limit=50):
                 return [r for r in rows if r['id'] > watermark]
             with patch.object(wechat.db, 'get_messages_after', side_effect=messages):

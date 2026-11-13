@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
-"""派发解耦自测：独立会话派发、启动对账（interrupted / 标记文件收尾 / 排队拉起）。
+"""派发解耦自测：独立会话派发、文件信号对账（interrupted / 标记文件收尾 / 排队拉起）。
 
 运行：.venv/bin/python tests/test_detached_dispatch.py
 
 用例：
 a) 独立会话派发：调度员提交即返回，CLI（sleep 脚本）在调度员"不再等待"的情况下
    独立跑完并经 hook 回调落账；
-b) 启动对账：伪 pid（进程已死）+ 无完成标记 → reconcile_stale_runs 置 interrupted；
+b) 文件信号对账：runner 心跳失联（<run>.heartbeat mtime 过期）+ 无完成标记
+   → reconcile_stale_runs 置 interrupted（不探活进程）；
+b2) 心跳新鲜（runner 活着、钩子在途）→ 对账不动，继续等钩子事件；
 c) 排队兜底：queued run 因前序结束事件丢失而卡住 → 对账直接拉起执行；
 d) 调度员侧无任何等待/监督协程：派发后立即返回，无 _running_procs 式注册表。
 """
@@ -96,16 +98,34 @@ async def main() -> None:
           Path(row1["log_path"]).exists() and Path(row1["exit_path"]).exists(),
           f"log={row1['log_path']}")
 
-    # ---- 用例 b：伪 pid（进程已死）→ 对账置 interrupted ----
+    # ---- 用例 b：runner 心跳失联（文件信号）+ 无完成标记 → 对账置 interrupted ----
     run_id = db.insert_run(session_id="det-chat", message_id=99, agent_name="slowagent",
                            task="残留任务", prompt="p", command="c", cwd="/tmp",
                            status="running")
-    db.set_run_pid(run_id, 2**22)  # 几乎不可能存活的 pid
+    db.set_run_pid(run_id, 2**22)  # pid 仅为记录；对账不探活，只看心跳文件
+    hb = config.TASK_RUNS_DIR / f"{run_id}.heartbeat"
+    hb.parent.mkdir(parents=True, exist_ok=True)
+    hb.touch()
+    stale = time.time() - 300  # 心跳停在 5 分钟前：runner 已死、钩子不会再回来
+    os.utime(hb, (stale, stale))
     report = cli_agents.reconcile_stale_runs()
     row = db.get_run(run_id)
-    check("启动对账：死进程假 running → interrupted",
+    check("文件信号对账：心跳失联 + 无完成标记 → interrupted（不探进程）",
           run_id in report["interrupted"] and row["status"] == "interrupted",
           f"report={report} status={row['status']}")
+
+    # ---- 用例 b2：心跳新鲜（钩子在途）→ 对账不动，继续等钩子 ----
+    run_id2 = db.insert_run(session_id="det-chat", message_id=97, agent_name="slowagent",
+                            task="心跳在途任务", prompt="p", command="c", cwd="/tmp",
+                            status="running")
+    db.set_run_pid(run_id2, 2**22)
+    hb2 = config.TASK_RUNS_DIR / f"{run_id2}.heartbeat"
+    hb2.touch()  # 刚 touch 过：runner 活着，钩子可能还在路上
+    report = cli_agents.reconcile_stale_runs()
+    row2 = db.get_run(run_id2)
+    check("文件信号对账：心跳新鲜 → 不 interrupted（不探进程、继续等钩子）",
+          run_id2 not in report["interrupted"] and row2["status"] == "running",
+          f"report={report} status={row2['status']}")
 
     # ---- 用例 c：queued 卡住 → 对账拉起 ----
     qid = db.insert_run(session_id="det-chat", message_id=98, agent_name="slowagent",

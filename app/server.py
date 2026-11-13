@@ -25,6 +25,8 @@ def _safe_sync_profile_sessions() -> None:
         print(f"[profile-sessions] 启动同步失败（忽略）: {exc}", flush=True)
 
 db.init_db()
+from . import workspaces
+workspaces.sync_from_memory(config.MEMORY_PATH)
 settings.load()  # data/settings.json 覆盖 .env/默认值（settings.json > .env > 默认）
 
 
@@ -35,11 +37,12 @@ async def lifespan(app: FastAPI):
     await task_queue.start()
     events.set_handler(pipeline.handle_event)
     await events.start()
-    # 启动对账（兜底）：把"进程已死但台账仍 running"的残留 run 置 interrupted、
-    # 从 .exit 标记文件收尾 hook 未送达的 run、拉起卡住的排队 run；
+    # 启动对账（兜底，文件信号驱动）：把"钩子已不可能回来（runner 心跳失联/
+    # 派发未完成/超时上界已过）但台账仍 running"的残留 run 置 interrupted、
+    # 从 .exit.json 完成标记文件收尾 hook 未送达的 run、拉起卡住的排队 run；
     # interrupted 逐条作为系统事件上报（走既有事件入口链路，不静默）。
+    from . import cli_agents
     try:
-        from . import cli_agents
         report = cli_agents.reconcile_stale_runs()
         for run_id in report["interrupted"]:
             row = db.get_run(run_id) or {}
@@ -49,7 +52,7 @@ async def lifespan(app: FastAPI):
                     "event_name": "agent_interrupted", "channel": "agent_hook",
                     "source": "startup_reconcile",
                     "content": f"启动对账：run#{run_id}（{row.get('agent_name')}）"
-                               f"进程已死但台账仍 running，已标记 interrupted。"
+                               f"钩子已不可能回来但台账仍 running，已标记 interrupted。"
                                f"任务：{(row.get('task') or '')[:200]}",
                     "run_id": run_id, "agent": row.get("agent_name"),
                 }))
@@ -72,7 +75,12 @@ async def lifespan(app: FastAPI):
     dingtalk_task = asyncio.create_task(dingtalk.start())
     # 微信通道（默认禁用、桥接已备好但不启用；启用前需配好接入层，见 app/wechat.py）
     wechat_task = asyncio.create_task(wechat.start())
-    yield
+    reconcile_task = asyncio.create_task(cli_agents.reconcile_runs_periodically())
+    try:
+        yield
+    finally:
+        reconcile_task.cancel()
+        await asyncio.gather(reconcile_task, return_exceptions=True)
     wechat_task.cancel()
     await wechat.stop()
     dingtalk_task.cancel()
@@ -452,7 +460,7 @@ async def cancel_task(task_id: str):
     row = task_queue.cancel_task(task_id)
     if not row:
         return JSONResponse({"error": "任务不存在"}, status_code=404)
-    return _task_view(row)
+    return {**_task_view(row), "stopping_runs": row.get("stopping_runs", [])}
 
 
 # ---------- Agent session 管理（复用台账） ----------
@@ -491,7 +499,7 @@ class StopSessionRequest(BaseModel):
 
 @app.post("/api/agent_sessions/stop")
 async def stop_agent_session(req: StopSessionRequest):
-    """停止某 CLI session 正在运行的执行：kill 进程组、run 置 canceled（用户变更内容）。
+    """停止某 CLI session 正在运行的执行，确认退出后置 terminated。
 
     排队中的后续 run 会随即自动开始执行。
     """
@@ -499,7 +507,10 @@ async def stop_agent_session(req: StopSessionRequest):
     reason = req.reason or "用户变更内容，已停止"
     stopped = cli_agents.stop_cli_session(req.cli_session_id, reason=reason)
     return {"cli_session_id": req.cli_session_id, "stopped_run_ids": stopped,
-            "stopped": bool(stopped), "reason": reason}
+            "stopped": bool(stopped), "reason": reason,
+            "stopping_run_ids": [row["id"] for row in
+                                 db.get_running_runs_by_cli_session(req.cli_session_id)
+                                 if row["status"] == "stopping"]}
 
 
 # ---------- 设置（读取/保存/测试连接） ----------

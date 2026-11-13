@@ -78,13 +78,19 @@ session_id 决定汇报落到哪个对话（钉钉会话请传钉钉绑定的 se
 
 ## 降级路径（明确说明，不静默）
 
-hook 回调重试耗尽、或进程被外部杀死时：`.exit.json` + `.log` 已落盘，任务不丢：
+hook 回调重试耗尽、或 runner 进程被外部杀死时：`.exit.json` + `.log` 已落盘，任务不丢：
 
-- **完成标记文件对账**：`cli_agents.reconcile_stale_runs()` 在服务启动时
-  （server lifespan）运行，也可随时调用。逻辑：
-  - `running` 且 pid 已死 + `.exit.json` 存在 → 从标记文件收尾（finalized）；
-  - `running` 且 pid 已死、无标记 → 置 `interrupted`，并作为
-    `agent_interrupted` 系统事件上报（走既有事件入口链路）；
-  - `queued` 且所属 session 无 running → 拉起执行（前序结束事件丢失的兜底）。
+- **钩子/文件信号对账**：`cli_agents.reconcile_stale_runs()` 在服务启动时
+  （server lifespan）与运行期每 45s 兜底扫描。**只依据磁盘信号文件判断，
+  绝不轮询/探活任何进程**：
+  - `.hook.json`（投递结束标记，POST 成功或重试耗尽后写入）或 runner 心跳
+    `.heartbeat` 失联（>120s 无 touch，即 runner 已死）且 `.exit.json` 存在
+    → 按标记文件收尾（finalized）；
+  - 无 `.exit.json` 且钩子已不可能回来（心跳失联 / 派发未完成 / 超时上界
+    CLI_TIMEOUT_SECONDS + 回调窗口已过）→ 置 `interrupted`（服务启动时
+    逐条作为 `agent_interrupted` 系统事件上报）；
+  - 心跳新鲜（钩子在途）→ 不动，继续等钩子事件；
+  - `queued` 卡住 → 拉起执行（前序结束事件丢失的兜底）。
+- 进程级操作（killpg 等）只发生在用户主动点停链路（stop_run），对账不碰进程。
 - 配置项 `AGENT_COMPLETION_EVENT_DRIVEN` 已废弃（向后兼容保留，无代码引用）：
   解耦后调度员进程根本不等待 CLI 退出，不存在"进程退出即投递"的模式。

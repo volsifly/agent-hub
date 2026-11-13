@@ -1,0 +1,886 @@
+// admin.go 管理面板（/admin；对应 app/admin.py 的路由子集，行为对齐）。
+//
+// 板块：系统概览 / 任务台账（过滤/详情/重试/取消）/ 执行记录 / 定时任务 CRUD /
+// 运行日志（logs 目录尾部查看）/ Skill 管理（data/skills 查看+编辑）/
+// 记忆管理（memory.md、AGENTS.md 编辑）。
+//
+// 安全约束：只读/写白名单目录（logs/、data/skills、memory.md、AGENTS.md），
+// resolve 后前缀校验防目录穿越；覆盖写之前落 .bak.<时间戳> 备份；可选访问令牌
+// AGENT_HUB_ADMIN_TOKEN（X-Admin-Token 头或 ?token= 参数）。
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"xiaoman/internal/agentprofiles"
+	"xiaoman/internal/config"
+	"xiaoman/internal/db"
+	"xiaoman/internal/scheduler"
+)
+
+const (
+	logTailMaxLines = 800
+	logMaxReadBytes = 512 * 1024
+	editMaxBytes    = 512 * 1024
+)
+
+func adminToken() string { return strings.TrimSpace(osGetenv("AGENT_HUB_ADMIN_TOKEN")) }
+
+func osGetenv(key string) string { return os.Getenv(key) }
+
+func (s *Server) checkAdminToken(w http.ResponseWriter, r *http.Request) bool {
+	token := adminToken()
+	if token == "" {
+		return true
+	}
+	provided := r.Header.Get("X-Admin-Token")
+	if provided == "" {
+		provided = r.URL.Query().Get("token")
+	}
+	if provided != token {
+		errJSON(w, 401, "admin token 无效")
+		return false
+	}
+	return true
+}
+
+func (s *Server) adminHandler() http.Handler {
+	mux := http.NewServeMux()
+	guard := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !s.checkAdminToken(w, r) {
+				return
+			}
+			next(w, r)
+		}
+	}
+	// 管理页 HTML（单文件原生 HTML/JS/CSS）
+	adminHTML := filepath.Join(s.cfg.StaticDir, "admin.html")
+	if _, err := os.Stat(adminHTML); err == nil {
+		// Python 版管理页在 app/static/admin.html；若项目 static/ 里没有则
+		// 尝试 app/static 目录（与 Python 版共用同一份页面文件）
+	} else {
+		alt := filepath.Join(s.cfg.BaseDir, "app", "static", "admin.html")
+		if _, err := os.Stat(alt); err == nil {
+			adminHTML = alt
+		}
+	}
+	page := func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, adminHTML)
+	}
+	mux.HandleFunc("GET /admin", guard(page))
+	mux.HandleFunc("GET /admin/", func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/admin")
+		if path == "" || path == "/" {
+			guard(page)(w, r)
+			return
+		}
+		if strings.HasPrefix(path, "/api/") {
+			http.NotFound(w, r)
+			return
+		}
+		// 静态资源（admin.html 的内联 JS 无额外资源；其余 404）
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("GET /admin/api/agents", guard(s.adminAgents))
+	mux.HandleFunc("PUT /admin/api/agents/{name}", guard(s.adminAgentUpdate))
+	mux.HandleFunc("GET /admin/api/channels", guard(s.adminChannels))
+	mux.HandleFunc("GET /admin/api/overview", guard(s.adminOverview))
+	mux.HandleFunc("GET /admin/api/tasks", guard(s.adminListTasks))
+	mux.HandleFunc("GET /admin/api/tasks/{task_id}", guard(s.adminGetTask))
+	mux.HandleFunc("POST /admin/api/tasks/{task_id}/retry", guard(s.adminRetryTask))
+	mux.HandleFunc("POST /admin/api/tasks/{task_id}/cancel", guard(s.adminCancelTask))
+	mux.HandleFunc("GET /admin/api/runs", guard(s.adminListRuns))
+	mux.HandleFunc("GET /admin/api/runs/{run_id}", guard(s.adminGetRun))
+	mux.HandleFunc("GET /admin/api/schedules", guard(s.adminListSchedules))
+	mux.HandleFunc("POST /admin/api/schedules", guard(s.adminCreateSchedule))
+	mux.HandleFunc("POST /admin/api/schedules/{job_id}/update", guard(s.adminUpdateSchedule))
+	mux.HandleFunc("POST /admin/api/schedules/{job_id}/run", guard(s.adminRunSchedule))
+	mux.HandleFunc("DELETE /admin/api/schedules/{job_id}", guard(s.adminDeleteSchedule))
+	mux.HandleFunc("GET /admin/api/schedules/{job_id}/runs", guard(s.adminScheduleRuns))
+	mux.HandleFunc("GET /admin/api/logs", guard(s.adminListLogs))
+	mux.HandleFunc("GET /admin/api/logs/view", guard(s.adminViewLog))
+	mux.HandleFunc("GET /admin/api/skills", guard(s.adminListSkills))
+	mux.HandleFunc("GET /admin/api/skills/view", guard(s.adminViewSkill))
+	mux.HandleFunc("POST /admin/api/skills/save", guard(s.adminSaveSkill))
+	mux.HandleFunc("GET /admin/api/memory", guard(s.adminGetMemory))
+	mux.HandleFunc("POST /admin/api/memory/save", guard(s.adminSaveMemory))
+	return mux
+}
+
+// backupFile 覆盖前备份：同目录 <name>.bak.<YYYYmmdd-HHMMSS>。
+func backupFile(path string) string {
+	if _, err := os.Stat(path); err != nil {
+		return ""
+	}
+	bak := fmt.Sprintf("%s.bak.%s", path, time.Now().Format("20060102-150405"))
+	if data, err := os.ReadFile(path); err == nil {
+		_ = os.WriteFile(bak, data, 0o644)
+		return bak
+	}
+	return ""
+}
+
+// ---------- agents ----------
+
+func (s *Server) adminAgents(w http.ResponseWriter, _ *http.Request) {
+	specs := s.cfg.AgentSpecs()
+	names := make([]string, 0, len(specs))
+	for name := range specs {
+		names = append(names, name)
+	}
+	sortStrings(names)
+	agents := make([]map[string]any, 0, len(names))
+	for _, name := range names {
+		spec := specs[name]
+		executable := "opencode"
+		if name != "opcnode" && len(spec.Argv) > 0 {
+			executable = spec.Argv[0]
+		}
+		found := execLookPath(executable)
+		health := "未找到可执行命令"
+		if found {
+			health = "命令可执行，登录状态未检测"
+		}
+		agentType := "CLI"
+		if name == "opcnode" {
+			agentType = "ACP"
+		}
+		agents = append(agents, map[string]any{
+			"name": name, "label": spec.Label, "type": agentType,
+			"enabled": s.cfg.AgentEnabled(name), "available": found, "health": health,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"agents": agents})
+}
+
+func (s *Server) adminAgentUpdate(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var payload struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Enabled == nil {
+		errJSON(w, 400, "enabled 必须是布尔值")
+		return
+	}
+	if _, exists := s.cfg.AgentSpecs()[name]; !exists {
+		errJSON(w, 400, "未知 agent 或无效配置")
+		return
+	}
+	if errors := settingsSaveAgents(name, *payload.Enabled); len(errors) > 0 {
+		errJSON(w, 400, "未知 agent 或无效配置")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name": name, "enabled": s.cfg.AgentEnabled(name)})
+}
+
+func (s *Server) adminChannels(w http.ResponseWriter, _ *http.Request) {
+	dtStatus := s.dingtalkCh.Status()
+	bindingsFile := filepath.Join(s.cfg.DataDir, "dingtalk_bindings.json")
+	_, bindErr := os.Stat(bindingsFile)
+
+	ws := s.wechatCh.Status()
+	ilink := s.cfg.WechatTransport == "ilink"
+	connected, _ := ws["ilink_connected"].(bool)
+	if !connected {
+		connected, _ = ws["connected"].(bool)
+	}
+	qrURL, _ := ws["qr_url"].(string)
+	loginStatus, _ := ws["login_status"].(string)
+	if loginStatus == "" {
+		loginStatus = "idle"
+	}
+	qrNote := ""
+	switch {
+	case !s.cfg.WechatEnabled:
+		qrNote = "微信通道被显式关闭（WECHAT_ENABLED=0 或 WECHAT_TRANSPORT=none）。去掉该设置并重启即恢复默认启用。"
+	case ilink:
+		qrNote = "后端可直接生成登录二维码（GET /api/wechat/qrcode）：用手机微信扫码或点开链接完成授权；二维码过期可点刷新。"
+	default:
+		qrNote = "当前接入层 " + s.cfg.WechatTransport + " 不需要后端二维码；改用 WECHAT_TRANSPORT=ilink 可由后端生成并展示扫码二维码。"
+	}
+	// 微信接入链路磁盘/环境检测（对齐 Python _wechat_install_state）
+	npmRoot := filepath.Join(s.cfg.BaseDir, ".local", "npm", "node_modules", "@tencent-weixin")
+	cliDir := filepath.Join(npmRoot, "openclaw-weixin-cli")
+	pluginDir := filepath.Join(npmRoot, "openclaw-weixin")
+	dirExists := func(p string) bool {
+		st, err := os.Stat(p)
+		return err == nil && st.IsDir()
+	}
+	wechatOut := map[string]any{}
+	for k, v := range ws {
+		wechatOut[k] = v
+	}
+	wechatOut["cli_installed"] = dirExists(cliDir)
+	wechatOut["plugin_installed"] = dirExists(pluginDir)
+	wechatOut["openclaw_host"] = execLookPath("openclaw")
+	wechatOut["openclaw_host_required"] = s.cfg.WechatTransport == "openclaw"
+	wechatOut["ilink_protocol"] = ilink
+	wechatOut["qr_ready"] = ilink && s.cfg.WechatEnabled
+	wechatOut["qr_note"] = qrNote
+	wechatOut["media_dir_used"] = dirExists(s.cfg.WechatMediaDir)
+	wechatOut["callback_endpoint"] = "/api/wechat/callback"
+	wechatOut["qr_endpoint"] = "/api/wechat/qrcode"
+	qrMessage := "请用手机微信扫描二维码完成授权（后端无法代扫）"
+	if connected {
+		qrMessage = "已扫码登录，长轮询收发中"
+	}
+	wechatOut["qr"] = map[string]any{
+		"supported": ilink, "url": orNilStr(qrURL),
+		"login_status": loginStatus, "ilink_connected": connected,
+		"message": qrMessage,
+	}
+	wechatOut["env"] = map[string]any{
+		"WECHAT_ENABLED": s.cfg.WechatEnabled, "WECHAT_TRANSPORT": s.cfg.WechatTransport,
+		"webhook_configured": s.cfg.WechatWebhookURL != "",
+		"callback_token_set": s.cfg.WechatCallbackToken != "",
+		"ilink_state_dir":    s.cfg.WechatILinkStateDir,
+	}
+	wechatOut["setup_steps"] = []string{
+		"① 无需任何环境变量：默认 WECHAT_ENABLED=1 / WECHAT_TRANSPORT=ilink，服务启动即自动拉起",
+		"② 打开 GET /api/wechat/qrcode（或本卡片二维码位），用手机微信扫码 / 点开链接完成授权——后端无法代扫",
+		"③ 二维码过期：点「刷新二维码」或 POST /api/wechat/qrcode/refresh",
+		"④ 观察 GET /api/wechat/status：ilink_connected=true 即已在线；入站消息自动进调度员任务队列",
+		"⑤ 可选：bot_token / 游标持久化在 AGENT_HUB_WECHAT_ILINK_STATE_DIR（默认 data/wechat，权限 0600）",
+		"⑥ 若要关闭微信：显式设 WECHAT_ENABLED=0 或 WECHAT_TRANSPORT=none 并重启",
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dingtalk": map[string]any{
+			"enabled":          s.cfg.DingtalkChannelEnabled(),
+			"credentials_ok":   s.cfg.DingtalkConfigured(),
+			"stream_mode":      true,
+			"bindings_file":    bindingsFile,
+			"bindings_present": bindErr == nil,
+			"status":           dtStatus,
+		},
+		"wechat":     wechatOut,
+		"checked_at": time.Now().Format("2006-01-02 15:04:05"),
+	})
+}
+
+// ---------- overview ----------
+
+func (s *Server) adminOverview(w http.ResponseWriter, _ *http.Request) {
+	taskCounts, _ := s.database.CountTasksByStatus()
+	runCounts, _ := s.database.CountRunsByStatus()
+	events, _ := s.database.ListEventLogs(10, "")
+	if events == nil {
+		events = []map[string]any{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		// 字段名严格对齐 app/admin.py 的 overview（前端 admin.html 直接读取）。
+		"service": map[string]any{
+			"pid":            os.Getpid(),
+			"uptime_seconds": int(time.Since(s.startedAt).Seconds()),
+			"python":         runtime.Version(),
+			"host":           s.cfg.Host,
+			"port":           s.cfg.Port,
+			"db_path":        s.cfg.DBPath,
+		},
+		"llm": map[string]any{
+			"provider":   s.cfg.LLMProvider,
+			"model":      orModel(s.cfg.LLMModel),
+			"configured": s.cfg.LLMConfigured(),
+			"base_url":   s.cfg.LLMBaseURL,
+		},
+		"queue": map[string]any{
+			"workers":      maxInt(s.cfg.TaskWorkers, 1),
+			"max_attempts": s.cfg.TaskMaxAttempts,
+			"backlog":      s.queue.QueueBacklog(),
+		},
+		"tasks_by_status": taskCounts,
+		"runs_by_status":  runCounts,
+		"channels": map[string]any{
+			"dingtalk_enabled":    s.cfg.DingtalkChannelEnabled(),
+			"completion_hook_url": s.cfg.AgentHubCallbackURL,
+		},
+		"agents":        enabledAgents(s.cfg),
+		"skills_dir":    s.cfg.CustomSkillsDir,
+		"logs_dir":      s.logsDir(),
+		"recent_events": events,
+	})
+}
+
+func orModel(model string) string {
+	if strings.TrimSpace(model) == "" {
+		return "（未配置）"
+	}
+	return model
+}
+
+func enabledAgents(cfg *config.Config) []string {
+	var out []string
+	for _, name := range []string{"codex", "claude", "codebuddy", "opcnode", "mock"} {
+		if _, exists := cfg.AgentSpecs()[name]; exists && cfg.AgentEnabled(name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// ---------- tasks / runs ----------
+
+func (s *Server) adminListTasks(w http.ResponseWriter, r *http.Request) {
+	status := r.URL.Query().Get("status")
+	limit := clampInt(queryInt(r, "limit", 50), 1, 200)
+	offset := maxInt(queryInt(r, "offset", 0), 0)
+	rows, err := s.database.ListTasks("", limit, offset, status)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	views := make([]map[string]any, 0, len(rows))
+	for _, t := range rows {
+		views = append(views, s.taskView(t))
+	}
+	byStatus, _ := s.database.CountTasksByStatus()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tasks": views, "count": len(views), "by_status": byStatus,
+		"total_shown": len(views), "limit": limit, "offset": offset})
+}
+
+func (s *Server) adminGetTask(w http.ResponseWriter, r *http.Request) {
+	task, err := s.database.GetTask(r.PathValue("task_id"))
+	if err != nil || task.ID == "" {
+		errJSON(w, 404, "任务不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.taskView(task))
+}
+
+func (s *Server) adminRetryTask(w http.ResponseWriter, r *http.Request) {
+	row, err := s.queue.RetryTask(r.PathValue("task_id"))
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if row == nil {
+		errJSON(w, 404, "任务不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.taskView(*row))
+}
+
+func (s *Server) adminCancelTask(w http.ResponseWriter, r *http.Request) {
+	row, stoppingRuns, err := s.queue.CancelTask(r.PathValue("task_id"))
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if row == nil || row.ID == "" {
+		errJSON(w, 404, "任务不存在")
+		return
+	}
+	if stoppingRuns == nil {
+		stoppingRuns = []int64{}
+	}
+	view := s.taskView(*row)
+	view["stopping_runs"] = stoppingRuns
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) adminListRuns(w http.ResponseWriter, r *http.Request) {
+	status := r.URL.Query().Get("status")
+	limit := clampInt(queryInt(r, "limit", 50), 1, 200)
+	rows, err := s.database.ListRuns(status, limit)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for i := range rows {
+		m := db.RunToMap(&rows[i])
+		m["output_summary"] = truncateRunes(stringValue(m["output"]), 300)
+		out = append(out, m)
+	}
+	byStatus, _ := s.database.CountRunsByStatus()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"runs": out, "count": len(out), "by_status": byStatus,
+		"total_shown": len(out), "limit": limit})
+}
+
+func stringValue(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func (s *Server) adminGetRun(w http.ResponseWriter, r *http.Request) {
+	id := parseID(w, r.PathValue("run_id"))
+	if id < 0 {
+		return
+	}
+	run, err := s.database.GetRun(id)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if run == nil {
+		errJSON(w, 404, "执行记录不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, db.RunToMap(run))
+}
+
+func parseID(w http.ResponseWriter, raw string) int64 {
+	var n int64
+	if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n <= 0 {
+		errJSON(w, 400, "id 不合法")
+		return -1
+	}
+	return n
+}
+
+// ---------- schedules ----------
+
+func formatJobView(row *db.ScheduledJob) map[string]any {
+	triggerDesc := "cron " + row.Cron
+	if row.TriggerType != "cron" {
+		sec := int64(0)
+		if row.IntervalSeconds != nil {
+			sec = *row.IntervalSeconds
+		}
+		triggerDesc = fmt.Sprintf("每 %d 秒", sec)
+	}
+	payload := row.Payload
+	if r := []rune(payload); len(r) > 300 {
+		payload = string(r[:300])
+	}
+	return map[string]any{
+		"id": row.ID, "name": row.Name, "kind": row.Kind,
+		"trigger_type": row.TriggerType, "cron": row.Cron,
+		"interval_seconds": row.IntervalSeconds, "payload": payload,
+		"trigger_desc": triggerDesc,
+		"session_key":  row.SessionKey, "timeout_seconds": row.TimeoutSeconds,
+		"enabled": row.Enabled, "last_run_at": row.LastRunAt,
+		"last_status": row.LastStatus, "next_run_at": row.NextRunAt,
+		"created_at": row.CreatedAt, "updated_at": row.UpdatedAt,
+	}
+}
+
+func (s *Server) adminListSchedules(w http.ResponseWriter, _ *http.Request) {
+	rows, err := s.database.ListJobs(false)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for i := range rows {
+		out = append(out, formatJobView(&rows[i]))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jobs": out, "count": len(out),
+		"scheduler_running": s.sched.Running(),
+		"backend":           scheduler.BackendName(),
+		"timezone":          scheduler.TZName,
+	})
+}
+
+func (s *Server) adminCreateSchedule(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name           string `json:"name"`
+		Kind           string `json:"kind"`
+		Trigger        string `json:"trigger"`
+		Payload        string `json:"payload"`
+		SessionKey     string `json:"session_key"`
+		TimeoutSeconds int    `json:"timeout_seconds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	row, err := s.sched.CreateJob(body.Name, body.Kind, body.Trigger, body.Payload,
+		body.SessionKey, body.TimeoutSeconds)
+	if err != nil {
+		errJSON(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": formatJobView(row)})
+}
+
+func (s *Server) adminUpdateSchedule(w http.ResponseWriter, r *http.Request) {
+	id := parseID(w, r.PathValue("job_id"))
+	if id < 0 {
+		return
+	}
+	var body map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	updates := map[string]any{}
+	for _, key := range []string{"name", "kind", "trigger", "payload", "session_key"} {
+		if v, ok := body[key].(string); ok && strings.TrimSpace(v) != "" {
+			updates[key] = v
+		}
+	}
+	if v, ok := body["timeout_seconds"].(float64); ok && v > 0 {
+		updates["timeout_seconds"] = int(v)
+	}
+	if v, ok := body["enabled"]; ok {
+		updates["enabled"] = v
+	}
+	row, err := s.sched.UpdateJob(id, updates)
+	if err != nil {
+		errJSON(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": formatJobView(row)})
+}
+
+func (s *Server) adminRunSchedule(w http.ResponseWriter, r *http.Request) {
+	id := parseID(w, r.PathValue("job_id"))
+	if id < 0 {
+		return
+	}
+	row, err := s.database.GetJob(id)
+	if err != nil || row == nil {
+		errJSON(w, 404, "定时任务不存在")
+		return
+	}
+	result := s.sched.RunJobOnce(id, true)
+	// 字段对齐 app/admin.py：前端只读 note；额外保留执行结果便于脚本排查。
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "job_id": id, "name": row.Name,
+		"note": "已触发，稍后点「日志」查看执行结果",
+		"run":  result,
+	})
+}
+
+func (s *Server) adminDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	id := parseID(w, r.PathValue("job_id"))
+	if id < 0 {
+		return
+	}
+	ok, err := s.sched.DeleteJob(id)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if !ok {
+		errJSON(w, 404, "定时任务不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "job_id": id, "note": "已删除（含执行历史）"})
+}
+
+func (s *Server) adminScheduleRuns(w http.ResponseWriter, r *http.Request) {
+	id := parseID(w, r.PathValue("job_id"))
+	if id < 0 {
+		return
+	}
+	limit := clampInt(queryInt(r, "limit", 10), 1, 50)
+	rows, err := s.sched.ListJobRuns(id, limit)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	var job any
+	if row, err := s.database.GetJob(id); err == nil && row != nil {
+		job = formatJobView(row)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": job, "runs": rows})
+}
+
+// ---------- logs ----------
+
+func (s *Server) logsDir() string {
+	if v := osGetenv("AGENT_HUB_ADMIN_LOGS_DIR"); v != "" {
+		return v
+	}
+	return filepath.Join(s.cfg.BaseDir, "logs")
+}
+
+func (s *Server) adminListLogs(w http.ResponseWriter, _ *http.Request) {
+	dir := s.logsDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"logs": []map[string]any{}, "logs_dir": dir,
+			"note": "日志目录不存在（可设 AGENT_HUB_ADMIN_LOGS_DIR）"})
+		return
+	}
+	var logs []map[string]any
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		logs = append(logs, map[string]any{
+			"name": e.Name(), "size": info.Size(),
+			"mtime": info.ModTime().Format("2006-01-02 15:04:05"),
+		})
+	}
+	if logs == nil {
+		logs = []map[string]any{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs, "logs_dir": dir})
+}
+
+func (s *Server) adminViewLog(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	lines := clampInt(queryInt(r, "lines", 200), 1, logTailMaxLines)
+	// 目录穿越守卫：name 解析后必须仍在 logs 目录之下
+	if name == "" || strings.ContainsAny(name, "/\\") || name == "." || name == ".." {
+		errJSON(w, 400, "非法文件名")
+		return
+	}
+	path := filepath.Join(s.logsDir(), name)
+	if filepath.Dir(path) != s.logsDir() {
+		errJSON(w, 400, "路径越界")
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		errJSON(w, 404, "文件不存在")
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		errJSON(w, 404, "文件不存在")
+		return
+	}
+	truncated := len(b) > logMaxReadBytes
+	if truncated {
+		b = b[len(b)-logMaxReadBytes:]
+	}
+	allLines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if len(allLines) > lines {
+		allLines = allLines[len(allLines)-lines:]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name": name, "size": info.Size(), "truncated": truncated,
+		"lines": lines, "content": strings.Join(allLines, "\n")})
+}
+
+// ---------- skills ----------
+
+func (s *Server) skillsDir() string { return s.cfg.CustomSkillsDir }
+
+func (s *Server) adminListSkills(w http.ResponseWriter, _ *http.Request) {
+	dir := s.skillsDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"skills": []map[string]any{}, "dir": dir})
+		return
+	}
+	var skills []map[string]any
+	for _, e := range entries {
+		if e.IsDir() {
+			skillMd := filepath.Join(dir, e.Name(), "SKILL.md")
+			if _, err := os.Stat(skillMd); err == nil {
+				skills = append(skills, s.describeSkill(skillMd, e.Name()+"/SKILL.md"))
+			}
+			continue
+		}
+		if strings.HasSuffix(e.Name(), ".md") {
+			skills = append(skills, s.describeSkill(filepath.Join(dir, e.Name()), e.Name()))
+		}
+	}
+	if skills == nil {
+		skills = []map[string]any{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skills": skills, "dir": dir})
+}
+
+// describeSkill 对齐 app/admin.py 的 _describe_skill 出参。
+func (s *Server) describeSkill(path, rel string) map[string]any {
+	fileName := filepath.Base(path)
+	dirStyle := fileName == "SKILL.md"
+	name := strings.TrimSuffix(fileName, ".md")
+	if dirStyle {
+		name = filepath.Base(filepath.Dir(path))
+	}
+	desc := ""
+	if b, err := os.ReadFile(path); err == nil {
+		content := string(b)
+		if strings.HasPrefix(content, "---") {
+			for _, line := range strings.Split(content, "\n") {
+				if strings.HasPrefix(strings.TrimSpace(line), "description:") {
+					desc = strings.TrimSpace(strings.SplitN(strings.TrimSpace(line), "description:", 2)[1])
+					break
+				}
+			}
+		}
+		if desc == "" {
+			for _, line := range strings.Split(content, "\n") {
+				s := strings.TrimSpace(line)
+				if (strings.HasPrefix(s, "# ") || strings.HasPrefix(s, "## ")) && len(s) > 2 {
+					desc = strings.TrimSpace(strings.TrimLeft(s, "#"))
+					break
+				}
+			}
+		}
+	}
+	info := map[string]any{
+		"name": name, "file": fileName, "path": rel, "dir_style": dirStyle,
+		"description": truncateRunes(desc, 120),
+	}
+	if st, err := os.Stat(path); err == nil {
+		info["size"] = st.Size()
+		info["mtime"] = st.ModTime().Format("2006-01-02 15:04:05")
+	}
+	return info
+}
+
+func (s *Server) adminViewSkill(w http.ResponseWriter, r *http.Request) {
+	rel := r.URL.Query().Get("path")
+	if rel == "" {
+		rel = r.URL.Query().Get("name")
+	}
+	if rel == "" || strings.Contains(rel, "..") || strings.HasPrefix(rel, "/") {
+		errJSON(w, 400, "非法路径")
+		return
+	}
+	path := filepath.Join(s.skillsDir(), rel)
+	absSkills, _ := filepath.Abs(s.skillsDir())
+	absPath, _ := filepath.Abs(path)
+	if !strings.HasPrefix(absPath, absSkills+string(os.PathSeparator)) {
+		errJSON(w, 400, "路径越界")
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		errJSON(w, 404, "文件不存在")
+		return
+	}
+	name := r.URL.Query().Get("name")
+	if name == "" {
+		name = strings.TrimSuffix(filepath.Base(rel), ".md")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name": name, "path": rel, "content": string(b)})
+}
+
+func (s *Server) adminSaveSkill(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path    string `json:"path"`
+		Name    string `json:"name"`
+		Content string `json:"content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	rel := body.Path
+	if rel == "" {
+		if body.Name == "" {
+			errJSON(w, 400, "path 或 name 必填")
+			return
+		}
+		rel = body.Name
+		if !strings.HasSuffix(rel, ".md") {
+			rel += ".md"
+		}
+	}
+	if rel == "" || strings.Contains(rel, "..") || strings.HasPrefix(rel, "/") {
+		errJSON(w, 400, "非法路径")
+		return
+	}
+	if len([]rune(body.Content)) > editMaxBytes {
+		errJSON(w, 400, "内容超过编辑上限 512KB")
+		return
+	}
+	path := filepath.Join(s.skillsDir(), rel)
+	absSkills, _ := filepath.Abs(s.skillsDir())
+	absPath, _ := filepath.Abs(path)
+	if !strings.HasPrefix(absPath, absSkills+string(os.PathSeparator)) {
+		errJSON(w, 400, "路径越界")
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(absPath), 0o755)
+	bak := backupFile(absPath)
+	if err := os.WriteFile(absPath, []byte(body.Content), 0o644); err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	name := body.Name
+	if name == "" {
+		name = strings.TrimSuffix(filepath.Base(rel), ".md")
+	}
+	var backup any
+	if bak != "" {
+		backup = bak
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "name": name, "path": rel, "backup": backup,
+		"note": "保存即时生效（调度员每次事件处理时动态加载 data/skills）"})
+}
+
+// ---------- memory ----------
+
+func (s *Server) adminGetMemory(w http.ResponseWriter, _ *http.Request) {
+	read := func(path string) map[string]any {
+		content := ""
+		if b, err := os.ReadFile(path); err == nil {
+			content = string(b)
+		}
+		return map[string]any{"path": path, "content": content}
+	}
+	// 字段对齐 app/admin.py：{memory:{path,content}, agents:{path,content}}。
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory": read(s.cfg.MemoryPath),
+		"agents": read(s.cfg.AgentsMdPath),
+	})
+}
+
+func (s *Server) adminSaveMemory(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		File    string `json:"file"`
+		Which   string `json:"which"`
+		Content string `json:"content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	which := body.File
+	if which == "" {
+		which = body.Which
+	}
+	if which == "" {
+		which = "memory"
+	}
+	var path string
+	switch which {
+	case "memory":
+		path = s.cfg.MemoryPath
+	case "agents_md", "agents":
+		path = s.cfg.AgentsMdPath
+		which = "agents"
+	default:
+		errJSON(w, 400, "file 只能是 memory 或 agents")
+		return
+	}
+	if len([]rune(body.Content)) > editMaxBytes {
+		errJSON(w, 400, "内容超过编辑上限 512KB")
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	bak := backupFile(path)
+	if err := os.WriteFile(path, []byte(body.Content), 0o644); err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	var backup any
+	if bak != "" {
+		backup = bak
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "file": which, "path": path, "backup": backup,
+		"note": "修改即时生效（memory/AGENTS.md 每次事件处理时由调度员重新读取）"})
+}
+
+var _ = agentprofiles.ProfileFile

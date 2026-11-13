@@ -1,0 +1,434 @@
+// 小满（Xiaoman）Go 版启动入口（对应 Python 版 run.py）。
+//
+// 子命令（单二进制多形态，对应 Python 版独立脚本）：
+//
+//	xiaoman                服务主体（HTTP + 调度员 + 通道 + 定时任务）
+//	xiaoman hook-runner <meta.json>   任务完成 hook 执行器（detached 拉起）
+//	xiaoman restart-check --session …  重启后自检守护进程
+//	xiaoman acp --cwd … [--resume …]   ACP 适配器（opcnode 的 argv 模板）
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"xiaoman/internal/acp"
+	"xiaoman/internal/agentprofiles"
+	"xiaoman/internal/cliagent"
+	"xiaoman/internal/config"
+	"xiaoman/internal/db"
+	"xiaoman/internal/dingtalk"
+	"xiaoman/internal/dispatcher"
+	"xiaoman/internal/events"
+	"xiaoman/internal/pipeline"
+	"xiaoman/internal/quota"
+	"xiaoman/internal/scheduler"
+	"xiaoman/internal/server"
+	"xiaoman/internal/settings"
+	"xiaoman/internal/taskqueue"
+	"xiaoman/internal/wechat"
+)
+
+func main() {
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "hook-runner":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "用法: xiaoman hook-runner <meta.json>")
+				os.Exit(2)
+			}
+			os.Exit(hookrunnerMain(args[1]))
+		case "restart-check":
+			os.Exit(restartCheckMain(args[1:]))
+		case "acp":
+			os.Exit(acpMain(args[1:]))
+		}
+	}
+	runServer()
+}
+
+// runServer 服务主体（对应 server.py lifespan）。
+func runServer() {
+	cfg := config.Load()
+
+	database, err := db.Open(cfg.DBPath)
+	if err != nil {
+		log.Fatalf("打开数据库失败: %v", err)
+	}
+	defer database.Close()
+	if err := database.InitSchema(); err != nil {
+		log.Fatalf("初始化 schema 失败: %v", err)
+	}
+
+	// 运行时设置：data/settings.json 覆盖 .env/默认值（settings.json > .env > 默认）
+	settings.Bind(cfg)
+	settings.Load()
+	// 工作区台账：从 memory.md 的「## 工作区台账」章节导入（只对新增/变化条目 upsert）
+	if memB, err := os.ReadFile(cfg.MemoryPath); err == nil {
+		if changed, err := database.SyncWorkspacesFromMemory(string(memB)); err == nil && changed > 0 {
+			log.Printf("[workspaces] 记忆台账已导入 %d 条变更", changed)
+		}
+	}
+
+	_ = os.MkdirAll(cfg.WorkspaceDir, 0o755)
+	_ = os.MkdirAll(cfg.TaskRunsDir, 0o755)
+
+	// 核心组件装配
+	ctx := context.Background()
+	bus := events.NewBus(256)
+	engine := cliagent.New(cfg, database, bus)
+	queue := taskqueue.New(cfg, database, engine)
+	sched := scheduler.New(cfg, database)
+	disp := dispatcher.New(ctx, cfg, database, engine, sched)
+	dingtalkCh := dingtalk.NewChannel(cfg, database)
+	wechatCh := wechat.NewChannel(cfg, database)
+	pl := pipeline.New(cfg, database, disp, engine, queue)
+
+	// 额度预检与兜底记录（quota_guard 接线）
+	cliagent.QuotaCheckDispatch = func(agent string) (bool, string) {
+		allowed, reason := quotaguardCheckDispatch(agent)
+		return allowed, reason
+	}
+	cliagent.QuotaRecordUsageLimitFailure = func(agent, output string) {
+		quotaguardRecordFailure(agent, output)
+	}
+	// send_file 工具后端：钉钉通道（未启用时返回明确失败原因）
+	dispatcher.SendFileFn = func(sessionID, path, filename string) (map[string]any, error) {
+		return dingtalkCh.SendFile(sessionID, path, filename)
+	}
+	// wechat 共享会话与附件落库注入
+	wechat.SetSharedSession(func() string { return cfg.SharedSessionID })
+	wechat.SetUploadDB(database)
+	wechat.SetMediaDir(func() string { return cfg.WechatMediaDir })
+	wechat.SessionID = cfg.SharedSessionID
+	dingtalkCh.SetQueue(queue)
+	wechatCh.SetQueue(queue)
+	sched.SetQueue(queue)
+	queue.SetExecutor(pl.Executor())
+
+	srv := server.New(cfg, database, bus, disp, engine, queue, sched,
+		dingtalkCh, wechatCh, pl)
+	bus.Start(pl.HandleEvent) // 事件总线 → pipeline
+
+	// 任务队列（重启恢复 + workers）
+	if err := queue.Start(); err != nil {
+		log.Fatalf("任务队列启动失败: %v", err)
+	}
+	// 定时任务调度器（重启后自动加载 enabled=1 的任务）
+	if err := sched.Start(); err != nil {
+		log.Printf("[scheduler] 调度器启动失败（忽略）: %v", err)
+	}
+
+	httpSrv := &http.Server{
+		Addr:              cfg.Addr(),
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	llmState := "未配置（用 @前缀直连）"
+	if cfg.LLMConfigured() {
+		llmState = "已配置 " + cfg.LLMModel
+	}
+	fmt.Printf(`
+╭──────────────────────────────────────────────────╮
+│   小满（Xiaoman）Go 版 — CLI Agent 调度系统          │
+│   http://%s:%d                          │
+│   调度 LLM: %s
+│   引擎: eino ReAct（替代 AgentScope）                │
+╰──────────────────────────────────────────────────╯
+`, cfg.Host, cfg.Port, llmState)
+
+	// 启动对账（兜底，文件信号驱动）：把"钩子已不可能回来但台账仍 running"的
+	// 残留 run 置 interrupted、从 .exit.json 收尾 hook 未送达的 run、拉起卡住的排队 run
+	go func() {
+		report := engine.ReconcileStaleRuns()
+		for _, runID := range report["interrupted"] {
+			row, err := database.GetRun(runID)
+			if err != nil || row == nil {
+				continue
+			}
+			task := row.Task
+			r := []rune(task)
+			if len(r) > 200 {
+				task = string(r[:200])
+			}
+			_ = bus.Emit(events.Event{
+				Type: events.TypeSystem, SessionID: cfg.SharedSessionID,
+				Name: "agent_interrupted", Channel: "agent_hook", Source: "startup_reconcile",
+				Content: fmt.Sprintf("启动对账：run#%d（%s）钩子已不可能回来但台账仍 running，已标记 interrupted。任务：%s",
+					runID, row.AgentName, task),
+				Payload: map[string]any{
+					"event_name": "agent_interrupted", "channel": "agent_hook",
+					"source": "startup_reconcile",
+					"content": fmt.Sprintf("启动对账：run#%d（%s）钩子已不可能回来但台账仍 running，已标记 interrupted。任务：%s",
+						runID, row.AgentName, task),
+					"run_id": runID, "agent": row.AgentName,
+				},
+			})
+		}
+		if len(report["interrupted"])+len(report["finalized"])+len(report["promoted"]) > 0 {
+			log.Printf("[server] 启动对账完成: interrupted=%v finalized=%v promoted=%v",
+				report["interrupted"], report["finalized"], report["promoted"])
+		}
+	}()
+
+	done := make(chan struct{})
+	// 运行期对账循环（45s，文件信号驱动）
+	go engine.ReconcileRunsPeriodically(done)
+	// agent 摸底（启动即采集一次，之后按间隔）
+	go agentprofiles.SurveyLoop(cfg, database, done)
+	// 用量快照自动清理
+	go quota.CleanupLoop(database, done)
+	// 钉钉通道（凭据未配置时内部自动禁用）
+	go func() {
+		if err := dingtalkCh.Start(); err != nil {
+			log.Printf("[dingtalk] 通道启动失败（忽略）: %v", err)
+		}
+	}()
+	// 微信通道（默认启用 ilink；未扫码时只跑二维码轮询）
+	go func() {
+		if err := wechatCh.Start(); err != nil {
+			log.Printf("[wechat] 通道启动失败（忽略）: %v", err)
+		}
+	}()
+
+	go func() {
+		log.Printf("[server] 监听 %s", cfg.Addr())
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("HTTP 服务异常退出: %v", err)
+		}
+	}()
+
+	// 优雅退出：Ctrl+C / SIGTERM → 停 HTTP → 停通道/调度器/队列/总线
+	sig := make(chan os.Signal, 1)
+	signalNotify(sig)
+	<-sig
+	log.Println("[server] 收到退出信号，开始优雅关闭…")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shutdownCtx)
+	close(done)
+	wechatCh.Stop()
+	dingtalkCh.Stop()
+	sched.Stop()
+	bus.Stop()
+	queue.Stop()
+	log.Println("[server] 已退出")
+}
+
+// hookrunnerMain hook-runner 子命令（detached 拉起；退出码即 hookrunner.Main 返回值）。
+func hookrunnerMain(metaPath string) int {
+	return hookrunnerRun(metaPath)
+}
+
+// restartCheckMain 重启后自检守护进程（对应 scripts/restart_check.py）。
+//
+// 流程：sleep 延迟（等托管方 restart + 服务启动）→ 探测健康（HTTP GET / 返回 200）
+// → 成功则经 messages 表推送「重启成功+耗时」（复用既有出站通道）；
+// 失败则等待托管方自动重启（Go 版无 pm2 重启动作，依赖 systemd Restart=always /
+// pm2 restart_delay），最多 MAX_ATTEMPTS 次后推送失败通知。
+// 重试计数持久化在 data/restart_state.json；自检成功后清零。
+// 日志：logs/restart_check.log。
+func restartCheckMain(argv []string) int {
+	fs := flag.NewFlagSet("restart-check", flag.ContinueOnError)
+	session := fs.String("session", "default", "通知写入的会话 id")
+	startEpoch := fs.Float64("start-epoch", 0, "重启触发时刻（epoch 秒）")
+	delay := fs.Float64("delay", 10, "每次探测前等待秒数")
+	attempts := fs.Int("attempts", 3, "最大尝试次数")
+	baseURL := fs.String("base-url", "", "服务探测地址，缺省按 config")
+	dryRun := fs.Bool("dry-run", false, "演练：不写用户消息")
+	_ = fs.Parse(argv)
+
+	cfg := config.Load()
+	statePath := cfg.DataDir + "/restart_state.json"
+	logPath := cfg.BaseDir + "/logs/restart_check.log"
+	_ = os.MkdirAll(filepathDir(logPath), 0o755)
+	logf, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err == nil {
+		defer logf.Close()
+	}
+	logLine := func(format string, args ...any) {
+		line := time.Now().Format("2006-01-02 15:04:05") + " " + fmt.Sprintf(format, args...)
+		if logf != nil {
+			fmt.Fprintln(logf, line)
+		}
+		log.Printf("%s", line)
+	}
+	writeState := func(state map[string]any) {
+		state["updated_at"] = time.Now().Format("2006-01-02 15:04:05")
+		b, _ := json.MarshalIndent(state, "", "  ")
+		_ = os.WriteFile(statePath, b, 0o644)
+	}
+	readState := func() map[string]any {
+		b, err := os.ReadFile(statePath)
+		if err != nil {
+			return map[string]any{}
+		}
+		var m map[string]any
+		if json.Unmarshal(b, &m) != nil || m == nil {
+			return map[string]any{}
+		}
+		return m
+	}
+	pushUserMessage := func(text string) {
+		// 经既有出站通道通知用户：assistant 行写入 messages 表（channel=system）
+		database, err := db.Open(cfg.DBPath)
+		if err != nil {
+			logLine("通知落库失败: %v", err)
+			return
+		}
+		defer database.Close()
+		if _, err := database.InsertMessage(*session, "assistant", "restart_check",
+			text, "system"); err != nil {
+			logLine("通知落库失败: %v", err)
+			return
+		}
+		logLine("通知已写入 messages 表 session=%s channel=system（广播至已接入渠道）", *session)
+	}
+	httpOK := func(base string) (bool, string) {
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Get(strings.TrimRight(base, "/") + "/")
+		if err != nil {
+			return false, err.Error()
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode < 400, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+
+	base := *baseURL
+	if base == "" {
+		base = fmt.Sprintf("http://%s:%d", cfg.Host, cfg.Port)
+	}
+	started := *startEpoch
+	if started == 0 {
+		started = float64(time.Now().Unix())
+	}
+	// 仅当上一条失败记录足够新（10 分钟内）才继承计数，且最多继承到 attempts-1，
+	// 保证本轮至少完整探测一次（对应 Python 版对误报的修复）。
+	state := readState()
+	inherited := 0
+	if result, _ := state["result"].(string); result == "fail" {
+		if ts, err := time.ParseInLocation("2006-01-02 15:04:05",
+			fmt.Sprintf("%v", state["updated_at"]), time.Local); err == nil {
+			if time.Since(ts) <= 10*time.Minute {
+				if attF, ok := state["attempt"].(float64); ok {
+					lim := *attempts - 1
+					if lim < 0 {
+						lim = 0
+					}
+					inherited = minInt(int(attF), lim)
+				}
+			}
+		}
+	}
+	attempt := inherited + 1
+	logLine("=== 自检开始 attempt=%d/%d session=%s base=%s delay=%.0fs dry_run=%v pid=%d",
+		attempt, *attempts, *session, base, *delay, *dryRun, os.Getpid())
+	for attempt <= *attempts {
+		time.Sleep(time.Duration(*delay * float64(time.Second)))
+		ok, info := httpOK(base)
+		elapsed := float64(time.Now().Unix()) - started
+		if ok {
+			logLine("探测成功（耗时 %.1fs）%s", elapsed, info)
+			writeState(map[string]any{
+				"session": *session, "attempt": attempt, "max_attempts": *attempts,
+				"result": "success", "elapsed": int(elapsed*10+0.5) / 10.0,
+			})
+			if !*dryRun {
+				pushUserMessage(fmt.Sprintf("✅ 重启成功，服务已恢复（耗时 %.0f 秒）。程序改动已生效。", elapsed))
+			}
+			logLine("自检成功，状态已记录（下次触发重置计数）")
+			return 0
+		}
+		logLine("探测失败 attempt=%d: %s", attempt, info)
+		writeState(map[string]any{
+			"session": *session, "attempt": attempt, "max_attempts": *attempts,
+			"result": "fail", "last_probe": info, "log": logPath,
+		})
+		if attempt >= *attempts {
+			break
+		}
+		logLine("%.0fs 后等待下一次探测（第 %d/%d 次；重启由托管方自动完成）", *delay, attempt+1, *attempts)
+		time.Sleep(time.Duration(*delay * float64(time.Second)))
+		attempt++
+	}
+	logLine("自检最终失败，已重试 %d 次，放弃。日志=%s", *attempts, logPath)
+	if !*dryRun {
+		pushUserMessage(fmt.Sprintf("❌ 重启失败：自检 %d 次均未通过，已停止重试。"+
+			"诊断信息见 restart_check.log，可尝试人工重启恢复。", *attempts))
+	}
+	return 1
+}
+
+// acpMain ACP 子命令（opcnode 的 argv 模板入口；对应 acp_runner.main）。
+func acpMain(argv []string) int {
+	fs := flag.NewFlagSet("acp", flag.ContinueOnError)
+	cwd := fs.String("cwd", "", "ACP session 工作目录（OpenCode 按该目录加载配置）")
+	resume := fs.String("resume", "", "复用既有 ACP session id（需与创建时同 cwd）")
+	command := fs.String("command", "", "ACP agent 启动命令（默认 OPENCODE_BIN 或 opencode）")
+	var agentArgs agentArgsFlag
+	fs.Var(&agentArgs, "agent-arg", "附加给 agent 进程的参数（默认 ['acp']，可重复）")
+	initTimeout := fs.Float64("init-timeout", 60, "initialize 握手超时秒数")
+	promptTimeout := fs.Float64("prompt-timeout", 0, "单次 session/prompt 超时秒数；0=不设")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+	if *cwd == "" {
+		fmt.Println("[acp] --cwd 必填")
+		return 2
+	}
+	opts := acp.Options{
+		Cwd: *cwd, Resume: *resume, Command: *command, AgentArgs: agentArgs,
+		InitTimeout:   time.Duration(*initTimeout * float64(time.Second)),
+		PromptTimeout: time.Duration(*promptTimeout * float64(time.Second)),
+	}
+	return acp.Run(opts)
+}
+
+type agentArgsFlag []string
+
+func (a *agentArgsFlag) String() string { return strings.Join(*a, " ") }
+func (a *agentArgsFlag) Set(v string) error {
+	*a = append(*a, strings.Fields(v)...)
+	return nil
+}
+
+// ---------- 小工具 ----------
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func filepathDir(p string) string {
+	if idx := strings.LastIndex(p, "/"); idx >= 0 {
+		return p[:idx]
+	}
+	return "."
+}
+
+var (
+	signalNotify            = func(sig chan os.Signal) { signalCaught(sig) }
+	hookrunnerRun           = func(metaPath string) int { return realHookRunner(metaPath) }
+	quotaguardCheckDispatch = func(agent string) (bool, string) { return realQuotaCheck(agent) }
+	quotaguardRecordFailure = func(agent, output string) { realQuotaRecord(agent, output) }
+)
+
+var _ = exec.Command
+var _ = syscall.SIGTERM
+var _ = strconv.Itoa

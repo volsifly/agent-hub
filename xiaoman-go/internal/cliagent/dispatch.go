@@ -1,0 +1,918 @@
+// dispatch.go 派发主链路：cwd 解析、session 解析、提交、排队拉起（对应 cli_agents.py 主体）。
+package cliagent
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"xiaoman/internal/agentsessions"
+	"xiaoman/internal/breaker"
+	"xiaoman/internal/cliproc"
+	"xiaoman/internal/db"
+	"xiaoman/internal/events"
+)
+
+var workdirLineRe = regexp.MustCompile(`(?m)^\s*工作目录[：:]\s*([^\r\n]+)`)
+
+var permissionErrRe = regexp.MustCompile(`(?i)EACCES|permission denied|EPERM|read-only file system`)
+
+func isWritableDir(p string) bool {
+	st, err := os.Stat(p)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	// 探测可写：尝试创建临时文件
+	probe := filepath.Join(p, ".xiaoman_cwd_probe")
+	f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	_ = os.Remove(probe)
+	return true
+}
+
+// ResolveCwd 智能挑选 CLI 执行工作目录（绝不默认 /tmp）：
+// ① 任务显式指定的目录（override/任务文本中的绝对路径）→ ② 关键词命中已知项目根 →
+// ③ 会话专属可写目录 agent_workspace/<session_id> → ④ agent scratch 兜底。
+func (e *Engine) ResolveCwd(agentName, task, sessionID, explicit string) string {
+	fallback := filepath.Join(e.cfg.WorkspaceDir, agentName, "scratch")
+	take := func(p, why string) string {
+		logf("cwd 解析 agent=%s -> %s（%s）", agentName, p, why)
+		return p
+	}
+	type candidate struct {
+		path string
+		why  string
+	}
+	var candidates []candidate
+	if explicit != "" {
+		p := explicit
+		if strings.HasPrefix(p, "~") {
+			if home, err := os.UserHomeDir(); err == nil {
+				p = filepath.Join(home, p[1:])
+			}
+		}
+		candidates = append(candidates, candidate{p, "显式 override"})
+	}
+	for _, m := range pathInTaskRe.FindAllString(task, -1) {
+		candidates = append(candidates, candidate{m, "任务文本中的路径"})
+	}
+	for _, c := range candidates {
+		if p, err := filepath.Abs(c.path); err == nil {
+			c.path = p
+		}
+		if isWritableDir(c.path) {
+			return take(c.path, c.why)
+		}
+		logf("cwd 候选不可用（%s）: %s，继续降级", c.why, c.path)
+	}
+	// ② 关键词匹配已知项目根（白名单根下的一级目录名出现在任务文本中）
+	for _, root := range CwdWorkspaceRoots {
+		st, err := os.Stat(root)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		entries, _ := os.ReadDir(root)
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if entry.IsDir() {
+				names = append(names, entry.Name())
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			child := filepath.Join(root, name)
+			if strings.Contains(task, name) && isWritableDir(child) {
+				return take(child, fmt.Sprintf("任务关键词命中项目根 %s", root))
+			}
+		}
+	}
+	// ③ 会话专属目录（默认）；不可写 → ④ agent scratch 兜底
+	sessionDir := filepath.Join(e.cfg.WorkspaceDir, sessionID)
+	_ = os.MkdirAll(sessionDir, 0o755)
+	if isWritableDir(sessionDir) {
+		return take(sessionDir, "会话工作目录（默认）")
+	}
+	_ = os.MkdirAll(fallback, 0o755)
+	return take(fallback, "会话目录不可写，回退 agent scratch")
+}
+
+// prepareRunFiles 生成一次派发的运行产物：prompt/log 文件（meta 由调用方写）。
+func (e *Engine) prepareRunFiles(runID int64, prompt string, useStdin bool) (
+	promptPath, logPath, exitPath, metaPath string, err error) {
+	runsDir := e.cfg.TaskRunsDir
+	if err := os.MkdirAll(runsDir, 0o755); err != nil {
+		return "", "", "", "", err
+	}
+	base := filepath.Join(runsDir, fmt.Sprintf("%d", runID))
+	logPath = base + ".log"
+	exitPath = base + ".exit.json"
+	metaPath = base + ".meta.json"
+	if useStdin {
+		promptPath = base + ".prompt"
+		if err := os.WriteFile(promptPath, []byte(prompt), 0o644); err != nil {
+			return "", "", "", "", err
+		}
+	}
+	if err := os.WriteFile(logPath, []byte(""), 0o644); err != nil {
+		return "", "", "", "", err
+	}
+	return promptPath, logPath, exitPath, metaPath, nil
+}
+
+// submitDetached 以独立会话（setsid）拉起 hook-runner，返回 runner pid。
+func (e *Engine) submitDetached(runID int64, metaPath string) (int, error) {
+	pid, err := cliproc.StartDetached(e.selfExe, []string{"hook-runner", metaPath}, e.cfg.BaseDir)
+	if err != nil {
+		return 0, err
+	}
+	_ = e.database.SetRunPID(runID, int64(pid))
+	return pid, nil
+}
+
+// RunSummary run 提交后的摘要（对应 _start_cli_run 的 summary dict）。
+type RunSummary struct {
+	RunID         int64  `json:"run_id"`
+	Agent         string `json:"agent"`
+	Label         string `json:"label"`
+	Status        string `json:"status"`
+	ExitCode      *int64 `json:"exit_code"`
+	Error         string `json:"error"`
+	DurationMs    int64  `json:"duration_ms"`
+	Output        string `json:"output"`
+	Cwd           string `json:"cwd"`
+	Task          string `json:"task"`
+	CLISessionID  string `json:"cli_session_id"`
+	SessionReused bool   `json:"session_reused"`
+	Pid           *int   `json:"pid"`
+	LogPath       string `json:"log_path"`
+}
+
+// RunCLIAgent 独立会话提交一个 CLI agent 任务（提交即返回，不等待执行结果）。
+// status="running"（已 detached 拉起）或 "queued"（同 cli_session 有执行在跑且 policy=queue）。
+func (e *Engine) RunCLIAgent(agentName, task, sessionID string, messageID *int64,
+	workdirOverride, sessionKey, taskID, sessionPolicy string,
+	forceNewSession, allowFallback bool) (*RunSummary, error) {
+	unlock := e.lock()
+	defer unlock()
+	return e.startCLIRunLocked(agentName, task, sessionID, messageID,
+		workdirOverride, sessionKey, taskID, sessionPolicy, forceNewSession, allowFallback)
+}
+
+func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID *int64,
+	workdirOverride, sessionKey, taskID, sessionPolicy string,
+	forceNewSession, allowFallback bool) (*RunSummary, error) {
+	cfg := e.cfg
+	specs := cfg.AgentSpecs()
+	spec, ok := specs[agentName]
+	if !ok {
+		return nil, fmt.Errorf("未知 agent：%s", agentName)
+	}
+	if !cfg.AgentEnabled(agentName) {
+		return nil, fmt.Errorf("agent %s 已停用", agentName)
+	}
+	// 熔断/退避/停止期间拒绝发起：不换 agent 轮转、不无人值守重试
+	if blocked := breaker.BlockedReason(taskID); blocked != "" {
+		return nil, &breaker.CircuitOpenError{Reason: blocked}
+	}
+	// 额度预检（quota_guard）：codex 7 天窗口耗尽 → 拒绝派发
+	if allowed, reason := QuotaCheckDispatch(agentName); !allowed {
+		return nil, &breaker.CircuitOpenError{Reason: reason}
+	}
+	workdir := e.ResolveCwd(agentName, task, sessionID, workdirOverride)
+	_ = os.MkdirAll(workdir, 0o755)
+
+	resolved, err := agentsessions.ResolveSession(e.database, cfg, agentName, task,
+		taskID, workdir, sessionKey, forceNewSession)
+	if err != nil {
+		return nil, err
+	}
+	// 该 cli_session 近期快速失败（疑似 thread/session 锁死）→ 关闭旧 session，强制全新
+	if resolved.Reused && breaker.SessionSuspect(agentName, resolved.CLISessionID) {
+		logf("派发前自愈：cli_session=%s 近期快速失败，关闭并强制新建 session", resolved.CLISessionID)
+		agentsessions.MarkResumeFailed(e.database, resolved)
+		resolved, err = agentsessions.ResolveSession(e.database, cfg, agentName, task,
+			taskID, workdir, sessionKey, true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	reused := resolved.Reused
+	cliSessionID := resolved.CLISessionID
+	// 新建且 CLI 支持 --session-id：预生成固定 id，复用与落库都确定无疑
+	if !reused && resolved.CanResume && spec.Session != nil && len(spec.Session.ForceIDArgv) > 0 {
+		cliSessionID = agentsessions.GenerateCLISessionID()
+	}
+	argv := injectPermissionArgs(cfg, agentName, buildArgv(spec, workdir, cliSessionID, reused))
+	// session 行派发即落库（不只执行结束才写）：并发派发才能在此刻查到可复用 session
+	if cliSessionID != "" {
+		agentsessions.RecordUsage(e.database, resolved, cliSessionID, taskID, messageID)
+	}
+	prompt := ComposePrompt(task)
+	commandDisplay := strings.Join(argv, " ")
+	logf("agent=%s session_key=%.80s cli_session=%s reused=%v reason=%s policy=%s",
+		agentName, resolved.SessionKey, cliSessionID, reused, resolved.Reason, sessionPolicy)
+
+	// 没有 CLI session ID 时仍按调度会话排队。
+	queueKey := queueKeyOf(sessionID, cliSessionID)
+	active, err := e.database.GetQueueRuns(queueKey, "running", "stopping")
+	if err != nil {
+		return nil, err
+	}
+	queued := false
+	if sessionPolicy == "restart" {
+		if len(active) > 0 {
+			e.stopQueue(queueKey, "用户变更内容，已停止（新任务要求重做）", false)
+			if remaining, gerr := e.database.GetQueueRuns(queueKey, "running", "stopping"); gerr == nil && len(remaining) > 0 {
+				return nil, fmt.Errorf("旧 CLI 尚未确认退出，已拒绝提交重做任务")
+			}
+		}
+	} else {
+		existing, gerr := e.database.GetQueueRuns(queueKey, "queued")
+		if gerr != nil {
+			return nil, gerr
+		}
+		queued = len(active) > 0 || len(existing) > 0
+	}
+	if messageID == nil && taskID != "" {
+		if t, gerr := e.database.GetTask(taskID); gerr == nil && t.ID != "" && t.MessageID != nil {
+			messageID = t.MessageID
+		}
+	}
+
+	runID, err := e.database.InsertRun(sessionID, msgIDOrZero(messageID), agentName,
+		task, prompt, commandDisplay, workdir, strPtrOrNil(cliSessionID), reused,
+		map[bool]string{true: "queued", false: "running"}[queued], queueKey)
+	if err != nil {
+		return nil, err
+	}
+	promptPath, logPath, exitPath, metaPath, err := e.prepareRunFiles(runID, prompt, spec.StdinPrompt)
+	if err != nil {
+		return nil, err
+	}
+	_ = e.database.SetRunPaths(runID, logPath, exitPath)
+	// npm/包安装类任务的可写 prefix：避免全局装包落到系统默认目录触发 EACCES
+	npmPrefix := filepath.Join(e.cfg.WorkspaceDir, agentName, ".npm")
+	if err := os.MkdirAll(npmPrefix, 0o755); err != nil {
+		npmPrefix = workdir
+	}
+	meta := map[string]any{
+		"run_id":            runID,
+		"managed_processes": true,
+		"session_id":        sessionID,
+		"argv":              argv,
+		"cwd":               workdir,
+		"prompt_path":       nilIfEmpty(promptPath),
+		"log_path":          logPath,
+		"exit_path":         exitPath,
+		"timeout":           cfg.CLITimeoutSeconds,
+		"hook_url":          cfg.HookURL,
+		"retry_times":       cfg.HookRetryTimes,
+		"retry_interval":    cfg.HookRetryIntervalSec,
+		"payload": map[string]any{
+			"agent": agentName, "label": spec.Label, "task": task,
+			"cwd": workdir, "task_id": taskID,
+			"cli_session_id": cliSessionID, "session_reused": reused,
+			"allow_fallback": allowFallback,
+			// 派发时解析的 session_key 随 hook 带回：收尾时据此登记/轮换复用表
+			"session_key": resolved.SessionKey,
+		},
+		"env": map[string]any{"npm_config_prefix": npmPrefix},
+	}
+	if err := cliproc.WriteJSON(metaPath, meta); err != nil {
+		return nil, err
+	}
+
+	var pid *int
+	if !queued {
+		p, serr := e.submitDetached(runID, metaPath)
+		if serr != nil {
+			if row, gerr := e.database.GetRun(runID); gerr == nil && row != nil {
+				e.stopRun(row, "启动失败，已关闭运行入口")
+			}
+			return nil, serr
+		}
+		pid = &p
+	} else if len(active) == 0 {
+		e.promoteNextQueued(queueKey)
+		if row, gerr := e.database.GetRun(runID); gerr == nil && row != nil {
+			queued = row.Status == "queued"
+			if row.Pid != nil {
+				p := int(*row.Pid)
+				pid = &p
+			}
+		}
+	}
+	summary := &RunSummary{
+		RunID: runID, Agent: agentName, Label: spec.Label,
+		Status: map[bool]string{true: "queued", false: "running"}[queued],
+		Cwd:    workdir, Task: task,
+		CLISessionID: cliSessionID, SessionReused: reused,
+		Pid: pid, LogPath: logPath,
+	}
+	logf("run#%d 已提交（status=%s，pid=%v），调度员不轮询不监视，等待钩子返回（hook → %s）",
+		runID, summary.Status, pid, cfg.HookURL)
+	return summary, nil
+}
+
+func queueKeyOf(sessionID, cliSessionID string) string {
+	if cliSessionID != "" {
+		return "cli:" + cliSessionID
+	}
+	return "conversation:" + sessionID
+}
+
+func msgIDOrZero(id *int64) int64 {
+	if id == nil {
+		return 0
+	}
+	return *id
+}
+
+// promoteNextQueued 拉起同 session 排队中的下一个 run（FIFO；前置条件原子校验）。
+// 调用方需已持生命周期锁。
+func (e *Engine) promoteNextQueued(queueKey string) *int64 {
+	rows, err := e.database.GetQueueRuns(queueKey, "queued")
+	if err != nil {
+		return nil
+	}
+	for i := range rows {
+		row := &rows[i]
+		metaPath := e.metaPathOf(row)
+		meta := cliproc.ReadJSON(metaPath)
+		if len(meta) == 0 {
+			_, _ = e.database.FinishRun(row.ID, "failed", nil, strPtr("排队运行缺少启动信息"), 0, "")
+			continue
+		}
+		payload, _ := meta["payload"].(map[string]any)
+		taskID := ""
+		if payload != nil {
+			taskID, _ = payload["task_id"].(string)
+		}
+		if breaker.IsStopped(taskID) {
+			e.stopRun(row, "用户已停止")
+			continue
+		}
+		if !e.cfg.AgentEnabled(row.AgentName) {
+			_, _ = e.database.FinishRun(row.ID, "failed", nil,
+				strPtr("agent "+row.AgentName+" 已停用"), 0, "")
+			continue
+		}
+		cid := strOrEmpty(row.CLISessionID)
+		if cid != "" {
+			if closed, cerr := e.database.CLISessionIsClosed(row.AgentName, cid); cerr == nil && closed {
+				spec := e.cfg.AgentSpecs()[row.AgentName]
+				argv := injectPermissionArgs(e.cfg, row.AgentName,
+					buildArgv(spec, row.Cwd, "", false))
+				meta["argv"] = argv
+				if payload != nil {
+					payload["cli_session_id"] = nil
+					payload["session_reused"] = false
+				}
+				_ = cliproc.WriteJSON(metaPath, meta)
+				newQueue := queueKeyOf(row.SessionID, "")
+				_ = e.database.ResetQueuedCLISession(row.ID, newQueue, strings.Join(argv, " "))
+				if promoted := e.promoteNextQueued(newQueue); promoted != nil {
+					return promoted
+				}
+				continue
+			}
+		}
+		ok, cerr := e.database.ClaimQueuedRun(row.ID, queueKey)
+		if cerr != nil || !ok {
+			return nil
+		}
+		if managed, _ := meta["managed_processes"].(bool); !managed {
+			meta["managed_processes"] = true
+			_ = cliproc.WriteJSON(metaPath, meta)
+		}
+		pid, serr := e.submitDetached(row.ID, metaPath)
+		if serr != nil {
+			if r, gerr := e.database.GetRun(row.ID); gerr == nil && r != nil {
+				e.stopRun(r, fmt.Sprintf("排队启动失败：%v", serr))
+			}
+			return nil
+		}
+		logf("queue：run#%d 开始执行（%s，pid=%d）", row.ID, queueKey, pid)
+		id := row.ID
+		return &id
+	}
+	return nil
+}
+
+// ---------- 收尾：finalize（hook 事件 → 台账 → 拉起排队项 → session 复用表同步） ----------
+
+// resolveSessionForRun 收尾时重建派发时的 session 归属（登记/轮换 session 复用表用）。
+func (e *Engine) resolveSessionForRun(row *db.Run, payload map[string]any) *agentsessions.Resolved {
+	agent := row.AgentName
+	key := ""
+	if payload != nil {
+		key, _ = payload["session_key"].(string)
+	}
+	key = strings.TrimSpace(key)
+	if key != "" {
+		if sessRow, err := e.database.FindActiveSessionByKey(key); err == nil && sessRow != nil {
+			return &agentsessions.Resolved{
+				Agent: agent, SessionKey: sessRow.SessionKey,
+				Topic: sessRow.Topic, ProjectPath: sessRow.ProjectPath,
+				SessionRow: sessRow,
+			}
+		}
+		// 派发时 id 尚未生成（codex / opcnode 等 CLI 侧生成 id 的 agent），
+		// record_usage 被跳过 → 复用表还没有该行：用派发 key + 派发同款主题/路径补建
+		_, cleaned := agentsessions.ExtractSessionKey(row.Task)
+		return &agentsessions.Resolved{
+			Agent: agent, SessionKey: key,
+			Topic:       agentsessions.NormalizeTopic(cleaned),
+			ProjectPath: agentsessions.NormalizePath(row.Cwd),
+		}
+	}
+	resolved, err := agentsessions.ResolveSession(e.database, e.cfg, agent, row.Task,
+		"", row.Cwd, "", false)
+	if err != nil {
+		return nil
+	}
+	return resolved
+}
+
+// finalizeRun 收尾一个 run 台账；随后拉起同 session 排队中的下一个。需已持锁。
+func (e *Engine) finalizeRun(runID int64, status string, exitCode *int64,
+	errMsg *string, durationMs int64, output string, payload map[string]any) {
+	row, err := e.database.GetRun(runID)
+	if err != nil || row == nil || (row.Status != "running" && row.Status != "queued") {
+		return // 已被停止/对账收尾过，不覆盖
+	}
+	if permissionErrRe.MatchString(output) {
+		logf("⚠️ 检测到权限类报错 run_id=%d exit_code=%v；请检查任务输出与目录权限",
+			runID, exitCode)
+	}
+	ok, err := e.database.FinishRun(runID, status, exitCode, errMsg, durationMs, output)
+	if err != nil || !ok {
+		return
+	}
+	queueKey := db.RunQueueKey(row)
+	cliSessionID := strOrEmpty(row.CLISessionID)
+	parsed := agentsessions.ParseCLISessionID(output)
+	if cliSessionID == "" {
+		// session id 收尾：codex / opcnode（ACP）等 id 从输出解析（补写一次）
+		if parsed != "" {
+			_ = e.database.SetRunSession(runID, parsed, false)
+			cliSessionID = parsed
+			if resolved := e.resolveSessionForRun(row, payload); resolved != nil {
+				agentsessions.RecordUsage(e.database, resolved, parsed, "", nil)
+				logf("run#%d 解析出 session id 并登记复用表: %s", runID, parsed)
+			}
+		}
+	} else if parsed != "" && parsed != cliSessionID &&
+		agentsessions.LooksLikeResumeFailure(output) {
+		// ACP resume 失败已降级新建并完成任务：复用表轮换到新 session id
+		logf("run#%d session 轮换 %s → %s（resume 失败降级，任务已在降级 session 完成）",
+			runID, cliSessionID, parsed)
+		_ = e.database.SetRunSession(runID, parsed, false)
+		cliSessionID = parsed
+		if resolved := e.resolveSessionForRun(row, payload); resolved != nil {
+			agentsessions.RecordUsage(e.database, resolved, parsed, "", nil)
+		}
+	}
+	if row.SessionReused && status == "failed" && cliSessionID != "" &&
+		agentsessions.LooksLikeResumeFailure(output) {
+		_ = e.database.CloseCLISession(row.AgentName, cliSessionID)
+	}
+	e.promoteNextQueued(queueKey)
+}
+
+// diagnoseFastFailure 0 秒退出 / exit=None 时的失败诊断：log 尾部 + 启动参数。
+func (e *Engine) diagnoseFastFailure(row *db.Run, status string, exitCode *int64,
+	durationMs int64) string {
+	defer func() { _ = recover() }()
+	if !breaker.IsFastFailure(status, exitCode, durationMs) {
+		return ""
+	}
+	var parts []string
+	parts = append(parts, fmt.Sprintf("\n[启动失败诊断 status=%s exit=%v duration=%dms]",
+		status, exitCode, durationMs))
+	metaPath := e.metaPathOf(row)
+	if b, err := os.ReadFile(metaPath); err == nil {
+		var meta map[string]any
+		if json.Unmarshal(b, &meta) == nil {
+			if argvRaw, ok := meta["argv"].([]any); ok && len(argvRaw) > 0 {
+				var sa []string
+				for _, a := range argvRaw {
+					sa = append(sa, fmt.Sprintf("%v", a))
+				}
+				parts = append(parts, "启动命令: "+strings.Join(sa, " "))
+			}
+			if payload, ok := meta["payload"].(map[string]any); ok {
+				if sess, _ := payload["cli_session_id"].(string); sess != "" {
+					reused, _ := payload["session_reused"].(bool)
+					parts = append(parts, fmt.Sprintf("cli_session_id=%s session_reused=%v",
+						sess, reused))
+				}
+			}
+		}
+	} else {
+		parts = append(parts, "meta.json 不存在（run 文件已被清理？）")
+	}
+	tail := ""
+	if row.LogPath != nil && *row.LogPath != "" {
+		if b, err := os.ReadFile(*row.LogPath); err == nil {
+			s := string(b)
+			r := []rune(s)
+			if len(r) > 4000 {
+				r = r[len(r)-4000:]
+			}
+			tail = string(r)
+		} else {
+			tail = fmt.Sprintf("（日志读取失败: %v）", err)
+		}
+	} else {
+		tail = fmt.Sprintf("（日志文件不存在: %s——CLI 可能在写日志前就已退出）", strOrEmpty(row.LogPath))
+	}
+	tail = strings.TrimSpace(tail)
+	if tail == "" {
+		tail = "（日志为空——进程未产出任何输出即退出）"
+	}
+	parts = append(parts, "stderr/stdout 尾部:\n"+tail)
+	logf("run#%d 快速失败，已写入诊断（%d 字节日志尾部）", row.ID, len(tail))
+	return strings.Join(parts, "\n") + "\n"
+}
+
+// FinalizeRunFromEvent 完成 hook 事件的落账处理：更新 agent_runs + 拉起排队中的下一个。
+// payload 即 hook-runner 推送的 agent_completed 事件载荷。best-effort。
+func (e *Engine) FinalizeRunFromEvent(payload map[string]any) map[string]any {
+	runIDF, ok := payload["run_id"].(float64)
+	if !ok {
+		return nil
+	}
+	runID := int64(runIDF)
+	row, err := e.database.GetRun(runID)
+	if err != nil || row == nil {
+		return nil
+	}
+	taskID, _ := payload["task_id"].(string)
+	status, _ := payload["status"].(string)
+	if status == "" {
+		status = "failed"
+	}
+	output, _ := payload["output"].(string)
+	var durationMs int64
+	if v, ok := payload["duration_ms"].(float64); ok {
+		durationMs = int64(v)
+	}
+
+	// stop 标记按 run 持久化，任务 ID 缺失或服务重启也能挡住迟到回调。
+	unlock := e.lock()
+	defer unlock()
+	if row.Status == "stopping" || row.Status == "terminated" || row.Status == "canceled" ||
+		fileExists(cliproc.Artifact(e.metaPathOf(row), "stop.json")) ||
+		breaker.IsStopped(taskID) {
+		return map[string]any{"run_id": runID, "status": row.Status, "stopped": true}
+	}
+	// 仅对尚未收账的 run 生效：重复 hook 不重复诊断、不重复累计熔断计数
+	if row.Status != "running" && row.Status != "queued" {
+		return map[string]any{"run_id": runID, "status": row.Status, "already_finalized": true}
+	}
+	var exitCode *int64
+	if v, ok := payload["exit_code"].(float64); ok {
+		c := int64(v)
+		exitCode = &c
+	}
+	diag := e.diagnoseFastFailure(row, status, exitCode, durationMs)
+
+	var errMsg *string
+	if s, ok := payload["error"].(string); ok && s != "" {
+		errMsg = &s
+	}
+	e.finalizeRun(runID, status, exitCode, errMsg, durationMs, output+diag, payload)
+
+	// 熔断计数：快速失败累计到阈值 → 退避期内拒绝自动改派
+	breaker.NoteRunFinished(taskID, status, exitCode, durationMs,
+		row.AgentName, strOrEmpty(row.CLISessionID))
+
+	// 额度兜底记录（quota_guard）：输出命中 usage limit → 记失败与恢复时间
+	QuotaRecordUsageLimitFailure(row.AgentName, output)
+
+	// resume 降级：CLI 不支持 resume / session 失效 → 关闭旧 session，新建重跑一次
+	// （熔断/退避/停止期间不自动重跑，避免无限降级循环）
+	allowFallback := true
+	if v, ok := payload["allow_fallback"].(bool); ok {
+		allowFallback = v
+	}
+	fallbackSessionKey := ""
+	if sk, _ := payload["session_key"].(string); sk != "" {
+		if idx := strings.Index(sk, "|named|"); idx >= 0 {
+			fallbackSessionKey = sk[idx+len("|named|"):]
+		}
+	}
+	if row.SessionReused && status == "failed" && strOrEmpty(row.CLISessionID) != "" &&
+		agentsessions.LooksLikeResumeFailure(output) && allowFallback &&
+		breaker.BlockedReason(taskID) == "" {
+		logf("resume 疑似不被支持（agent=%s），降级新建重跑 run#%d", row.AgentName, runID)
+		go func() {
+			msgID := row.MessageID
+			if msgID == 0 {
+				msgID = 0
+			}
+			var msgPtr *int64
+			if msgID > 0 {
+				msgPtr = &msgID
+			}
+			if _, rerr := e.RunCLIAgent(row.AgentName, row.Task, row.SessionID,
+				msgPtr, row.Cwd, fallbackSessionKey,
+				taskID, "queue", true, false); rerr != nil {
+				logf("resume 降级重跑失败 run#%d: %v", runID, rerr)
+			}
+		}()
+	}
+	return map[string]any{"run_id": runID, "status": status}
+}
+
+// CancelPendingDispatches 取消尚未完成提交的后台派发（用户停止时）。
+// Go 版派发是锁内同步短事务（落库与 spawn 原子完成），取消语义由
+// stopSessionTasks 覆盖排队项与在跑执行；保留空实现以对齐接口。
+func (e *Engine) CancelPendingDispatches(sessionID, taskID string) {}
+
+// CheckQuotaDispatch 额度预检（quota_guard 接入点）。
+func (e *Engine) CheckQuotaDispatch(agent string) (bool, string) {
+	return QuotaCheckDispatch(agent)
+}
+
+// ScheduleCLIAgent 后台提交式派发：立即返回，CLI 以独立会话 detached 执行。
+// 完成回报由 hook（task_hook_runner → POST /api/events）推送；派发体系自身异常
+// （未跑起 CLI）仍投递失败事件。
+func (e *Engine) ScheduleCLIAgent(agentName, task, sessionID string, messageID *int64,
+	taskID, cwd, sessionKey, sessionPolicy string) (map[string]any, error) {
+	if _, ok := e.cfg.AgentSpecs()[agentName]; !ok {
+		return nil, fmt.Errorf("未知 agent：%s", agentName)
+	}
+	if !e.cfg.AgentEnabled(agentName) {
+		return nil, fmt.Errorf("agent %s 已停用", agentName)
+	}
+	workdirOverride := ""
+	if cwd != "" {
+		if abs, err := filepath.Abs(cwd); err == nil {
+			workdirOverride = abs
+		} else {
+			workdirOverride = cwd
+		}
+	}
+	go func() {
+		summary, err := e.RunCLIAgent(agentName, task, sessionID, messageID,
+			workdirOverride, sessionKey, taskID, sessionPolicy, false, true)
+		if err != nil {
+			// 派发体系自身异常（未跑起 CLI / 系统级失败）：hook 不会推送，
+			// 必须投递失败事件，避免任务无声消失
+			logf("后台派发异常 agent=%s: %v", agentName, err)
+			e.emitTaskCompleted(map[string]any{
+				"agent": agentName, "label": agentName, "status": "failed",
+				"exit_code": nil, "error": err.Error(),
+				"duration_ms": 0, "output": "", "cwd": workdirOverride,
+				"task": task, "run_id": nil,
+			}, taskID, sessionID)
+			return
+		}
+		logf("run#%d 已提交，等待钩子返回；调度员不等待、不轮询，完成汇报由 hook 推送",
+			summary.RunID)
+	}()
+	return map[string]any{"submitted": true, "agent": agentName, "task": task}, nil
+}
+
+// emitTaskCompleted CLI agent 执行完成钩子 → 投递任务完成事件（对应 events.emit_task_completed）。
+func (e *Engine) emitTaskCompleted(summary map[string]any, taskID, sessionID string) {
+	if sessionID == "" {
+		sessionID = e.cfg.SharedSessionID
+	}
+	output, _ := summary["output"].(string)
+	r := []rune(output)
+	if len(r) > 3000 {
+		output = string(r[len(r)-3000:])
+	}
+	payload := map[string]any{
+		"task_id":     taskID,
+		"agent":       summary["agent"],
+		"label":       summary["label"],
+		"status":      summary["status"],
+		"exit_code":   summary["exit_code"],
+		"duration_ms": summary["duration_ms"],
+		"task":        summary["task"],
+		"output_tail": output,
+		"cwd":         summary["cwd"],
+		"run_id":      summary["run_id"],
+	}
+	_ = e.bus.Emit(events.Event{
+		Type:      events.TypeTaskCompleted,
+		SessionID: sessionID,
+		Name:      "agent_completed",
+		Channel:   "agent_hook",
+		Source:    "task_hook_runner",
+		Content:   fmt.Sprintf("%v 任务结束：status=%v", summary["label"], summary["status"]),
+		Payload:   payload,
+	})
+}
+
+// ---------- 钩子/文件信号兜底对账（不轮询、不探活进程） ----------
+
+// heartbeatAge 心跳文件距今秒数；文件不存在返回 -1。
+func heartbeatAge(metaPath string) float64 {
+	st, err := os.Stat(cliproc.Artifact(metaPath, "heartbeat"))
+	if err != nil {
+		return -1
+	}
+	return time.Since(st.ModTime()).Seconds()
+}
+
+// hookRetryWindow runner 投递完成事件的重试窗口上界（秒）。
+func (e *Engine) hookRetryWindow() float64 {
+	times := float64(e.cfg.HookRetryTimes)
+	if times < 0 {
+		times = 0
+	}
+	return times * (10.0 + maxFloat(0, e.cfg.HookRetryIntervalSec))
+}
+
+func maxFloat(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// hookDeliverySettled 文件信号：该 run 的钩子投递阶段是否已结束。
+func (e *Engine) hookDeliverySettled(row *db.Run, metaPath string) bool {
+	if fileExists(cliproc.Artifact(metaPath, "hook.json")) {
+		return true
+	}
+	stale := heartbeatAge(metaPath)
+	if stale >= 0 {
+		return stale > HeartbeatStaleSeconds
+	}
+	if row.ExitPath == nil || *row.ExitPath == "" {
+		return true
+	}
+	st, err := os.Stat(*row.ExitPath)
+	if err != nil {
+		return true // 标记内容已读到而元数据读不到：直接按收尾处理
+	}
+	return time.Since(st.ModTime()).Seconds() > e.hookRetryWindow()+OrphanExtraSeconds
+}
+
+// hookOrphanReason 无完成标记时，判断钩子是否已不可能回来（纯文件/时间信号）。
+func (e *Engine) hookOrphanReason(row *db.Run, metaPath string) string {
+	stale := heartbeatAge(metaPath)
+	if stale >= 0 {
+		if stale > HeartbeatStaleSeconds {
+			return fmt.Sprintf("runner 心跳失联 %ds（阈值 %ds）",
+				int(stale), int(HeartbeatStaleSeconds))
+		}
+		return ""
+	}
+	hasPids := fileExists(cliproc.Artifact(metaPath, "pids.json"))
+	if (row.Pid == nil || *row.Pid == 0) && !hasPids {
+		return "派发未完成（无 runner pid / pids.json / 心跳文件）"
+	}
+	st, err := os.Stat(metaPath)
+	if err != nil {
+		return "" // 连派发参数文件都没有：信号不足，宁可不动作（人工排查）
+	}
+	bound := maxFloat(float64(e.cfg.CLITimeoutSeconds)+e.hookRetryWindow()+OrphanExtraSeconds,
+		OrphanExtraSeconds)
+	age := time.Since(st.ModTime()).Seconds()
+	if age > bound {
+		return fmt.Sprintf("超过 runner 超时上界 %ds 仍无完成标记（已 %ds）", int(bound), int(age))
+	}
+	return ""
+}
+
+// ReconcileStaleRuns 钩子/文件信号驱动的补偿对账（调度员不轮询、不探活任何进程）。
+func (e *Engine) ReconcileStaleRuns() map[string][]int64 {
+	unlock := e.lock()
+	defer unlock()
+	interrupted, finalized, promoted := []int64{}, []int64{}, []int64{}
+	rows, err := e.database.GetRunsByStatus("running", "stopping")
+	if err == nil {
+		for i := range rows {
+			row := &rows[i]
+			runID := row.ID
+			metaPath := e.metaPathOf(row)
+			stopInfo := cliproc.ReadJSON(cliproc.Artifact(metaPath, "stop.json"))
+			reason := ""
+			if s, ok := stopInfo["reason"].(string); ok {
+				reason = s
+			}
+			if row.Status == "stopping" || len(stopInfo) > 0 {
+				if reason == "" {
+					reason = strOrEmpty(row.Error)
+				}
+				if reason == "" {
+					reason = "用户停止"
+				}
+				if e.stopRun(row, reason) {
+					finalized = append(finalized, runID)
+				}
+				continue
+			}
+			var exitInfo map[string]any
+			if row.ExitPath != nil && *row.ExitPath != "" {
+				exitInfo = cliproc.ReadJSON(*row.ExitPath)
+			}
+			if len(exitInfo) > 0 {
+				// 钩子投递已结束（不会再有事件）：按完成标记文件收尾
+				if e.hookDeliverySettled(row, metaPath) {
+					output := ""
+					if row.LogPath != nil && *row.LogPath != "" {
+						if b, rerr := os.ReadFile(*row.LogPath); rerr == nil {
+							output = truncate(strings.TrimSpace(string(b)), e.cfg.OutputLimitChars)
+						}
+					}
+					st, _ := exitInfo["status"].(string)
+					if st == "" {
+						st = "failed"
+					}
+					var ec *int64
+					if v, ok := exitInfo["exit_code"].(float64); ok {
+						c := int64(v)
+						ec = &c
+					}
+					var em *string
+					if s, ok := exitInfo["error"].(string); ok && s != "" {
+						em = &s
+					}
+					var dms int64
+					if v, ok := exitInfo["duration_ms"].(float64); ok {
+						dms = int64(v)
+					}
+					e.finalizeRun(runID, st, ec, em, dms, output, nil)
+					finalized = append(finalized, runID)
+					logf("对账：run#%d 钩子事件未送达，按完成标记文件收尾（status=%s）", runID, st)
+				}
+				continue // 投递仍在途（心跳新鲜且无结束标记）：等钩子事件，不动
+			}
+			orphanReason := e.hookOrphanReason(row, metaPath)
+			if orphanReason == "" {
+				continue // 心跳新鲜 / 信号不足：钩子在途，不动，继续等
+			}
+			if (row.Pid == nil || *row.Pid == 0) &&
+				!fileExists(cliproc.Artifact(metaPath, "pids.json")) {
+				// 派发者可能在写入 runner PID 前退出。封住迟到的 runner 启动入口。
+				_ = cliproc.WriteJSON(cliproc.Artifact(metaPath, "stop.json"),
+					map[string]any{"run_id": runID, "reason": "派发未完成",
+						"boot_id": cliproc.BootID, "identities": []any{}})
+			}
+			errMsg := "钩子已不可能回来：" + orphanReason
+			if ok, _ := e.database.FinishRun(runID, "interrupted", nil, &errMsg, 0, ""); ok {
+				interrupted = append(interrupted, runID)
+				logf("对账：run#%d 钩子失联（%s），已标记 interrupted", runID, orphanReason)
+			}
+		}
+	}
+	queuedRows, qerr := e.database.GetRunsByStatus("queued")
+	if qerr == nil {
+		seen := map[string]bool{}
+		var queueKeys []string
+		for i := range queuedRows {
+			qk := db.RunQueueKey(&queuedRows[i])
+			if !seen[qk] {
+				seen[qk] = true
+				queueKeys = append(queueKeys, qk)
+			}
+		}
+		for _, qk := range queueKeys {
+			if runID := e.promoteNextQueued(qk); runID != nil {
+				promoted = append(promoted, *runID)
+			}
+		}
+	}
+	return map[string][]int64{"interrupted": interrupted, "finalized": finalized, "promoted": promoted}
+}
+
+// ReconcileRunsPeriodically 补偿扫描循环（每 45s，文件信号驱动，非进程监督）。
+func (e *Engine) ReconcileRunsPeriodically(done <-chan struct{}) {
+	ticker := time.NewTicker(45 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						logf("运行期对账失败: %v", r)
+					}
+				}()
+				report := e.ReconcileStaleRuns()
+				if len(report["interrupted"])+len(report["finalized"])+len(report["promoted"]) > 0 {
+					logf("运行期对账完成: interrupted=%v finalized=%v promoted=%v",
+						report["interrupted"], report["finalized"], report["promoted"])
+				}
+			}()
+		}
+	}
+}

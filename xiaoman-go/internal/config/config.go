@@ -1,0 +1,569 @@
+// Package config 小满 Go 版配置：加载 .env（与 Python 版共用同一份），环境变量同名对齐 app/config.py。
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/joho/godotenv"
+)
+
+// AgentSpec 单个 CLI agent 的命令模板（对应 config.AGENT_SPECS 条目）。
+type AgentSpec struct {
+	Label       string
+	Argv        []string
+	StdinPrompt bool
+	Description string
+	Session     *AgentSessionSpec
+}
+
+// AgentSessionSpec session 复用参数模板（resume_argv / force_id_argv）。
+type AgentSessionSpec struct {
+	ForceIDArgv []string
+	ResumeArgv  []string
+}
+
+// Config 运行配置（字段语义与 app/config.py 一一对应）。
+type Config struct {
+	SharedSessionID string
+	Host            string
+	Port            int
+
+	BaseDir         string
+	DataDir         string
+	DBPath          string
+	WorkspaceDir    string
+	MemoryPath      string
+	AgentsMdPath    string
+	CustomSkillsDir string
+	SettingsPath    string
+	StaticDir       string
+
+	UploadDir         string
+	MediaDir          string
+	OutboxDir         string
+	MaxUploadMB       float64
+	UploadAllowedExts map[string]struct{}
+
+	TaskRunsDir          string
+	HookURL              string
+	HookRetryTimes       int
+	HookRetryIntervalSec float64
+
+	LLMProvider    string
+	LLMAPIKey      string
+	LLMBaseURL     string
+	LLMModel       string
+	LLMTemperature *float32
+
+	HistoryAutoContextEnabled     bool
+	HistoryAutoContextMaxMessages int
+	HistoryInjectionEnabled       bool
+	HistoryInjectionMaxMessages   int
+
+	ContextMessageLimit       int
+	CLITimeoutSeconds         int
+	OutputLimitChars          int
+	LLMResultLimitChars       int
+	ReplyOutputTailChars      int
+	TaskWorkers               int
+	TaskMaxAttempts           int
+	TaskRetryBackoffSecs      float64
+	ExternalEventAgentMode    bool
+	ExternalEventSummaryChars int
+	AgentHubCallbackURL       string
+
+	// 熔断器（cli_breaker）
+	CLIFastFailThreshold       int
+	CLIFastFailMS              int
+	CLIBreakerBackoffSeconds   float64
+	CLISessionHealCooldownSecs float64
+
+	// CLI session 复用（agent_sessions）
+	SessionReuseEnabled bool
+	CLISessionReuseDays float64
+
+	// 权限放行参数（CLI_PERMISSION_ARGS，CLI_PERMISSION_ARGS_JSON 可覆盖）
+	CLIPermissionArgs map[string][]string
+
+	// mock agent（MOCK_AGENT=1 启用）
+	MockAgentEnabled bool
+
+	// agent 启停（settings.json 可覆盖；默认除 claude 外全部启用）
+	AgentEnabledOverride map[string]bool
+
+	// agent 摸底
+	AgentProfileSurveyHours float64
+
+	// 视觉模型（vision）
+	VisionBaseURL            string
+	VisionAPIKey             string
+	VisionModel              string
+	VisionMaxImageMB         float64
+	VisionTimeoutSeconds     float64
+	VisionEnabled            bool
+	ChatVisionEnabled        bool
+	ChatVisionMaxImages      int
+	ChatVisionMaxImageMB     float64
+	ChatVisionTimeoutSeconds float64
+
+	// 用量快照与额度守护
+	QuotaRetentionDays           float64
+	QuotaCleanupIntervalHours    float64
+	QuotaCleanupVacuum           bool
+	CodexWeeklyBlockRemainingPct float64
+
+	// 邮件事件源（预留，与 Python 版一致：未实现轮询，仅占位）
+	EventEmailIMAPHost string
+	EventEmailUser     string
+	EventEmailPass     string
+
+	// 钉钉通道
+	DingtalkEnabled        bool
+	DingtalkAppKey         string
+	DingtalkAppSecret      string
+	DingtalkRobotCode      string
+	DingtalkAPIBase        string
+	DingtalkOAPIBase       string
+	DingtalkCallbackToken  string
+	DingtalkCallbackAESKey string
+	DingtalkAllowedSenders []string
+	DingtalkAtSender       bool
+
+	// 微信通道
+	WechatCallbackToken   string
+	DingtalkPollInterval  float64
+	DingtalkReplyTitle    string
+	DingtalkQuoteReply    bool
+	DingtalkQuoteMaxChars int
+	DingtalkTitleMaxChars int
+
+	// 微信通道
+	WechatEnabled               bool
+	WechatTransport             string
+	WechatWebhookURL            string
+	WechatMediaDir              string
+	WechatPollInterval          float64
+	WechatILinkBaseURL          string
+	WechatILinkCDNBaseURL       string
+	WechatILinkAppID            string
+	WechatILinkAppVersion       string
+	WechatILinkBotType          string
+	WechatILinkBotAgent         string
+	WechatILinkStateDir         string
+	WechatILinkLongPollMS       int
+	WechatILinkAPITimeoutMS     int
+	WechatILinkQRTimeoutMS      int
+	WechatILinkLoginTTLS        int
+	WechatILinkStalePauseS      int
+	WechatSendBackoffScheduleS  []int
+	WechatImmediateReplyOnly    bool
+	WechatReplyMaxAgeS          int
+	WechatBacklogMergeThreshold int
+
+	StopCommands map[string]struct{}
+}
+
+func getenv(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func getenvInt(key string, def int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func getenvFloat(key string, def float64) float64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	}
+	return def
+}
+
+func getenvBool(key string, def bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if v == "" {
+		return def
+	}
+	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+func getenvBoolLoose(key string, def bool) bool {
+	// 与 Python 版 VisionEnabled 语义一致：显式 0/false/no/off 才关闭；留空按默认开启
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if v == "" {
+		return def
+	}
+	return !(v == "0" || v == "false" || v == "no" || v == "off")
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func extSet(s string) map[string]struct{} {
+	set := map[string]struct{}{}
+	for _, e := range strings.Split(s, ",") {
+		if e = strings.ToLower(strings.TrimSpace(e)); e != "" {
+			e = strings.TrimPrefix(e, ".")
+			set[e] = struct{}{}
+		}
+	}
+	return set
+}
+
+// Load 读取 .env（可被 AGENT_HUB_ENV_FILE 覆盖路径）+ 环境变量，构造配置。
+// 加载失败不致命：与 Python 版一致，环境变量本身已够用。
+func Load() *Config {
+	envFile := getenv("AGENT_HUB_ENV_FILE", ".env")
+	if _, err := os.Stat(envFile); err == nil {
+		_ = godotenv.Load(envFile)
+	}
+
+	dataDir := getenv("AGENT_HUB_DATA_DIR", "data")
+	baseDir, _ := os.Getwd()
+
+	cfg := &Config{
+		SharedSessionID: "default",
+		Host:            getenv("AGENT_HUB_HOST", "192.168.27.4"),
+		Port:            getenvInt("AGENT_HUB_PORT", 8058),
+
+		BaseDir:         baseDir,
+		DataDir:         dataDir,
+		DBPath:          getenv("AGENT_HUB_DB", dataDir+"/agent_hub.sqlite3"),
+		WorkspaceDir:    getenv("AGENT_HUB_WORKSPACE", "agent_workspace"),
+		MemoryPath:      getenv("AGENT_HUB_MEMORY", dataDir+"/memory.md"),
+		AgentsMdPath:    getenv("AGENT_HUB_AGENTS_MD", dataDir+"/AGENTS.md"),
+		CustomSkillsDir: getenv("AGENT_HUB_CUSTOM_SKILLS", dataDir+"/skills"),
+		SettingsPath:    getenv("AGENT_HUB_SETTINGS", dataDir+"/settings.json"),
+		StaticDir:       getenv("AGENT_HUB_STATIC_DIR", "static"),
+
+		UploadDir:         getenv("AGENT_HUB_UPLOAD_DIR", dataDir+"/uploads"),
+		MediaDir:          getenv("AGENT_HUB_MEDIA_DIR", dataDir+"/media"),
+		OutboxDir:         getenv("AGENT_HUB_OUTBOX_DIR", dataDir+"/outbox"),
+		MaxUploadMB:       getenvFloat("AGENT_HUB_MAX_UPLOAD_MB", 20),
+		UploadAllowedExts: extSet(getenv("AGENT_HUB_UPLOAD_EXTS", "")),
+
+		TaskRunsDir:          getenv("AGENT_HUB_TASK_RUNS_DIR", dataDir+"/task_runs"),
+		HookURL:              getenv("AGENT_HUB_HOOK_URL", fmt.Sprintf("http://127.0.0.1:%d/api/events", getenvInt("AGENT_HUB_PORT", 8058))),
+		HookRetryTimes:       getenvInt("AGENT_HUB_HOOK_RETRY_TIMES", 6),
+		HookRetryIntervalSec: getenvFloat("AGENT_HUB_HOOK_RETRY_INTERVAL", 3),
+
+		LLMProvider: getenv("LLM_PROVIDER", "openai_compatible"),
+		LLMAPIKey:   os.Getenv("LLM_API_KEY"),
+		LLMBaseURL:  os.Getenv("LLM_BASE_URL"),
+		LLMModel:    os.Getenv("LLM_MODEL"),
+
+		HistoryAutoContextEnabled:     getenvBool("HISTORY_AUTO_CONTEXT_ENABLED", true),
+		HistoryAutoContextMaxMessages: getenvInt("HISTORY_AUTO_CONTEXT_MAX_MESSAGES", 30),
+		HistoryInjectionEnabled:       getenvBool("HISTORY_INJECTION_ENABLED", true),
+		HistoryInjectionMaxMessages:   getenvInt("HISTORY_INJECTION_MAX_MESSAGES", 30),
+
+		ContextMessageLimit:       getenvInt("CONTEXT_MESSAGE_LIMIT", 12),
+		CLITimeoutSeconds:         getenvInt("CLI_TIMEOUT_SECONDS", 600),
+		OutputLimitChars:          getenvInt("OUTPUT_LIMIT_CHARS", 200000),
+		LLMResultLimitChars:       getenvInt("LLM_RESULT_LIMIT_CHARS", 8000),
+		ReplyOutputTailChars:      getenvInt("REPLY_OUTPUT_TAIL_CHARS", 2500),
+		TaskWorkers:               getenvInt("TASK_WORKERS", 2),
+		TaskMaxAttempts:           getenvInt("TASK_MAX_ATTEMPTS", 3),
+		TaskRetryBackoffSecs:      getenvFloat("TASK_RETRY_BACKOFF_SECONDS", 3),
+		ExternalEventAgentMode:    getenvBool("EXTERNAL_EVENT_AGENT_HANDLED", true),
+		ExternalEventSummaryChars: getenvInt("EXTERNAL_EVENT_SUMMARY_CHARS", 200),
+		AgentHubCallbackURL:       os.Getenv("AGENT_HUB_CALLBACK_URL"),
+
+		CLIFastFailThreshold:       getenvInt("CLI_FAST_FAIL_THRESHOLD", 2),
+		CLIFastFailMS:              getenvInt("CLI_FAST_FAIL_MS", 3000),
+		CLIBreakerBackoffSeconds:   getenvFloat("CLI_BREAKER_BACKOFF_SECONDS", 30),
+		CLISessionHealCooldownSecs: getenvFloat("CLI_SESSION_HEAL_COOLDOWN_SECONDS", 600),
+
+		SessionReuseEnabled: getenvBool("AGENT_HUB_SESSION_RESUME", true),
+		CLISessionReuseDays: getenvFloat("AGENT_HUB_SESSION_REUSE_DAYS", 7),
+
+		CLIPermissionArgs: map[string][]string{
+			"codex":     {"--dangerously-bypass-approvals-and-sandbox"},
+			"claude":    {"--dangerously-skip-permissions"},
+			"codebuddy": {"-y", "--permission-mode", "bypassPermissions"},
+		},
+
+		MockAgentEnabled:     getenvBoolLoose("MOCK_AGENT", false),
+		AgentEnabledOverride: map[string]bool{},
+
+		AgentProfileSurveyHours: getenvFloat("AGENT_PROFILE_SURVEY_HOURS", 24),
+
+		VisionBaseURL:            strings.TrimSpace(os.Getenv("VISION_BASE_URL")),
+		VisionAPIKey:             strings.TrimSpace(os.Getenv("VISION_API_KEY")),
+		VisionModel:              strings.TrimSpace(os.Getenv("VISION_MODEL")),
+		VisionMaxImageMB:         getenvFloat("VISION_MAX_IMAGE_MB", 20),
+		VisionTimeoutSeconds:     getenvFloat("VISION_TIMEOUT_SECONDS", 60),
+		VisionEnabled:            getenvBoolLoose("AGENT_HUB_VISION", true),
+		ChatVisionEnabled:        getenvBool("CHAT_VISION_ENABLED", true),
+		ChatVisionMaxImages:      getenvInt("CHAT_VISION_MAX_IMAGES", 4),
+		ChatVisionMaxImageMB:     getenvFloat("CHAT_VISION_MAX_IMAGE_MB", getenvFloat("VISION_MAX_IMAGE_MB", 20)),
+		ChatVisionTimeoutSeconds: getenvFloat("CHAT_VISION_TIMEOUT_SECONDS", getenvFloat("VISION_TIMEOUT_SECONDS", 60)),
+
+		QuotaRetentionDays:           getenvFloat("QUOTA_RETENTION_DAYS", 7),
+		QuotaCleanupIntervalHours:    getenvFloat("QUOTA_CLEANUP_INTERVAL_HOURS", 6),
+		QuotaCleanupVacuum:           getenvBool("QUOTA_CLEANUP_VACUUM", false),
+		CodexWeeklyBlockRemainingPct: getenvFloat("CODEX_WEEKLY_BLOCK_REMAINING_PCT", 5),
+
+		EventEmailIMAPHost: os.Getenv("EVENT_EMAIL_IMAP_HOST"),
+		EventEmailUser:     os.Getenv("EVENT_EMAIL_USER"),
+		EventEmailPass:     os.Getenv("EVENT_EMAIL_PASS"),
+
+		DingtalkEnabled:        getenvBool("DINGTALK_ENABLED", true),
+		DingtalkAppKey:         os.Getenv("DINGTALK_APP_KEY"),
+		DingtalkAppSecret:      os.Getenv("DINGTALK_APP_SECRET"),
+		DingtalkRobotCode:      os.Getenv("DINGTALK_ROBOT_CODE"),
+		DingtalkAPIBase:        getenv("DINGTALK_API_BASE", "https://api.dingtalk.com"),
+		DingtalkOAPIBase:       getenv("DINGTALK_OAPI_BASE", "https://oapi.dingtalk.com"),
+		DingtalkCallbackToken:  os.Getenv("DINGTALK_CALLBACK_TOKEN"),
+		DingtalkCallbackAESKey: os.Getenv("DINGTALK_CALLBACK_AES_KEY"),
+		DingtalkAllowedSenders: splitCSV(os.Getenv("DINGTALK_ALLOWED_SENDERS")),
+		DingtalkAtSender:       getenvBool("DINGTALK_AT_SENDER", false),
+		WechatCallbackToken:    os.Getenv("WECHAT_CALLBACK_TOKEN"),
+		DingtalkPollInterval:   getenvFloat("DINGTALK_POLL_INTERVAL", 1.0),
+		DingtalkReplyTitle:     getenv("DINGTALK_REPLY_TITLE", "小满消息"),
+		DingtalkQuoteReply:     getenvBool("DINGTALK_QUOTE_REPLY", true),
+		DingtalkQuoteMaxChars:  getenvInt("DINGTALK_QUOTE_MAX_CHARS", 60),
+		DingtalkTitleMaxChars:  getenvInt("DINGTALK_TITLE_MAX_CHARS", 30),
+
+		WechatEnabled:               getenvBool("WECHAT_ENABLED", true),
+		WechatTransport:             strings.ToLower(strings.TrimSpace(getenv("WECHAT_TRANSPORT", "ilink"))),
+		WechatWebhookURL:            os.Getenv("WECHAT_WEBHOOK_URL"),
+		WechatMediaDir:              getenv("AGENT_HUB_WECHAT_MEDIA_DIR", dataDir+"/media/wechat"),
+		WechatPollInterval:          getenvFloat("WECHAT_POLL_INTERVAL", 1.0),
+		WechatILinkBaseURL:          getenv("WECHAT_ILINK_BASE_URL", "https://ilinkai.weixin.qq.com"),
+		WechatILinkCDNBaseURL:       getenv("WECHAT_ILINK_CDN_BASE_URL", "https://novac2c.cdn.weixin.qq.com/c2c"),
+		WechatILinkAppID:            getenv("WECHAT_ILINK_APP_ID", "bot"),
+		WechatILinkAppVersion:       getenv("WECHAT_ILINK_APP_VERSION", "2.4.10"),
+		WechatILinkBotType:          getenv("WECHAT_ILINK_BOT_TYPE", "3"),
+		WechatILinkBotAgent:         getenv("WECHAT_ILINK_BOT_AGENT", "OpenClaw"),
+		WechatILinkStateDir:         getenv("AGENT_HUB_WECHAT_ILINK_STATE_DIR", dataDir+"/wechat"),
+		WechatILinkLongPollMS:       getenvInt("WECHAT_ILINK_LONG_POLL_MS", 35000),
+		WechatILinkAPITimeoutMS:     getenvInt("WECHAT_ILINK_API_TIMEOUT_MS", 15000),
+		WechatILinkQRTimeoutMS:      getenvInt("WECHAT_ILINK_QR_TIMEOUT_MS", 35000),
+		WechatILinkLoginTTLS:        getenvInt("WECHAT_ILINK_LOGIN_TTL_S", 480),
+		WechatILinkStalePauseS:      getenvInt("WECHAT_ILINK_STALE_PAUSE_S", 3600),
+		WechatImmediateReplyOnly:    getenvBool("WECHAT_IMMEDIATE_REPLY_ONLY", true),
+		WechatReplyMaxAgeS:          getenvInt("WECHAT_REPLY_MAX_AGE_S", 1800),
+		WechatBacklogMergeThreshold: getenvInt("WECHAT_BACKLOG_MERGE_THRESHOLD", 3),
+
+		StopCommands: map[string]struct{}{},
+	}
+
+	// 微信出站退避序列
+	for _, x := range splitCSV(getenv("WECHAT_SEND_BACKOFF_SCHEDULE_S", "60,300,900,3600")) {
+		if n, err := strconv.Atoi(x); err == nil {
+			cfg.WechatSendBackoffScheduleS = append(cfg.WechatSendBackoffScheduleS, n)
+		}
+	}
+
+	if raw := os.Getenv("LLM_TEMPERATURE"); strings.TrimSpace(raw) != "" {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(raw), 32); err == nil {
+			t := float32(f)
+			cfg.LLMTemperature = &t
+		}
+	}
+
+	// 权限放行参数可整体覆盖：CLI_PERMISSION_ARGS_JSON（JSON dict）
+	if raw := strings.TrimSpace(os.Getenv("CLI_PERMISSION_ARGS_JSON")); raw != "" {
+		var override map[string][]string
+		if err := json.Unmarshal([]byte(raw), &override); err == nil {
+			for k, v := range override {
+				cfg.CLIPermissionArgs[k] = v
+			}
+		}
+	}
+
+	for _, s := range strings.Split(getenv("AGENT_HUB_STOP_COMMANDS",
+		"停,停止,停下,停下来,stop,取消,别做了,中断"), ",") {
+		if s = strings.ToLower(strings.TrimSpace(s)); s != "" {
+			cfg.StopCommands[s] = struct{}{}
+		}
+	}
+	return cfg
+}
+
+// LLMConfigured 调度 LLM 是否已配置（对应 config.llm_configured）。
+func (c *Config) LLMConfigured() bool { return c.LLMAPIKey != "" && c.LLMModel != "" }
+
+// VisionConfigured 独立视觉模型是否可用（对应 config.vision_configured）。
+func (c *Config) VisionConfigured() bool {
+	return c.VisionEnabled && c.VisionBaseURL != "" && c.VisionAPIKey != "" && c.VisionModel != ""
+}
+
+// WechatChannelEnabled 微信通道是否启用（对应 config.wechat_channel_enabled）。
+func (c *Config) WechatChannelEnabled() bool {
+	return c.WechatEnabled && (c.WechatTransport == "webhook" ||
+		c.WechatTransport == "openclaw" || c.WechatTransport == "ilink")
+}
+
+// DingtalkConfigured 钉钉凭据是否齐全。
+func (c *Config) DingtalkConfigured() bool {
+	return c.DingtalkAppKey != "" && c.DingtalkAppSecret != "" && c.DingtalkRobotCode != ""
+}
+
+// DingtalkChannelEnabled 钉钉通道是否启用。
+func (c *Config) DingtalkChannelEnabled() bool {
+	return c.DingtalkEnabled && c.DingtalkConfigured()
+}
+
+// AgentEnabled 某 agent 是否启用（对应 config.agent_enabled：默认除 claude 外启用）。
+func (c *Config) AgentEnabled(name string) bool {
+	if v, ok := c.AgentEnabledOverride[name]; ok {
+		return v
+	}
+	return name != "claude"
+}
+
+// AgentSpecs 当前可用 agent 注册表（含 mock，若启用）。
+func (c *Config) AgentSpecs() map[string]*AgentSpec {
+	specs := map[string]*AgentSpec{
+		"codex": {
+			Label:       "Codex CLI",
+			Argv:        []string{"codex", "exec", "--skip-git-repo-check", "-C", "{workdir}", "-"},
+			StdinPrompt: true,
+			Description: "OpenAI Codex CLI，适合代码生成、修改、重构与运行验证",
+			Session: &AgentSessionSpec{
+				ResumeArgv: []string{"codex", "exec", "--skip-git-repo-check",
+					"-C", "{workdir}", "resume", "{cli_session_id}", "-"},
+			},
+		},
+		"claude": {
+			Label:       "Claude Code",
+			Argv:        []string{"claude", "-p", "--output-format", "text"},
+			StdinPrompt: true,
+			Description: "Claude Code CLI，适合多步骤编码任务与全流程实现",
+			Session: &AgentSessionSpec{
+				ForceIDArgv: []string{"--session-id", "{cli_session_id}"},
+				ResumeArgv: []string{"claude", "-p", "--output-format", "text",
+					"--resume", "{cli_session_id}"},
+			},
+		},
+		"codebuddy": {
+			Label:       "CodeBuddy",
+			Argv:        []string{"codebuddy", "-p", "--output-format", "text"},
+			StdinPrompt: true,
+			Description: "腾讯 CodeBuddy CLI，适合代码生成与工程任务",
+			Session: &AgentSessionSpec{
+				ResumeArgv: []string{"codebuddy", "-p", "--output-format", "text",
+					"--resume", "{cli_session_id}"},
+			},
+		},
+		"opcnode": {
+			Label:       "OpenCode (ACP)",
+			Argv:        []string{hookRunnerCommand(), "--cwd", "{workdir}", "acp"},
+			StdinPrompt: true,
+			Description: "OpenCode agent（经 ACP 接入），适合代码生成、工程实现与多步骤任务",
+			Session: &AgentSessionSpec{
+				ResumeArgv: []string{hookRunnerCommand(), "--cwd", "{workdir}",
+					"--resume", "{cli_session_id}", "acp"},
+			},
+		},
+	}
+	if c.MockAgentEnabled {
+		specs["mock"] = c.mockSpec()
+	}
+	return specs
+}
+
+// hookRunnerCommand opcnode 的 ACP 适配器：直接用当前二进制自带的 acp 子命令
+// （Go 版单二进制等价 Python 版 acp_runner.py）。
+func hookRunnerCommand() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return os.Args[0]
+	}
+	if abs, err := filepath.Abs(exe); err == nil {
+		return abs
+	}
+	return exe
+}
+
+// mockSpec 本地 mock agent（零成本联调）。
+func (c *Config) mockSpec() *AgentSpec {
+	py := pythonBin()
+	newScript := "import sys, time, uuid\n" +
+		"_args = sys.argv[1:]\n" +
+		"_sid = None\n" +
+		"if '--resume' in _args:\n" +
+		"    _sid = _args[_args.index('--resume') + 1]\n" +
+		"    print('[mock] resume session:', _sid)\n" +
+		"elif '--session-id' in _args:\n" +
+		"    _sid = _args[_args.index('--session-id') + 1]\n" +
+		"if not _sid:\n" +
+		"    _sid = str(uuid.uuid4())\n" +
+		"print('session_id=' + _sid)\n" +
+		"print('[mock] agent 启动，工作目录:', __import__('os').getcwd())\n" +
+		"time.sleep(0.2)\n" +
+		"print('[mock] 收到任务:', sys.stdin.read().strip()[:200])\n" +
+		"with open('mock_output.txt', 'w', encoding='utf-8') as f:\n" +
+		"    f.write('mock 产出文件\\n')\n" +
+		"time.sleep(0.1)\n" +
+		"print('[mock] 执行完成，已生成 mock_output.txt')\n"
+	resumeScript := "import sys, time\n" +
+		"_args = sys.argv[1:]\n" +
+		"_sid = _args[_args.index('--resume') + 1] if '--resume' in _args else 'none'\n" +
+		"print('[mock] resume session:', _sid)\n" +
+		"print('session_id=' + _sid)\n" +
+		"print('[mock] agent 启动，工作目录:', __import__('os').getcwd())\n" +
+		"time.sleep(0.2)\n" +
+		"print('[mock] 收到任务:', sys.stdin.read().strip()[:200])\n"
+	return &AgentSpec{
+		Label:       "Mock Agent",
+		Argv:        []string{py, "-c", newScript},
+		StdinPrompt: true,
+		Description: "本地 mock agent，用于零成本联调（MOCK_AGENT=1 启用）",
+		Session: &AgentSessionSpec{
+			ForceIDArgv: []string{"--session-id", "{cli_session_id}"},
+			ResumeArgv:  []string{py, "-c", resumeScript, "--resume", "{cli_session_id}"},
+		},
+	}
+}
+
+func pythonBin() string {
+	if v := strings.TrimSpace(os.Getenv("MOCK_PYTHON")); v != "" {
+		return v
+	}
+	return "python3"
+}
+
+// EffectiveLLMBaseURL 解析实际请求端点（对应 orchestrator.py 的 provider 映射）。
+func (c *Config) EffectiveLLMBaseURL() string {
+	switch strings.ToLower(c.LLMProvider) {
+	case "deepseek":
+		if c.LLMBaseURL != "" {
+			return c.LLMBaseURL
+		}
+		return "https://api.deepseek.com"
+	case "dashscope":
+		if c.LLMBaseURL != "" {
+			return c.LLMBaseURL
+		}
+		return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+	default:
+		return c.LLMBaseURL
+	}
+}
+
+// Addr 监听地址。
+func (c *Config) Addr() string { return fmt.Sprintf("%s:%d", c.Host, c.Port) }

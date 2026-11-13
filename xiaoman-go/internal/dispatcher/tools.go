@@ -1,0 +1,690 @@
+// tools.go 调度员工具集（对应 orchestrator 的各 _make_*_tool）。
+// 全部闭包绑定本轮 HandleRequest（每次事件处理新建 Agent 实例时构建）。
+package dispatcher
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"xiaoman/internal/breaker"
+	"xiaoman/internal/cliproc"
+	"xiaoman/internal/db"
+	"xiaoman/internal/iolayers"
+	"xiaoman/internal/scheduler"
+)
+
+var workdirLineRe = regexp.MustCompile(`(?m)^\s*工作目录[：:]\s*([^\r\n]+)`)
+
+// profileFile 摸底报告路径（与 agentprofiles 包共用 data/agent_profiles.md）。
+func (d *Dispatcher) profileFile() string {
+	return filepath.Join(d.cfg.DataDir, "agent_profiles.md")
+}
+
+// ---------- read_chat_history ----------
+
+type readHistoryArgs struct {
+	Keyword string `json:"keyword" jsonschema:"可选关键词，只返回内容包含该关键词的消息（先过滤再取 limit）"`
+	Limit   int    `json:"limit" jsonschema:"读取最近多少条，默认 12，最大 50"`
+}
+
+func (d *Dispatcher) readChatHistory(_ context.Context, args readHistoryArgs) (string, error) {
+	limit := args.Limit
+	if limit <= 0 {
+		limit = d.cfg.ContextMessageLimit
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	fetch := limit
+	if args.Keyword != "" {
+		fetch = limit * 6
+	}
+	msgs, err := d.database.GetRecentMessages(d.cfg.SharedSessionID, fetch)
+	if err != nil {
+		return "", err
+	}
+	var lines []string
+	for i := len(msgs) - 1; i >= 0 && len(lines) < limit; i-- {
+		m := msgs[i]
+		if args.Keyword != "" && !strings.Contains(strings.ToLower(m.Content), strings.ToLower(args.Keyword)) {
+			continue
+		}
+		lines = append(lines, formatHistoryRow(m))
+	}
+	if len(lines) == 0 {
+		return "（没有匹配的聊天记录）", nil
+	}
+	return fmt.Sprintf("最近 %d 条聊天记录（所有渠道共享，旧→新）：\n%s", len(lines), strings.Join(lines, "\n")), nil
+}
+
+// ---------- read_task_logs ----------
+
+type readTaskLogsArgs struct {
+	Limit  int    `json:"limit" jsonschema:"最近多少条任务/执行记录，默认 5，最大 20"`
+	TaskID string `json:"task_id" jsonschema:"可选，按任务 id 精确查询"`
+}
+
+func (d *Dispatcher) readTaskLogs(_ context.Context, args readTaskLogsArgs) (string, error) {
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 5
+	}
+	if limit > 20 {
+		limit = 20
+	}
+	if args.TaskID != "" {
+		row, err := d.database.GetTask(args.TaskID)
+		if err != nil {
+			return "", err
+		}
+		if row.ID == "" {
+			return fmt.Sprintf("（任务 %s 不存在）", args.TaskID), nil
+		}
+		var runs []map[string]any
+		if row.MessageID != nil {
+			runs = d.runsBrief(*row.MessageID, 400)
+		}
+		result := ""
+		if row.Result != nil {
+			result = truncateRunes(*row.Result, 500)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "任务 %s 状态=%s 结果：%s", shortID(row.ID), row.Status, result)
+		for _, r := range runs {
+			fmt.Fprintf(&b, "\n  执行#%v %v %v exit=%v 输出尾部：%v",
+				r["id"], r["agent_name"], r["status"], r["exit_code"], r["output"])
+		}
+		return b.String(), nil
+	}
+	rows, err := d.database.ListTasks(d.cfg.SharedSessionID, limit, 0, "")
+	if err != nil {
+		return "", err
+	}
+	if len(rows) == 0 {
+		return "（还没有任务记录）", nil
+	}
+	var b strings.Builder
+	for _, row := range rows {
+		fmt.Fprintf(&b, "[%s] 任务 %s %s att=%d：%s\n", row.CreatedAt, shortID(row.ID),
+			row.Status, row.Attempts, truncateRunes(row.Content, 120))
+		resultOrErr := "（无）"
+		if row.Result != nil {
+			resultOrErr = *row.Result
+		} else if row.Error != nil {
+			resultOrErr = *row.Error
+		}
+		fmt.Fprintf(&b, "    回执/结果：%s\n", truncateRunes(resultOrErr, 300))
+		if row.MessageID != nil {
+			for _, r := range d.runsBrief(*row.MessageID, 300) {
+				fmt.Fprintf(&b, "    执行#%v %v %v exit=%v 输出尾部：%v\n",
+					r["id"], r["agent_name"], r["status"], r["exit_code"], r["output"])
+			}
+		}
+	}
+	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+func (d *Dispatcher) runsBrief(messageID int64, tailLen int) []map[string]any {
+	runs, err := d.database.GetRunsForMessage(messageID)
+	if err != nil {
+		return nil
+	}
+	out := []map[string]any{}
+	for _, r := range runs {
+		output := r.Output
+		rr := []rune(output)
+		if len(rr) > tailLen {
+			output = string(rr[len(rr)-tailLen:])
+		}
+		out = append(out, map[string]any{
+			"id": r.ID, "agent_name": r.AgentName, "status": r.Status,
+			"exit_code": r.ExitCode, "output": output,
+		})
+	}
+	return out
+}
+
+// ---------- read_agent_profiles ----------
+
+type noArgs struct{}
+
+func (d *Dispatcher) readAgentProfiles(_ context.Context, _ noArgs) (string, error) {
+	b, err := os.ReadFile(d.profileFile())
+	if err != nil {
+		return "（摸底报告尚未生成，稍后再试；报告按定时任务自动更新）", nil
+	}
+	return string(b), nil
+}
+
+// ---------- read_memory / write_memory ----------
+
+func (d *Dispatcher) readMemory(_ context.Context, _ noArgs) (string, error) {
+	d.EnsureCoreFiles()
+	b, err := os.ReadFile(d.cfg.MemoryPath)
+	if err != nil {
+		return "", nil
+	}
+	return string(b), nil
+}
+
+type writeMemoryArgs struct {
+	Content string `json:"content" jsonschema:"完整的新内容（整体覆写，而非增量）"`
+}
+
+func (d *Dispatcher) writeMemory(_ context.Context, args writeMemoryArgs) (string, error) {
+	d.EnsureCoreFiles()
+	if err := os.WriteFile(d.cfg.MemoryPath, []byte(args.Content), 0o644); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("记忆已保存（%d 字符）", len([]rune(args.Content))), nil
+}
+
+// ---------- 工作区台账 ----------
+
+func (d *Dispatcher) listWorkspaces(_ context.Context, _ noArgs) (string, error) {
+	rows, err := d.database.ListWorkspaces()
+	if err != nil {
+		return "", err
+	}
+	if rows == nil {
+		rows = []db.Workspace{}
+	}
+	return toJSON(rows)
+}
+
+type upsertWorkspaceArgs struct {
+	Name     string `json:"name" jsonschema:"工作区名称（唯一）"`
+	Path     string `json:"path" jsonschema:"绝对路径"`
+	Summary  string `json:"summary" jsonschema:"用途（可选，留空保留原值）"`
+	Agents   string `json:"agents" jsonschema:"常用 agent / 占用者（可选，留空保留原值）"`
+	LastTask string `json:"last_task" jsonschema:"最近任务（可选，留空保留原值）"`
+}
+
+func (d *Dispatcher) upsertWorkspace(_ context.Context, args upsertWorkspaceArgs) (string, error) {
+	w, err := d.database.UpsertWorkspace(args.Name, args.Path, args.Summary, args.Agents, args.LastTask)
+	if err != nil {
+		return "工作区更新失败：" + err.Error(), nil
+	}
+	return toJSON(w)
+}
+
+type touchWorkspaceArgs struct {
+	Name     string `json:"name" jsonschema:"工作区名称"`
+	LastTask string `json:"last_task" jsonschema:"最近任务（必填）"`
+	Summary  string `json:"summary" jsonschema:"用途（可选，非空时同步更新）"`
+}
+
+func (d *Dispatcher) touchWorkspace(_ context.Context, args touchWorkspaceArgs) (string, error) {
+	w, err := d.database.TouchWorkspace(args.Name, args.LastTask, args.Summary)
+	if err != nil {
+		return "工作区更新失败：" + err.Error(), nil
+	}
+	return toJSON(w)
+}
+
+type findWorkspaceArgs struct {
+	Query string `json:"query" jsonschema:"关键词（匹配名称、路径或用途）"`
+}
+
+func (d *Dispatcher) findWorkspace(_ context.Context, args findWorkspaceArgs) (string, error) {
+	rows, err := d.database.FindWorkspaces(args.Query)
+	if err != nil {
+		return "", err
+	}
+	if rows == nil {
+		rows = []db.Workspace{}
+	}
+	return toJSON(rows)
+}
+
+// ---------- AGENTS.md / skill（自我进化记忆级/Skill 级） ----------
+
+func (d *Dispatcher) readAgentsMd(_ context.Context, _ noArgs) (string, error) {
+	return d.LoadAgentsMd(), nil
+}
+
+type writeAgentsMdArgs struct {
+	Content string `json:"content" jsonschema:"完整新内容（整体覆写）"`
+}
+
+func (d *Dispatcher) writeAgentsMd(_ context.Context, args writeAgentsMdArgs) (string, error) {
+	return d.SaveAgentsMd(args.Content), nil
+}
+
+type writeSkillArgs struct {
+	Name     string `json:"name" jsonschema:"skill 名（2~40 位小写字母/数字/连字符）"`
+	Markdown string `json:"markdown" jsonschema:"skill 内容（markdown，含 frontmatter description）"`
+}
+
+func (d *Dispatcher) writeSkill(_ context.Context, args writeSkillArgs) (string, error) {
+	return d.SaveSkill(args.Name, args.Markdown), nil
+}
+
+// ---------- self_evolve / restart_self（程序级自进化） ----------
+
+const selfEvolveBrief = `## 项目简报（你要修改的就是这个项目：Agent-Hub 调度器 Go 版）
+
+xiaoman-go 是事件驱动的 CLI agent 调度器（Go + cloudwego/eino ReAct + net/http + modernc sqlite）。
+用户在网页对话框发消息 → 异步任务队列 → 调度员判断后把任务后台提交给
+本机 codex/codebuddy/opcnode 执行 → 完成钩子事件触发汇报。
+
+关键文件（都在 xiaoman-go/ 下）：
+- cmd/xiaoman/main.go：入口（含 hook-runner / restart-check 子命令）
+- internal/config：配置加载（.env）、CLI agent 命令模板
+- internal/db：SQLite（messages / tasks / agent_runs / agent_sessions / scheduled_jobs 等）
+- internal/events：事件总线（user_message / task_completed / email / system）
+- internal/taskqueue：异步任务队列（worker、重试、重启恢复、终态回调）
+- internal/pipeline：用户消息事件处理（路由：@前缀直连 / LLM 调度）+ 事件消费者
+- internal/dispatcher：调度员（系统提示、工具定义）
+- internal/cliagent：CLI 子进程派发器（detached 提交、排队、对账）
+- internal/scheduler：定时任务（cron/interval）
+- internal/server：HTTP 路由 + SSE
+
+安全规则：
+- 只改与进化目标直接相关的代码，保持既有对外接口（API 路由、表结构）兼容
+- 改完必须运行 go build ./... 与 go vet ./... 验证编译
+- 不要删除或绕过权限护栏；不要动 .env 与用户数据目录 data/
+`
+
+type selfEvolveArgs struct {
+	Goal  string `json:"goal" jsonschema:"要实现的进化目标，一句话到一段话，如\"给任务队列加并发上限参数\""`
+	Agent string `json:"agent" jsonschema:"执行修改的 CLI agent，默认 codex，可选 codex / codebuddy / opcnode"`
+}
+
+func (d *Dispatcher) makeSelfEvolve(req HandleRequest) func(context.Context, selfEvolveArgs) (string, error) {
+	return func(_ context.Context, args selfEvolveArgs) (string, error) {
+		agent := args.Agent
+		if agent == "" {
+			agent = "codex"
+		}
+		if agent != "codex" && agent != "codebuddy" && agent != "opcnode" {
+			return fmt.Sprintf("不支持的 agent：%s（可选 codex / codebuddy / opcnode）", agent), nil
+		}
+		// 额度预检（quota_guard）：codex 额度耗尽时拒绝委派
+		if allowed, reason := d.engine.CheckQuotaDispatch(agent); !allowed {
+			return fmt.Sprintf("⛔ 委派被系统拒绝：%s 可改用其他 agent 执行本次进化，并在回执中说明原因。", reason), nil
+		}
+		task := fmt.Sprintf("%s\n\n## 本次进化目标\n%s\n\n## 完成标准\n"+
+			"1. 修改完成后必须运行 go build ./... 与 go vet ./... 验证编译；\n"+
+			"2. 在输出末尾列出修改的文件与改动要点；\n"+
+			"3. 不要重启服务（由调度员决定何时重启生效）。", selfEvolveBrief, args.Goal)
+		if _, err := d.engine.ScheduleCLIAgent(agent, task, req.SessionID, req.MessageID,
+			req.TaskID, d.cfg.BaseDir, "", "queue"); err != nil {
+			return "派发失败：" + err.Error(), nil
+		}
+		return ("已后台提交给 " + agent + " 执行程序进化（工作目录=项目根目录）。" +
+			"完成后你将收到完成事件，届时向用户汇报改动内容；" +
+			"如改动需要重启才能生效，可调用 restart_self。现在先给用户简短回执。"), nil
+	}
+}
+
+// makeRestartSelf 重启调度员服务（托管方拉起）使程序级进化改动生效，自带 10 秒后自检。
+func (d *Dispatcher) makeRestartSelf(req HandleRequest) func(context.Context, noArgs) (string, error) {
+	return func(_ context.Context, _ noArgs) (string, error) {
+		pid := os.Getpid()
+		args := []string{"restart-check",
+			"--session", req.SessionID,
+			"--start-epoch", fmt.Sprintf("%d", time.Now().Unix()),
+			"--delay", "10", "--attempts", "3"}
+		logPath := filepath.Join(d.cfg.BaseDir, "logs", "restart_check.log")
+		_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
+		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return "重启自检日志打开失败：" + err.Error(), nil
+		}
+		defer logFile.Close()
+		if _, err := cliproc.StartDetached(d.selfExe, args, d.cfg.BaseDir); err != nil {
+			return "自检进程拉起失败：" + err.Error(), nil
+		}
+		// 延迟 kill 自身进程；托管方（pm2 / systemd Restart=always）负责拉起
+		if _, err := cliproc.StartDetached("/bin/bash",
+			[]string{"-c", fmt.Sprintf("sleep 2; kill %d 2>/dev/null", pid)},
+			d.cfg.BaseDir); err != nil {
+			return "延迟退出调度失败：" + err.Error(), nil
+		}
+		return ("已安排重启（约 2 秒后），进程托管方会自动拉起。" +
+			"10 秒后自检：成功将自动回复用户重启耗时；失败自动重试，最多 3 次。" +
+			"自检状态见 data/restart_state.json / logs/restart_check.log。"), nil
+	}
+}
+
+// ---------- attach_file / send_file ----------
+
+type attachFileArgs struct {
+	Path     string `json:"path" jsonschema:"本机文件的绝对路径（或在附件目录中的文件名）"`
+	Filename string `json:"filename" jsonschema:"可选，展示用文件名（缺省用原名）"`
+}
+
+func (d *Dispatcher) makeAttachFile(req HandleRequest) func(context.Context, attachFileArgs) (string, error) {
+	return func(_ context.Context, args attachFileArgs) (string, error) {
+		p, err := iolayers.ResolveOutgoingPath(args.Path)
+		if err != nil {
+			return "附件挂载失败：" + err.Error(), nil
+		}
+		st, err := os.Stat(p)
+		if err != nil {
+			return "附件挂载失败：" + err.Error(), nil
+		}
+		if st.Size() <= 0 {
+			return fmt.Sprintf("附件挂载失败：文件为空（0 字节）%s", p), nil
+		}
+		if st.Size() > 20*1024*1024 {
+			return fmt.Sprintf("附件挂载失败：%s 有 %d 字节，超过单文件上限 20MB"+
+				"（钉钉/微信媒体发送限制）；请在回复里附上路径 %s 让用户自取",
+				fileBase(p), st.Size(), p), nil
+		}
+		att, err := iolayers.RegisterOutgoingFile(d.database, p, "", req.TaskID)
+		if err != nil {
+			return "附件挂载失败：" + err.Error(), nil
+		}
+		// 无 task_id 的事件（邮件/系统/外部事件）：先暂存，回复落库后 pipeline 回填
+		if req.TaskID == "" {
+			iolayers.StagePendingOutbound(req.SessionID, []*iolayers.Attachment{att})
+		}
+		return fmt.Sprintf("附件已挂到本次回复：%s（%d 字节，web 链接 /files/%s）。"+
+			"回复里提一句已附文件即可，各渠道会随回复发出。", att.OrigName, att.Size, att.Token), nil
+	}
+}
+
+type sendFileArgs struct {
+	Path     string `json:"path" jsonschema:"本机文件的绝对路径"`
+	Filename string `json:"filename" jsonschema:"可选，发送时展示的文件名"`
+}
+
+func (d *Dispatcher) makeSendFile(req HandleRequest) func(context.Context, sendFileArgs) (string, error) {
+	return func(_ context.Context, args sendFileArgs) (string, error) {
+		p, err := iolayers.ResolveOutgoingPath(args.Path)
+		if err != nil {
+			return "文件发送失败：" + err.Error(), nil
+		}
+		result, err := SendFileFn(req.SessionID, p, strings.TrimSpace(args.Filename))
+		if err != nil {
+			return "文件发送失败：" + err.Error(), nil
+		}
+		return fmt.Sprintf("钉钉已受理文件发送请求：%v（%v 字节），请以客户端实际收到为准。",
+			result["filename"], result["size"]), nil
+	}
+}
+
+// ---------- 定时任务工具 ----------
+
+type scheduleCreateArgs struct {
+	Name           string `json:"name" jsonschema:"任务名（唯一，中文/英文均可）"`
+	Kind           string `json:"kind" jsonschema:"command=shell 命令；agent=把 payload 作为用户消息交给调度员"`
+	Trigger        string `json:"trigger" jsonschema:"cron 5 段表达式（如 \"0 9 * * 1-5\"）或 interval:秒数（如 interval:300，接受 5m/1h）；最短 10 秒"`
+	Payload        string `json:"payload" jsonschema:"command=shell 命令；agent=给调度员的 prompt"`
+	SessionKey     string `json:"session_key" jsonschema:"可选，仅 agent 类型：CLI session 复用 key"`
+	TimeoutSeconds int    `json:"timeout_seconds" jsonschema:"可选，仅 command 类型：单次执行超时秒数，默认 300"`
+}
+
+func (d *Dispatcher) makeScheduleCreate() func(context.Context, scheduleCreateArgs) (string, error) {
+	return func(_ context.Context, args scheduleCreateArgs) (string, error) {
+		row, err := d.sched.CreateJob(args.Name, args.Kind, args.Trigger, args.Payload,
+			args.SessionKey, args.TimeoutSeconds)
+		if err != nil {
+			return "创建失败：" + err.Error(), nil
+		}
+		enabled := ""
+		if row.Enabled {
+			enabled = "注意：调度器按周期自动执行。"
+		}
+		return fmt.Sprintf("定时任务已创建：#%d 「%s」（%s，下次触发 %s）。%s",
+			row.ID, row.Name, row.Kind, strOr(row.NextRunAt, "—"), enabled), nil
+	}
+}
+
+func (d *Dispatcher) makeScheduleList() func(context.Context, noArgs) (string, error) {
+	return func(_ context.Context, _ noArgs) (string, error) {
+		rows, err := d.database.ListJobs(false)
+		if err != nil {
+			return "", err
+		}
+		if len(rows) == 0 {
+			return "（还没有定时任务。用 schedule_create 创建；触发写法见其说明。）", nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "共 %d 个定时任务（时区 Asia/Shanghai，调度后端 %s）：\n",
+			len(rows), scheduler.BackendName())
+		for i := range rows {
+			b.WriteString(formatJobRow(&rows[i]) + "\n")
+		}
+		return strings.TrimRight(b.String(), "\n"), nil
+	}
+}
+
+func formatJobRow(row *db.ScheduledJob) string {
+	trig := ""
+	if row.TriggerType == "cron" {
+		trig = "cron " + row.Cron
+	} else if row.IntervalSeconds != nil {
+		trig = fmt.Sprintf("每 %d 秒", *row.IntervalSeconds)
+	}
+	state := "禁用"
+	if row.Enabled {
+		state = "启用"
+	}
+	payload := strings.ReplaceAll(row.Payload, "\n", " ")
+	pr := []rune(payload)
+	if len(pr) > 80 {
+		payload = string(pr[:80])
+	}
+	extra := ""
+	if row.SessionKey != "" {
+		extra += " session_key=" + row.SessionKey
+	}
+	if row.Kind == "command" {
+		extra += fmt.Sprintf(" timeout=%ds", row.TimeoutSeconds)
+	}
+	last := "—"
+	if row.LastRunAt != nil {
+		last = *row.LastRunAt
+	}
+	next := "—"
+	if row.NextRunAt != nil {
+		next = *row.NextRunAt
+	}
+	return fmt.Sprintf("#%d [%s] %s｜%s｜%s｜上次: %s %s｜下次: %s%s\n    payload: %s",
+		row.ID, row.Kind, row.Name, trig, state, last, row.LastStatus, next, extra, payload)
+}
+
+type scheduleUpdateArgs struct {
+	ID             int    `json:"id" jsonschema:"任务 id（schedule_list 里的 #编号）"`
+	Name           string `json:"name" jsonschema:"新任务名（可选，空=不改）"`
+	Kind           string `json:"kind" jsonschema:"新类型 command / agent（可选，空=不改）"`
+	Trigger        string `json:"trigger" jsonschema:"新触发规则，写法同 schedule_create（可选，空=不改）"`
+	Payload        string `json:"payload" jsonschema:"新任务内容（可选，空=不改）"`
+	SessionKey     string `json:"session_key" jsonschema:"agent 类型的 CLI session 复用 key（可选）"`
+	TimeoutSeconds int    `json:"timeout_seconds" jsonschema:"command 单次执行超时秒数（可选，0=不改）"`
+	Enabled        *bool  `json:"enabled" jsonschema:"启用/禁用。true 启用、false 禁用"`
+}
+
+func (d *Dispatcher) makeScheduleUpdate() func(context.Context, scheduleUpdateArgs) (string, error) {
+	return func(_ context.Context, args scheduleUpdateArgs) (string, error) {
+		updates := map[string]any{
+			"name": args.Name, "kind": args.Kind, "trigger": args.Trigger,
+			"payload": args.Payload, "session_key": args.SessionKey,
+		}
+		if args.TimeoutSeconds > 0 {
+			updates["timeout_seconds"] = args.TimeoutSeconds
+		}
+		if args.Enabled != nil {
+			updates["enabled"] = *args.Enabled
+		}
+		row, err := d.sched.UpdateJob(int64(args.ID), updates)
+		if err != nil {
+			return "更新失败：" + err.Error(), nil
+		}
+		state := "禁用"
+		if row.Enabled {
+			state = "启用"
+		}
+		return fmt.Sprintf("已更新定时任务 #%d 「%s」（%s，下次触发 %s）。",
+			row.ID, row.Name, state, strOr(row.NextRunAt, "—")), nil
+	}
+}
+
+type scheduleIDArgs struct {
+	ID int `json:"id" jsonschema:"任务 id"`
+}
+
+func (d *Dispatcher) makeScheduleDelete() func(context.Context, scheduleIDArgs) (string, error) {
+	return func(_ context.Context, args scheduleIDArgs) (string, error) {
+		ok, err := d.sched.DeleteJob(int64(args.ID))
+		if err != nil {
+			return fmt.Sprintf("删除失败：%v", err), nil
+		}
+		if !ok {
+			return fmt.Sprintf("删除失败：定时任务 %d 不存在", args.ID), nil
+		}
+		return fmt.Sprintf("定时任务 %d 已删除（含执行历史）。", args.ID), nil
+	}
+}
+
+func (d *Dispatcher) makeScheduleRunNow() func(context.Context, scheduleIDArgs) (string, error) {
+	return func(_ context.Context, args scheduleIDArgs) (string, error) {
+		result := d.sched.RunJobOnce(int64(args.ID), true)
+		if ok, _ := result["ok"].(bool); !ok {
+			errMsg, _ := result["error"].(string)
+			return "触发失败：" + errMsg, nil
+		}
+		if taskID, _ := result["task_id"].(string); taskID != "" {
+			return fmt.Sprintf("已触发（agent 类）：注入调度员事件队列 task_id=%s，"+
+				"小满正在按正常流程处理，完成后按任务完成钩子汇报。", taskID), nil
+		}
+		extra := ""
+		if errMsg, _ := result["error"].(string); errMsg != "" {
+			extra = "；错误：" + errMsg
+		}
+		return fmt.Sprintf("已触发（command 类）：status=%v exit=%v 耗时 %vms%s",
+			result["status"], result["exit_code"], result["duration_ms"], extra), nil
+	}
+}
+
+type scheduleLogsArgs struct {
+	ID    int `json:"id" jsonschema:"任务 id"`
+	Limit int `json:"limit" jsonschema:"最近多少条，默认 5，最大 50"`
+}
+
+func (d *Dispatcher) makeScheduleLogs() func(context.Context, scheduleLogsArgs) (string, error) {
+	return func(_ context.Context, args scheduleLogsArgs) (string, error) {
+		limit := args.Limit
+		if limit <= 0 {
+			limit = 5
+		}
+		rows, err := d.sched.ListJobRuns(int64(args.ID), limit)
+		if err != nil {
+			return "", err
+		}
+		if len(rows) == 0 {
+			return fmt.Sprintf("（定时任务 %d 还没有执行记录）", args.ID), nil
+		}
+		var b strings.Builder
+		for _, r := range rows {
+			head := fmt.Sprintf("[%s] #%d %s %s exit=%v %vms", r.StartedAt, r.ID, r.Trigger,
+				r.Status, r.ExitCode, r.DurationMs)
+			if r.Error != nil {
+				head += " 错误：" + *r.Error
+			}
+			body := strings.TrimRight(r.Stdout, " \n")
+			if br := []rune(body); len(br) > 600 {
+				body = string(br[len(br)-600:])
+			}
+			if body != "" {
+				head += "\n    输出：" + body
+			}
+			b.WriteString(head + "\n")
+		}
+		return strings.TrimRight(b.String(), "\n"), nil
+	}
+}
+
+// ---------- CLI 派发工具 ----------
+
+type dispatchArgs struct {
+	Task          string `json:"task" jsonschema:"自包含的任务说明（背景、目标、验收标准、项目路径）。不粘贴聊天原文，CLI 只能看到这份说明。"`
+	SessionKey    string `json:"session_key" jsonschema:"可选。显式指定复用会话的命名 key，同一件事的追加调整传相同值。"`
+	SessionPolicy string `json:"session_policy" jsonschema:"可选，默认 \"queue\"（排队串行）；传 \"restart\" 表示用户要变更/重做该 session 正在做的事。"`
+}
+
+// makeDispatchTool 生成某 agent 的派发闭包（绑定本轮上下文）。
+func (d *Dispatcher) makeDispatchTool(req HandleRequest, agentName string) func(context.Context, dispatchArgs) (string, error) {
+	return func(_ context.Context, args dispatchArgs) (string, error) {
+		// 熔断/退避/停止期间拒绝派发：不给调度 LLM 自动改派的机会
+		if blocked := breaker.BlockedReason(req.TaskID); blocked != "" {
+			return ("⛔ 派发被系统拒绝：" + blocked + "。请立即停止尝试改派任何 agent 执行此任务，" +
+				"如实告知用户：已熔断（CLI 层启动失败），请用户检查环境后再发新任务；" +
+				"不要无人值守地重试。"), nil
+		}
+		// 额度预检（quota_guard）：codex 7 天窗口耗尽/接近耗尽 → 拒绝派发
+		if allowed, reason := d.engine.CheckQuotaDispatch(agentName); !allowed {
+			return ("⛔ 派发被系统拒绝：" + reason +
+				" 不要反复重试派给同一 agent，也不要无人值守地轮转其他 agent。"), nil
+		}
+		task := args.Task
+		if m := workdirLineRe.FindStringSubmatch(task); m != nil {
+			declared := strings.Trim(strings.TrimSpace(m[1]), "`'\"")
+			if strings.HasPrefix(declared, "/") {
+				task = "工作区确认：" + declared + "\n" + task
+			}
+		}
+		policy := strings.ToLower(strings.TrimSpace(args.SessionPolicy))
+		if policy == "" {
+			policy = "queue"
+		}
+		if _, err := d.engine.ScheduleCLIAgent(agentName, task, req.SessionID, req.MessageID,
+			req.TaskID, "", strings.TrimSpace(args.SessionKey), policy); err != nil {
+			return "派发失败：" + err.Error(), nil
+		}
+		return (fmt.Sprintf("已后台提交给 %s（提交即返回，CLI 正在后台执行，"+
+			"完成后系统会以任务完成事件通知你汇报）。现在请给用户简短回执，不要编造执行结果。", agentName)), nil
+	}
+}
+
+// ---------- 小工具 ----------
+
+func toJSON(v any) (string, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func shortID(s string) string {
+	r := []rune(s)
+	if len(r) > 8 {
+		return string(r[:8])
+	}
+	return s
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
+func strOr(s *string, def string) string {
+	if s == nil {
+		return def
+	}
+	return *s
+}
+
+func fileBase(p string) string {
+	if idx := strings.LastIndex(p, "/"); idx >= 0 {
+		return p[idx+1:]
+	}
+	return p
+}

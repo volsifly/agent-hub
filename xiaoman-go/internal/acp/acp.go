@@ -1,0 +1,668 @@
+// Package acp ACP 适配器（对应 app/acp_runner.py）：把 ACP agent（默认 `opencode acp`）
+// 包装成小满派发基建要的一次性 CLI 形态。
+//
+// 小满派发契约是"一条命令 + stdin 任务 + stdout 日志 + 退出码"；ACP
+// （Agent Client Protocol）agent 则是常驻 stdio 的 JSON-RPC 服务（行分隔消息，
+// 协议版本 1）。本适配器作为 ACP **client**：
+//
+//	spawn `opencode acp`
+//	  → initialize 握手
+//	  → session/new（新任务）或 session/load（复用既有 session，必须同 cwd）
+//	  → session/prompt 发送任务（stdin 读入），流式转发 session/update 到 stdout
+//	  → 对 session/request_permission 自动选放行选项（无人值守，不卡审批）
+//	  → prompt 结束后打印 session_id=… 与统计，按 stopReason 决定退出码
+//
+// 退出码：0=end_turn 正常结束；1=失败；3=需要认证（提示 opencode auth login）。
+// session/load 失败时自动降级新建并打 `[acp] session_load_failed` 标记
+// （cliagent 收尾时据此轮换登记的 session id）。
+package acp
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+func filepathAbs(p string) (string, error) { return filepath.Abs(p) }
+
+// Options acp 子命令参数。
+type Options struct {
+	Cwd           string
+	Resume        string
+	Command       string // 缺省 OPENCODE_BIN 或 opencode
+	AgentArgs     []string
+	InitTimeout   time.Duration
+	PromptTimeout time.Duration // 0 = 不设（由外层 hook-runner 统一超时 killpg）
+}
+
+// Run 一次性适配器主流程，返回退出码（对应 acp_runner.main）。
+func Run(opts Options) int {
+	bin := opts.Command
+	if bin == "" {
+		bin = os.Getenv("OPENCODE_BIN")
+		if bin == "" {
+			bin = "opencode"
+		}
+	}
+	args := opts.AgentArgs
+	if len(args) == 0 {
+		args = []string{"acp"}
+	}
+	command := append([]string{bin}, args...)
+
+	taskB, _ := io.ReadAll(os.Stdin)
+	task := string(taskB)
+	if strings.TrimSpace(task) == "" {
+		fmt.Println("[acp] 任务为空（stdin 无内容），退出")
+		return 1
+	}
+	cwd := opts.Cwd
+	if abs, err := absPath(cwd); err == nil {
+		cwd = abs
+	}
+	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
+		fmt.Printf("[acp] --cwd 不存在: %s\n", cwd)
+		return 1
+	}
+	initTimeout := opts.InitTimeout
+	if initTimeout <= 0 {
+		initTimeout = 60 * time.Second
+	}
+	promptTimeout := opts.PromptTimeout
+	if promptTimeout <= 0 {
+		promptTimeout = 24 * time.Hour
+	}
+
+	started := time.Now()
+	fmt.Printf("[acp] 启动 ACP agent: %v cwd=%s\n", command, cwd)
+	conn, err := newConnection(command, cwd)
+	if err != nil {
+		fmt.Printf("[acp] ❌ %v\n", err)
+		return 1
+	}
+	// SIGTERM → 取消会话并退出（对齐 Python 版 signal 处理）
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		if conn.sid != "" {
+			_ = conn.notify("session/cancel", map[string]any{"sessionId": conn.sid})
+		}
+		conn.close()
+		os.Exit(1)
+	}()
+
+	var authMethods []any
+	for {
+		// 1) initialize 握手
+		init, err := conn.request("initialize", map[string]any{
+			"protocolVersion":    1,
+			"clientCapabilities": map[string]any{}, // 不声明 fs/terminal：agent 走自身本地能力
+		}, initTimeout)
+		if err != nil {
+			fmt.Printf("[acp] ❌ %v\n", err)
+			if strings.Contains(strings.ToLower(err.Error()), "auth") && len(authMethods) > 0 {
+				fmt.Println("[acp] 提示：agent 侧需要认证，请先在终端执行 `opencode auth login` 后重试")
+				conn.close()
+				return 3
+			}
+			conn.close()
+			return exitCodeOf(err)
+		}
+		caps, _ := init["agentCapabilities"].(map[string]any)
+		agentInfo, _ := init["agentInfo"].(map[string]any)
+		agentName := ""
+		if agentInfo != nil {
+			agentName, _ = agentInfo["name"].(string)
+		}
+		fmt.Printf("[acp] initialize ok protocol=%v agent=%s loadSession=%v\n",
+			init["protocolVersion"], agentName, caps["loadSession"])
+		authMethods, _ = init["authMethods"].([]any)
+
+		// 2) session 建立：复用 → session/load；失败降级 session/new（带标记）
+		if opts.Resume != "" {
+			conn.setMute(true)
+			_, err := conn.request("session/load", map[string]any{
+				"cwd": cwd, "sessionId": opts.Resume, "mcpServers": []any{},
+			}, initTimeout)
+			conn.setMute(false)
+			if err != nil {
+				fmt.Printf("[acp] session_load_failed: %v\n", err)
+				fmt.Println("[acp] 降级为新建 session（本任务继续执行，不中断）")
+			} else {
+				conn.sid = opts.Resume
+				fmt.Printf("[acp] session load ok: %s\n", conn.sid)
+			}
+		}
+		if conn.sid == "" {
+			res, err := conn.request("session/new", map[string]any{
+				"cwd": cwd, "mcpServers": []any{},
+			}, initTimeout)
+			if err != nil {
+				fmt.Printf("[acp] ❌ %v\n", err)
+				conn.close()
+				return exitCodeOf(err)
+			}
+			sid, _ := res["sessionId"].(string)
+			if sid == "" {
+				fmt.Println("[acp] ❌ session/new 未返回 sessionId")
+				conn.close()
+				return 1
+			}
+			conn.sid = sid
+			fmt.Printf("[acp] session new ok: %s\n", sid)
+		}
+		// session id 立即落行（先于任务输出，parse_cli_session_id 首个命中即它）
+		fmt.Printf("session_id=%s\n", conn.sid)
+
+		// 3) 发送任务并等待完成
+		fmt.Printf("[acp] prompt 已发送（chars=%d），开始执行…\n\n", len(task))
+		result, err := conn.request("session/prompt", map[string]any{
+			"sessionId": conn.sid,
+			"prompt":    []map[string]string{{"type": "text", "text": task}},
+		}, promptTimeout)
+		if err != nil {
+			fmt.Printf("[acp] ❌ %v\n", err)
+			if strings.Contains(strings.ToLower(err.Error()), "auth") && len(authMethods) > 0 {
+				fmt.Println("[acp] 提示：agent 侧需要认证，请先在终端执行 `opencode auth login` 后重试")
+				conn.close()
+				return 3
+			}
+			conn.close()
+			return exitCodeOf(err)
+		}
+		stop, _ := result["stopReason"].(string)
+		if stop == "" {
+			stop = "unknown"
+		}
+		fmt.Printf("\n\n[acp] prompt 完成 stopReason=%s 耗时=%.1fs %s thinking_chars=%d\n",
+			stop, time.Since(started).Seconds(), summarizeUsage(result["usage"]), conn.thoughtChars())
+		conn.close()
+		if stop == "end_turn" {
+			return 0
+		}
+		if stop == "refused" {
+			fmt.Println("[acp] agent 拒绝执行（refused）")
+		}
+		// cancelled / max_tokens / 其他：一律按失败收尾（外层会汇报输出节选）
+		return 1
+	}
+}
+
+func exitCodeOf(err error) int {
+	if ce, ok := err.(*ClientError); ok {
+		return ce.ExitCode
+	}
+	return 1
+}
+
+func summarizeUsage(usage any) string {
+	m, ok := usage.(map[string]any)
+	if !ok || len(m) == 0 {
+		return ""
+	}
+	var parts []string
+	for key, label := range map[string]string{
+		"inputTokens": "in", "outputTokens": "out",
+		"thoughtTokens": "think", "cachedReadTokens": "cache",
+	} {
+		if v := m[key]; v != nil && v != float64(0) {
+			parts = append(parts, fmt.Sprintf("%s=%v", label, v))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "usage: " + strings.Join(parts, " ")
+}
+
+func absPath(p string) (string, error) {
+	if strings.HasPrefix(p, "~") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = home + strings.TrimPrefix(p, "~")
+		}
+	}
+	return filepathAbs(p)
+}
+
+// ClientError ACP 流程失败（含 agent 进程异常退出 / 协议错误）。
+type ClientError struct {
+	Msg      string
+	ExitCode int
+}
+
+func (e *ClientError) Error() string { return e.Msg }
+
+// Connection 一行一条 JSON-RPC 的 ACP 连接（agent 侧子进程，stdio 传输）。
+type Connection struct {
+	cmd   *exec.Cmd
+	proc  *os.Process
+	stdin io.WriteCloser
+
+	mu      sync.Mutex
+	pending map[int]chan map[string]any
+	nextID  int
+
+	mute         bool
+	thoughtCount int
+	sid          string
+
+	closed      bool
+	stderrLines int
+}
+
+func newConnection(command []string, cwd string) (*Connection, error) {
+	cmd := exec.Command(command[0], command[1:]...)
+	cmd.Dir = cwd
+	// 标记小满托管：opencode 侧插件（agent-hub-report）据此跳过上报，
+	// 避免与小满自身 task_hook_runner 的完成钩子双重汇报
+	cmd.Env = append(os.Environ(), "AGENT_HUB_MANAGED=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, &ClientError{Msg: err.Error()}
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, &ClientError{Msg: err.Error()}
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, &ClientError{Msg: err.Error()}
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, &ClientError{
+			Msg: fmt.Sprintf("无法启动 ACP agent：%v（%v）；请确认已安装并可用（或用 OPENCODE_BIN 指定绝对路径）",
+				command, err)}
+	}
+	conn := &Connection{
+		cmd: cmd, proc: cmd.Process, stdin: stdin,
+		pending: map[int]chan map[string]any{}, nextID: 1,
+	}
+	go conn.readLoop(stdout)
+	go conn.stderrLoop(stderr)
+	return conn, nil
+}
+
+func (c *Connection) readLoop(stdout io.ReadCloser) {
+	reader := bufio.NewReader(stdout)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			break
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var msg map[string]any
+		if json.Unmarshal([]byte(line), &msg) != nil {
+			fmt.Printf("[acp] 非 JSON 输出（忽略）: %.200s\n", line)
+			continue
+		}
+		c.dispatch(msg)
+	}
+	// stdout EOF：agent 进程退出或管道断开
+	c.failPending("ACP agent 进程已退出（stdout EOF）")
+}
+
+func (c *Connection) stderrLoop(stderr io.ReadCloser) {
+	const maxLines = 200
+	reader := bufio.NewReader(stderr)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			break
+		}
+		c.stderrLines++
+		if c.stderrLines <= maxLines {
+			fmt.Printf("[acp-server] %s", truncate(line, 300))
+		}
+	}
+	if c.stderrLines > maxLines {
+		fmt.Printf("[acp-server] …（stderr 共 %d 行，后续略）\n", c.stderrLines)
+	}
+}
+
+func truncate(s string, n int) string {
+	r := []rune(strings.TrimRight(s, "\n"))
+	if len(r) > n {
+		r = r[:n]
+	}
+	return string(r) + "\n"
+}
+
+func (c *Connection) dispatch(msg map[string]any) {
+	method, _ := msg["method"].(string)
+	idF, hasID := msg["id"].(float64)
+	if hasID && (msg["result"] != nil || msg["error"] != nil) {
+		rid := int(idF)
+		c.mu.Lock()
+		ch, ok := c.pending[rid]
+		if ok {
+			delete(c.pending, rid)
+		}
+		c.mu.Unlock()
+		if !ok {
+			fmt.Printf("[acp] 无人等待的 response id=%v（忽略）\n", msg["id"])
+			return
+		}
+		ch <- msg
+		return
+	}
+	if method != "" && hasID {
+		// server → client 请求：必须应答，否则 agent 会一直等
+		c.answerServerRequest(int(idF), method, msg["params"])
+		return
+	}
+	if method != "" {
+		c.handleNotification(method, msg["params"])
+	}
+}
+
+// answerServerRequest 应答 agent 发来的请求。
+func (c *Connection) answerServerRequest(rid int, method string, params any) {
+	pm, _ := params.(map[string]any)
+	if method == "session/request_permission" {
+		// 无人值守自动放行——优先 allow_always，其次 allow_once，再次任意 allow 类
+		options, _ := pm["options"].([]any)
+		var chosen any
+		for _, want := range []string{"allow_always", "allow_once"} {
+			for _, optRaw := range options {
+				opt, ok := optRaw.(map[string]any)
+				if !ok {
+					continue
+				}
+				kind, _ := opt["kind"].(string)
+				if strings.ToLower(kind) == want {
+					chosen = opt["optionId"]
+					break
+				}
+			}
+			if chosen != nil {
+				break
+			}
+		}
+		if chosen == nil {
+			for _, optRaw := range options {
+				opt, ok := optRaw.(map[string]any)
+				if !ok {
+					continue
+				}
+				kind, _ := opt["kind"].(string)
+				if strings.Contains(strings.ToLower(kind), "allow") {
+					chosen = opt["optionId"]
+					break
+				}
+			}
+		}
+		if chosen == nil && len(options) > 0 {
+			if opt, ok := options[0].(map[string]any); ok {
+				chosen = opt["optionId"]
+			}
+		}
+		label := chosen
+		for _, optRaw := range options {
+			if opt, ok := optRaw.(map[string]any); ok && opt["optionId"] == chosen {
+				if n, ok := opt["name"].(string); ok {
+					label = n
+				}
+			}
+		}
+		fmt.Printf("[acp] permission 请求已自动放行: %q（无人值守）\n", label)
+		_ = c.respond(rid, map[string]any{
+			"outcome": map[string]any{"outcome": "selected", "optionId": chosen},
+		})
+		return
+	}
+	fmt.Printf("[acp] 未支持的 server 请求 %s（回错）\n", method)
+	_ = c.sendError(rid, -32601, "client 不支持 "+method)
+}
+
+// contentText ACP content 块转纯文本。
+func contentText(content any) string {
+	switch t := content.(type) {
+	case string:
+		return t
+	case map[string]any:
+		if t["type"] == "text" {
+			s, _ := t["text"].(string)
+			return s
+		}
+		typ, _ := t["type"].(string)
+		return "[" + typ + "]"
+	case []any:
+		var b strings.Builder
+		for _, c := range t {
+			b.WriteString(contentText(c))
+		}
+		return b.String()
+	}
+	return ""
+}
+
+// handleNotification 处理 session/update 等通知。
+func (c *Connection) handleNotification(method string, params any) {
+	pm, _ := params.(map[string]any)
+	if method == "session/update" {
+		upd, _ := pm["update"].(map[string]any)
+		if upd == nil {
+			upd = map[string]any{}
+		}
+		c.handleSessionUpdate(upd)
+		return
+	}
+	b, _ := json.Marshal(params)
+	fmt.Printf("[acp] notification %s: %s\n", method, truncate(string(b), 200))
+}
+
+// handleSessionUpdate 各类 update 的日志策略（与 Python 版一致）。
+func (c *Connection) handleSessionUpdate(upd map[string]any) {
+	kind, _ := upd["sessionUpdate"].(string)
+	switch kind {
+	case "agent_message_chunk":
+		if c.isMuted() {
+			return // session/load 历史回放：不写日志
+		}
+		// 助手回复正文：原样流式打到 stdout（→ run 日志，即任务输出）
+		fmt.Print(contentText(upd["content"]))
+	case "agent_thought_chunk":
+		// 思考流：不逐条打印（日志可读性），仅计数，结束后汇总
+		c.mu.Lock()
+		c.thoughtCount += len([]rune(contentText(upd["content"])))
+		c.mu.Unlock()
+	case "tool_call", "tool_call_update":
+		if c.isMuted() {
+			return
+		}
+		title, _ := upd["title"].(string)
+		if title == "" {
+			title, _ = upd["toolCallId"].(string)
+		}
+		status, _ := upd["status"].(string)
+		last := kind
+		if idx := strings.LastIndex(kind, "_"); idx >= 0 {
+			last = kind[idx+1:]
+		}
+		loc := ""
+		if locations, ok := upd["locations"].([]any); ok && len(locations) > 0 {
+			if lm, ok := locations[0].(map[string]any); ok {
+				if p, _ := lm["path"].(string); p != "" {
+					loc = " @ " + p
+				}
+			}
+		}
+		statusNote := ""
+		if status != "" {
+			statusNote = fmt.Sprintf(" [%s]", status)
+		}
+		fmt.Printf("\n[acp][tool] %s（%s%s）%s\n", title, last, loc, statusNote)
+	case "plan":
+		entries, _ := upd["entries"].([]any)
+		var cur []map[string]any
+		for _, e := range entries {
+			if em, ok := e.(map[string]any); ok {
+				if pri, _ := em["priority"].(string); pri == "primary" {
+					cur = append(cur, em)
+				}
+			}
+		}
+		if len(cur) == 0 {
+			for _, e := range entries {
+				if em, ok := e.(map[string]any); ok {
+					cur = append(cur, em)
+				}
+			}
+		}
+		if len(cur) > 0 {
+			content, _ := cur[len(cur)-1]["content"].(string)
+			fmt.Printf("\n[acp][plan] %s\n", truncate(content, 120))
+		}
+	case "current_mode_update", "available_commands_update", "usage_update",
+		"config_option_update", "user_message_chunk":
+		// 高频/噪音类：不打日志
+	default:
+		fmt.Printf("\n[acp][update] %s\n", kind)
+	}
+}
+
+func (c *Connection) isMuted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.mute
+}
+
+func (c *Connection) setMute(m bool) {
+	c.mu.Lock()
+	c.mute = m
+	c.mu.Unlock()
+}
+
+func (c *Connection) thoughtChars() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.thoughtCount
+}
+
+// request 发请求并等对应 response；超时/EOF 报错。
+func (c *Connection) request(method string, params map[string]any,
+	timeout time.Duration) (map[string]any, error) {
+	c.mu.Lock()
+	rid := c.nextID
+	c.nextID++
+	ch := make(chan map[string]any, 1)
+	c.pending[rid] = ch
+	c.mu.Unlock()
+	msg := map[string]any{"jsonrpc": "2.0", "id": rid, "method": method}
+	if params != nil {
+		msg["params"] = params
+	}
+	if err := c.writeMessage(msg); err != nil {
+		c.mu.Lock()
+		delete(c.pending, rid)
+		c.mu.Unlock()
+		return nil, &ClientError{Msg: fmt.Sprintf("向 ACP agent 写入失败（进程可能已退出）: %v", err)}
+	}
+	select {
+	case resp := <-ch:
+		if resp == nil {
+			return nil, &ClientError{Msg: "ACP agent 进程已退出，请求无响应"}
+		}
+		if errV, has := resp["error"]; has {
+			em, _ := errV.(map[string]any)
+			code := em["code"]
+			message, _ := em["message"].(string)
+			return nil, &ClientError{
+				Msg: fmt.Sprintf("ACP %s 出错 code=%v message=%s", method, code, message)}
+		}
+		result, _ := resp["result"].(map[string]any)
+		if result == nil {
+			result = map[string]any{}
+		}
+		return result, nil
+	case <-time.After(timeout):
+		c.mu.Lock()
+		delete(c.pending, rid)
+		c.mu.Unlock()
+		return nil, &ClientError{
+			Msg: fmt.Sprintf("ACP 请求 %s 超时（%.0fs）", method, timeout.Seconds())}
+	}
+}
+
+func (c *Connection) respond(rid int, result map[string]any) error {
+	return c.writeMessage(map[string]any{"jsonrpc": "2.0", "id": rid, "result": result})
+}
+
+func (c *Connection) sendError(rid int, code int, message string) error {
+	return c.writeMessage(map[string]any{
+		"jsonrpc": "2.0", "id": rid,
+		"error": map[string]any{"code": code, "message": message},
+	})
+}
+
+func (c *Connection) notify(method string, params map[string]any) error {
+	return c.writeMessage(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+func (c *Connection) writeMessage(msg map[string]any) error {
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return fmt.Errorf("connection closed")
+	}
+	_, werr := c.stdin.Write(append(b, '\n'))
+	return werr
+}
+
+func (c *Connection) failPending(reason string) {
+	c.mu.Lock()
+	queues := make([]chan map[string]any, 0, len(c.pending))
+	for _, ch := range c.pending {
+		queues = append(queues, ch)
+	}
+	c.pending = map[int]chan map[string]any{}
+	c.mu.Unlock()
+	for _, ch := range queues {
+		ch <- nil
+	}
+	fmt.Printf("[acp] %s\n", reason)
+}
+
+// close 关 stdin 让 agent 自行退出（ACP 约定：client 关 stdin 即结束）。
+func (c *Connection) close() int {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0
+	}
+	c.closed = true
+	c.mu.Unlock()
+	_ = c.stdin.Close()
+	done := make(chan error, 1)
+	go func() { done <- c.cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		if c.proc != nil {
+			_ = c.proc.Kill()
+			<-done
+		}
+	}
+	if c.cmd.ProcessState != nil {
+		return c.cmd.ProcessState.ExitCode()
+	}
+	return 0
+}

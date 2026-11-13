@@ -1,0 +1,963 @@
+// Package server HTTP 路由 + SSE + 静态托管（对应 app/server.py 路由 1:1）。
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"xiaoman/internal/cliagent"
+	"xiaoman/internal/config"
+	"xiaoman/internal/db"
+	"xiaoman/internal/dingtalk"
+	"xiaoman/internal/dispatcher"
+	"xiaoman/internal/events"
+	"xiaoman/internal/iolayers"
+	"xiaoman/internal/pipeline"
+	"xiaoman/internal/quota"
+	"xiaoman/internal/scheduler"
+	"xiaoman/internal/settings"
+	"xiaoman/internal/taskqueue"
+	"xiaoman/internal/wechat"
+)
+
+// Server 聚合配置/DB/事件总线/调度员/引擎/队列/调度器/渠道。
+type Server struct {
+	cfg        *config.Config
+	database   *db.DB
+	bus        *events.Bus
+	disp       *dispatcher.Dispatcher
+	engine     *cliagent.Engine
+	queue      *taskqueue.Queue
+	sched      *scheduler.Scheduler
+	dingtalkCh *dingtalk.Channel
+	wechatCh   *wechat.Channel
+	pl         *pipeline.Pipeline
+	startedAt  time.Time
+}
+
+// New 构造 Server。
+func New(cfg *config.Config, database *db.DB, bus *events.Bus, disp *dispatcher.Dispatcher,
+	engine *cliagent.Engine, queue *taskqueue.Queue, sched *scheduler.Scheduler,
+	dingtalkCh *dingtalk.Channel, wechatCh *wechat.Channel, pl *pipeline.Pipeline) *Server {
+	return &Server{
+		cfg: cfg, database: database, bus: bus, disp: disp, engine: engine,
+		queue: queue, sched: sched, dingtalkCh: dingtalkCh, wechatCh: wechatCh, pl: pl,
+		startedAt: time.Now(),
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	// 管理面板/状态类接口均为实时数据，禁止浏览器缓存旧响应。
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func errJSON(w http.ResponseWriter, code int, msg string) {
+	// detail 对齐 FastAPI 的 {"detail": ...}；error 兼容既有调用方。
+	writeJSON(w, code, map[string]any{"ok": false, "detail": msg, "error": msg})
+}
+
+// Handler 返回路由表（Go 1.22+ method patterns）。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// 静态资源与首页
+	fs := http.FileServer(http.Dir(s.cfg.StaticDir))
+	mux.Handle("/", s.serveStatic(fs))
+	mux.HandleFunc("/settings", s.handleSettingsRedirect)
+	mux.HandleFunc("/index.html", func(w http.ResponseWriter, _ *http.Request) {
+		http.ServeFile(w, nil, filepath.Join(s.cfg.StaticDir, "index.html"))
+	})
+
+	// 基础 API
+	mux.HandleFunc("/api/health", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "time": db.Now()})
+	})
+	mux.HandleFunc("GET /api/agents", s.handleAgents)
+	mux.HandleFunc("GET /api/quota", s.handleQuotaGet)
+	mux.HandleFunc("POST /api/quota/cleanup", s.handleQuotaCleanup)
+	mux.HandleFunc("/api/events", s.handleEvents)
+	mux.HandleFunc("GET /api/history", s.handleHistory)
+	mux.HandleFunc("GET /api/messages", s.handleMessages)
+	mux.HandleFunc("GET /api/stream", s.handleStream)
+	mux.HandleFunc("POST /api/tasks", s.handleTaskCreate)
+	mux.HandleFunc("POST /api/tasks/upload", s.handleTaskUpload)
+	mux.HandleFunc("GET /api/tasks/unfinished", s.handleUnfinishedTasks)
+	mux.HandleFunc("GET /api/tasks/{task_id}", s.handleTaskDetail)
+	mux.HandleFunc("DELETE /api/tasks/{task_id}", s.handleTaskCancel)
+	mux.HandleFunc("GET /api/tasks", s.handleTaskList)
+
+	// Agent session 管理
+	mux.HandleFunc("GET /api/agent_sessions", s.handleAgentSessionsList)
+	mux.HandleFunc("POST /api/agent_sessions/stop", s.handleAgentSessionStop)
+	mux.HandleFunc("GET /api/agent_sessions/{session_row_id}", s.handleAgentSessionGet)
+	mux.HandleFunc("POST /api/agent_sessions/{session_row_id}/close", s.handleAgentSessionClose)
+
+	// 附件下载
+	mux.HandleFunc("GET /files/{token}", s.handleFileDownload)
+
+	// 设置
+	mux.HandleFunc("GET /api/settings", s.handleSettingsGet)
+	mux.HandleFunc("POST /api/settings", s.handleSettingsSave)
+	mux.HandleFunc("POST /api/settings/test/dingtalk", s.handleSettingsTestDingtalk)
+	mux.HandleFunc("POST /api/settings/test/llm", s.handleSettingsTestLLM)
+
+	// 渠道状态与回调
+	mux.HandleFunc("GET /api/dingtalk/status", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, s.dingtalkCh.Status())
+	})
+	mux.HandleFunc("POST /api/dingtalk/callback", s.handleDingtalkCallback)
+	mux.HandleFunc("GET /api/wechat/status", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, s.wechatCh.Status())
+	})
+	mux.HandleFunc("POST /api/wechat/callback", s.handleWechatCallback)
+	mux.HandleFunc("GET /api/wechat/qrcode", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, s.wechatCh.QRCodeStatus())
+	})
+	mux.HandleFunc("POST /api/wechat/qrcode/refresh", s.handleWechatQRRefresh)
+
+	// 管理面板（/admin）
+	mux.Handle("/admin", s.adminHandler())
+	mux.Handle("/admin/", s.adminHandler())
+	return mux
+}
+
+// serveStatic 静态文件兜底：目录/404 时回退 index.html（前端单页刷新场景）。
+func (s *Server) serveStatic(fs http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			w.Header().Set("Cache-Control", "no-store")
+			http.ServeFile(w, r, filepath.Join(s.cfg.StaticDir, "index.html"))
+			return
+		}
+		full := filepath.Join(s.cfg.StaticDir, filepath.Clean("/"+r.URL.Path))
+		if st, err := os.Stat(full); err != nil || st.IsDir() {
+			w.Header().Set("Cache-Control", "no-store")
+			http.ServeFile(w, r, filepath.Join(s.cfg.StaticDir, "index.html"))
+			return
+		}
+		fs.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleSettingsRedirect(w http.ResponseWriter, r *http.Request) {
+	// /settings → /admin#settings（对应 Python 版 RedirectResponse）
+	target := "/admin"
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	target += "#settings"
+	http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+}
+
+// ---------- /api/agents ----------
+
+func (s *Server) handleAgents(w http.ResponseWriter, _ *http.Request) {
+	specs := s.cfg.AgentSpecs()
+	names := make([]string, 0, len(specs))
+	for name := range specs {
+		names = append(names, name)
+	}
+	sortStrings(names)
+	agents := make([]map[string]any, 0, len(names))
+	for _, name := range names {
+		spec := specs[name]
+		agents = append(agents, map[string]any{
+			"name": name, "label": spec.Label, "description": spec.Description,
+			"enabled": s.cfg.AgentEnabled(name),
+		})
+	}
+	var exts []string
+	for e := range s.cfg.UploadAllowedExts {
+		exts = append(exts, e)
+	}
+	sortStrings(exts)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"agents":          agents,
+		"llm_configured":  s.cfg.LLMConfigured(),
+		"llm_model":       orNilStr(s.cfg.LLMModel),
+		"timeout_seconds": s.cfg.CLITimeoutSeconds,
+		// 上传限制（前端上传按钮据此提示/预校验，实际校验以后端为准）
+		"upload_max_mb":       s.cfg.MaxUploadMB,
+		"upload_allowed_exts": exts,
+	})
+}
+
+func orNilStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func sortStrings(ss []string) {
+	for i := 1; i < len(ss); i++ {
+		for j := i; j > 0 && ss[j-1] > ss[j]; j-- {
+			ss[j-1], ss[j] = ss[j], ss[j-1]
+		}
+	}
+}
+
+// ---------- /api/quota ----------
+
+func (s *Server) handleQuotaGet(w http.ResponseWriter, _ *http.Request) {
+	snapshot := quota.GetQuotaSnapshot(false)
+	glm, _ := snapshot["glm"].(map[string]any)
+	codex, _ := snapshot["codex"].(map[string]any)
+	collectedAt, _ := snapshot["collected_at"].(int64)
+	available := snapshot != nil && (glm != nil || codex != nil)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"glm": glm, "codex": codex,
+		"collected_at": nilIfZero(collectedAt), "available": available,
+	})
+}
+
+func nilIfZero(v int64) any {
+	if v == 0 {
+		return nil
+	}
+	return v
+}
+
+func (s *Server) handleQuotaCleanup(w http.ResponseWriter, r *http.Request) {
+	vacuum := r.URL.Query().Get("vacuum") == "true" || r.URL.Query().Get("vacuum") == "1"
+	writeJSON(w, http.StatusOK, quota.CleanupExpired(s.database, vacuum))
+}
+
+// ---------- /api/events ----------
+
+type eventPushRequest struct {
+	Type      string         `json:"type"`
+	EventName string         `json:"event_name"`
+	Channel   string         `json:"channel"`
+	Source    string         `json:"source"`
+	Content   string         `json:"content"`
+	Timestamp any            `json:"timestamp"`
+	Payload   map[string]any `json:"payload"`
+	Metadata  map[string]any `json:"metadata"`
+}
+
+// agentCompletionEventNames agent 完成通知的事件名约定：命中即映射为 task_completed。
+var agentCompletionEventNames = map[string]bool{
+	"task_completed": true, "agent_completed": true, "agent_done": true,
+	"agent_finish": true, "agent_finished": true, "agent_hook": true,
+	"hook_completed": true,
+}
+
+// normalizeTimestamp timestamp 接受 epoch 秒或 ISO 字符串，统一转本地 ISO。
+func normalizeTimestamp(value any) string {
+	switch v := value.(type) {
+	case float64:
+		if v > 0 {
+			return time.Unix(int64(v), 0).Format("2006-01-02T15:04:05")
+		}
+	case string:
+		if strings.TrimSpace(v) != "" {
+			if t, err := time.Parse("2006-01-02T15:04:05", strings.TrimSpace(v)); err == nil {
+				return t.Format("2006-01-02T15:04:05")
+			}
+			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(v)); err == nil {
+				return t.Local().Format("2006-01-02T15:04:05")
+			}
+		}
+	}
+	return db.Now()
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		s.pushEvent(w, r)
+	case http.MethodGet:
+		s.listEvents(w, r)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		errJSON(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) pushEvent(w http.ResponseWriter, r *http.Request) {
+	var req eventPushRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	eventName := strings.TrimSpace(req.EventName)
+	content := strings.TrimSpace(req.Content)
+	channel := strings.TrimSpace(req.Channel)
+	if channel == "" {
+		channel = "api"
+	}
+	eventType := strings.TrimSpace(req.Type)
+	if eventType == "" {
+		eventType = events.TypeSystem
+	}
+	source := strings.TrimSpace(req.Source)
+	// 所有事件都汇入共享会话；渠道来源仍用 channel 显式标识
+	sessionID := s.cfg.SharedSessionID
+
+	if eventName == "" {
+		errJSON(w, 400, "event_name 不能为空")
+		return
+	}
+	if len([]rune(eventName)) > 100 {
+		errJSON(w, 400, "event_name 超长（≤100 字符）")
+		return
+	}
+	if content == "" {
+		errJSON(w, 400, "content 不能为空")
+		return
+	}
+	if len([]rune(content)) > 20000 {
+		errJSON(w, 400, "content 超长（≤20000 字符）")
+		return
+	}
+	if len([]rune(channel)) > 40 || len([]rune(eventType)) > 40 ||
+		len([]rune(source)) > 120 || len([]rune(sessionID)) > 120 {
+		errJSON(w, 400, "channel/type/source/session_id 超长")
+		return
+	}
+	if req.Type != "" && !allowedEventTypes[eventType] {
+		errJSON(w, 400, fmt.Sprintf(
+			"不支持的 type：%s（可选 user_message/task_completed/email/system）", eventType))
+		return
+	}
+
+	createdAt := normalizeTimestamp(req.Timestamp)
+	// 事件名约定路由：未显式指定 type（或默认 system）时，agent 完成通知类
+	// 事件名自动映射为 task_completed，走任务完成汇报链路
+	if eventType == "" || eventType == events.TypeSystem {
+		if agentCompletionEventNames[strings.ToLower(eventName)] {
+			eventType = events.TypeTaskCompleted
+		}
+	}
+	metadata := map[string]any{}
+	if req.Payload != nil {
+		metadata["payload"] = req.Payload
+	}
+	if req.Metadata != nil {
+		metadata["metadata"] = req.Metadata
+	}
+	metaJSON, _ := json.Marshal(metadata)
+
+	// 1. 接收即落库（event_logs，含 event_name/content/channel，可查可审计）
+	eventID, err := s.database.InsertEventLog(eventName, eventType, channel,
+		content, source, sessionID, string(metaJSON), createdAt)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+
+	// 2. 转成内部 Event 走既有事件总线（pipeline.HandleEvent 消费）。
+	// payload 扁平且键恒定：event_id/event_name/content/channel/source/timestamp +
+	// payload/metadata（原始 dict 原样存放，空则空 dict）。
+	payloadOut := map[string]any{
+		"event_id": eventID, "event_name": eventName,
+		"channel": channel, "source": source, "content": content,
+		"timestamp": createdAt,
+		"payload":   orEmptyMap(req.Payload), "metadata": orEmptyMap(req.Metadata),
+	}
+	if eventType == events.TypeTaskCompleted {
+		// agent hook 完成通知：payload 字段提升到事件顶层，供完成汇报链路直接读取
+		hook := orEmptyMap(req.Payload)
+		out := ""
+		if v, ok := hook["output"].(string); ok {
+			out = v
+		} else if v, ok := hook["output_tail"].(string); ok {
+			out = v
+		}
+		r := []rune(out)
+		if len(r) > 3000 {
+			out = string(r[len(r)-3000:])
+		}
+		if _, ok := hook["output_tail"]; !ok {
+			hook["output_tail"] = out
+		}
+		if _, ok := hook["output"]; !ok {
+			hook["output"] = out
+		}
+		if _, ok := hook["agent"]; !ok {
+			hook["agent"] = source
+		}
+		if _, ok := hook["task_id"]; !ok {
+			hook["task_id"] = ""
+		}
+		if _, ok := hook["duration_ms"]; !ok {
+			hook["duration_ms"] = 0 // describe() 会做 /1000，缺省兜 0 防 nil
+		}
+		for k, v := range hook {
+			payloadOut[k] = v
+		}
+	}
+	if err := s.bus.Emit(events.Event{
+		Type: eventType, SessionID: sessionID, Name: eventName,
+		Channel: channel, Source: source, Content: content,
+		EventID: eventID, Payload: payloadOut, Metadata: orEmptyMap(req.Metadata),
+	}); err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	fmt.Printf("[events] 外部事件已接收 id=%d name=%s channel=%s session=%s\n",
+		eventID, eventName, channel, sessionID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "event_id": eventID, "status": "accepted",
+		"type": eventType, "channel": channel, "session_id": sessionID,
+		"received_at": createdAt,
+	})
+}
+
+var allowedEventTypes = map[string]bool{
+	events.TypeUserMessage: true, events.TypeTaskCompleted: true,
+	events.TypeEmail: true, events.TypeSystem: true,
+}
+
+func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
+	limit := clampInt(queryInt(r, "limit", 50), 1, 200)
+	eventName := r.URL.Query().Get("event_name")
+	rows, err := s.database.ListEventLogs(limit, eventName)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if rows == nil {
+		rows = []map[string]any{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total_shown": len(rows), "limit": limit,
+		"event_name": eventName, "events": rows,
+	})
+}
+
+// ---------- /api/history /api/messages ----------
+
+func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
+	sessionID := queryDefault(r, "session_id", s.cfg.SharedSessionID)
+	limit := clampInt(queryInt(r, "limit", 100), 1, 500)
+	msgs, err := s.database.GetHistory(sessionID, limit)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id": sessionID, "messages": s.withAttachments(msgs),
+	})
+}
+
+func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
+	sessionID := queryDefault(r, "session_id", s.cfg.SharedSessionID)
+	afterID := int64(queryInt(r, "after_id", 0))
+	limit := clampInt(queryInt(r, "limit", 50), 1, 200)
+	msgs, err := s.database.GetMessagesAfter(afterID, sessionID, limit)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id": sessionID, "after_id": afterID, "messages": s.withAttachments(msgs),
+	})
+}
+
+// withAttachments 每条消息附 attachments 列表与 runs（输出层 + 执行记录关联）。
+func (s *Server) withAttachments(msgs []db.Message) []map[string]any {
+	out := make([]map[string]any, 0, len(msgs))
+	for _, m := range msgs {
+		atts, err := s.database.AttachmentsForMessage(m.ID)
+		if err != nil || atts == nil {
+			atts = []db.Attachment{}
+		}
+		attViews := make([]map[string]any, 0, len(atts))
+		for i := range atts {
+			attViews = append(attViews, (&atts[i]).ToAPI())
+		}
+		runs, _ := s.database.GetRunsForMessage(m.ID)
+		runMaps := make([]map[string]any, 0, len(runs))
+		for i := range runs {
+			runMaps = append(runMaps, db.RunToMap(&runs[i]))
+		}
+		var agentName any
+		if m.AgentName != nil {
+			agentName = *m.AgentName
+		}
+		out = append(out, map[string]any{
+			"id": m.ID, "session_id": m.SessionID, "role": m.Role,
+			"agent_name": agentName, "content": m.Content,
+			"channel": m.Channel, "created_at": m.CreatedAt,
+			"attachments": attViews, "runs": runMaps,
+		})
+	}
+	return out
+}
+
+// ---------- /api/tasks ----------
+
+func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID   string `json:"session_id"`
+		Content     string `json:"content"`
+		CallbackURL string `json:"callback_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "请求体必须是 JSON"})
+		return
+	}
+	content := strings.TrimSpace(req.Content)
+	if content == "" {
+		writeJSON(w, 400, map[string]any{"error": "消息不能为空"})
+		return
+	}
+	// 小满的设计：所有渠道共享同一会话；渠道来源用 channel 显式标识
+	task, err := s.queue.CreateTask(s.cfg.SharedSessionID, content, req.CallbackURL, nil, "web")
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, s.taskView(task))
+}
+
+// handleTaskUpload Web 输入侧（multipart/form-data）：文本 + 附件上传。
+func (s *Server) handleTaskUpload(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "multipart/form-data 解析失败"})
+		return
+	}
+	sessionID := r.FormValue("session_id")
+	if sessionID == "" {
+		sessionID = "default"
+	}
+	content := strings.TrimSpace(r.FormValue("content"))
+	callbackURL := r.FormValue("callback_url")
+	files := r.MultipartForm.File["files"]
+	if content == "" && len(files) == 0 {
+		writeJSON(w, 400, map[string]any{"error": "消息与附件至少提供一项"})
+		return
+	}
+	var tokens []string
+	for _, fh := range files {
+		f, err := fh.Open()
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("%s: %v", fh.Filename, err)})
+			return
+		}
+		data, err := ioReadAll(f)
+		f.Close()
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("%s: %v", fh.Filename, err)})
+			return
+		}
+		att, err := iolayers.SaveUpload(s.database, data, fh.Filename, "web",
+			fh.Header.Get("Content-Type"), "")
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("%s: %v", fh.Filename, err)})
+			return
+		}
+		tokens = append(tokens, att.Token)
+	}
+	task, err := s.queue.CreateTask(sessionID, content, callbackURL, tokens, "web")
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	view := s.taskView(task)
+	view["attachment_tokens"] = tokens
+	writeJSON(w, http.StatusAccepted, view)
+}
+
+func (s *Server) handleTaskList(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.URL.Query().Get("session_id")
+	limit := clampInt(queryInt(r, "limit", 50), 1, 200)
+	offset := maxInt(queryInt(r, "offset", 0), 0)
+	rows, err := s.database.ListTasks(sessionID, limit, offset, "")
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	views := make([]map[string]any, 0, len(rows))
+	for _, t := range rows {
+		views = append(views, s.taskView(t))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total_shown": len(views), "limit": limit, "offset": offset,
+		"session_id": sessionID, "tasks": views,
+	})
+}
+
+func (s *Server) handleUnfinishedTasks(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.URL.Query().Get("session_id")
+	rows, err := s.database.UnfinishedTasks(sessionID)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	views := make([]map[string]any, 0, len(rows))
+	for _, t := range rows {
+		views = append(views, s.taskView(t))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session_id": sessionID, "tasks": views})
+}
+
+func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("task_id")
+	task, err := s.database.GetTask(id)
+	if err != nil || task.ID == "" {
+		writeJSON(w, 404, map[string]any{"error": "任务不存在"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.taskView(task))
+}
+
+func (s *Server) handleTaskCancel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("task_id")
+	row, stoppingRuns, err := s.queue.CancelTask(id)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	if row == nil || row.ID == "" {
+		writeJSON(w, 404, map[string]any{"error": "任务不存在"})
+		return
+	}
+	view := s.taskView(*row)
+	if stoppingRuns == nil {
+		stoppingRuns = []int64{}
+	}
+	view["stopping_runs"] = stoppingRuns
+	writeJSON(w, http.StatusOK, view)
+}
+
+// taskView 任务出参（对应 _task_view；附上本次尝试的 agent_runs）。
+func (s *Server) taskView(t db.Task) map[string]any {
+	var runs []map[string]any
+	if t.MessageID != nil {
+		if rs, err := s.database.GetRunsForMessage(*t.MessageID); err == nil {
+			runs = make([]map[string]any, 0, len(rs))
+			for i := range rs {
+				m := db.RunToMap(&rs[i])
+				m["output_summary"] = truncateRunes(stringValue(m["output"]), 300)
+				runs = append(runs, m)
+			}
+		}
+	}
+	if runs == nil {
+		runs = []map[string]any{}
+	}
+	var sessionKey any
+	if t.SessionKey != nil {
+		sessionKey = *t.SessionKey
+	}
+	return map[string]any{
+		"id": t.ID, "session_id": t.SessionID, "content": t.Content,
+		"status": t.Status, "attempts": t.Attempts, "max_attempts": t.MaxAttempts,
+		"message_id": t.MessageID, "reply_message_id": t.ReplyMessageID,
+		"result": t.Result, "error": t.Error, "callback_url": t.CallbackURL,
+		"created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
+		"started_at": t.StartedAt, "finished_at": t.FinishedAt,
+		"duration_ms": t.DurationMs, "session_key": sessionKey, "channel": t.Channel,
+		"runs": runs,
+	}
+}
+
+// ---------- /api/agent_sessions ----------
+
+func (s *Server) handleAgentSessionsList(w http.ResponseWriter, r *http.Request) {
+	status := r.URL.Query().Get("status")
+	agent := r.URL.Query().Get("agent")
+	limit := clampInt(queryInt(r, "limit", 50), 1, 200)
+	rows, err := s.database.ListAgentSessions(status, agent, "", limit)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if rows == nil {
+		rows = []db.AgentSession{}
+	}
+	sessions := make([]db.AgentSession, 0, len(rows))
+	sessions = append(sessions, rows...)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total_shown": len(sessions), "limit": limit,
+		"status": status, "agent": agent, "sessions": sessions,
+	})
+}
+
+func (s *Server) handleAgentSessionGet(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("session_row_id"), 10, 64)
+	if err != nil {
+		errJSON(w, 400, "session id 不合法")
+		return
+	}
+	row, err := s.database.GetAgentSession(id)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if row == nil {
+		writeJSON(w, 404, map[string]any{"error": "session 不存在"})
+		return
+	}
+	writeJSON(w, http.StatusOK, row)
+}
+
+func (s *Server) handleAgentSessionClose(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("session_row_id"), 10, 64)
+	if err != nil {
+		errJSON(w, 400, "session id 不合法")
+		return
+	}
+	row, err := s.database.CloseAgentSession(id, "closed_by_api")
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if row == nil {
+		writeJSON(w, 404, map[string]any{"error": "session 不存在"})
+		return
+	}
+	writeJSON(w, http.StatusOK, row)
+}
+
+func (s *Server) handleAgentSessionStop(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CLISessionID string `json:"cli_session_id"`
+		Reason       string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.CLISessionID == "" {
+		errJSON(w, 400, "cli_session_id 不能为空")
+		return
+	}
+	reason := req.Reason
+	if reason == "" {
+		reason = "用户变更内容，已停止"
+	}
+	stopped := s.engine.StopCLISession(req.CLISessionID, reason, true)
+	if stopped == nil {
+		stopped = []int64{}
+	}
+	var stoppingRunIDs []int64
+	if rows, err := s.database.RunningRunsByCLISession(req.CLISessionID); err == nil {
+		for i := range rows {
+			if rows[i].Status == "stopping" {
+				stoppingRunIDs = append(stoppingRunIDs, rows[i].ID)
+			}
+		}
+	}
+	if stoppingRunIDs == nil {
+		stoppingRunIDs = []int64{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cli_session_id": req.CLISessionID, "stopped_run_ids": stopped,
+		"stopped": len(stopped) > 0, "reason": reason,
+		"stopping_run_ids": stoppingRunIDs,
+	})
+}
+
+// ---------- 设置 ----------
+
+func (s *Server) handleSettingsGet(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settings":                 settings.PublicView(),
+		"llm_configured":           s.cfg.LLMConfigured(),
+		"dingtalk_channel_enabled": s.cfg.DingtalkChannelEnabled(),
+	})
+}
+
+func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
+	var payload map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	errors := settings.Save(payload)
+	if len(errors) > 0 {
+		writeJSON(w, 400, map[string]any{"error": "校验失败", "errors": errors})
+		return
+	}
+	// 钉钉相关字段变化时重连通道（无需重启服务）；其他配置即时生效
+	touched := settings.Flatten(payload)
+	touchedDingtalk := false
+	for k := range touched {
+		if strings.HasPrefix(k, "dingtalk.") {
+			touchedDingtalk = true
+			break
+		}
+	}
+	if touchedDingtalk {
+		s.restartDingtalkChannel()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "settings": settings.PublicView(),
+		"dingtalk_channel_enabled": s.cfg.DingtalkChannelEnabled(),
+	})
+}
+
+// restartDingtalkChannel 钉钉配置变更后重连通道（stop → 重置 enabled → start）。
+func (s *Server) restartDingtalkChannel() {
+	s.dingtalkCh.Stop()
+	s.dingtalkCh.ResetEnabled()
+	if err := s.dingtalkCh.Start(); err != nil {
+		fmt.Printf("[dingtalk] 通道重连失败（配置已保存）: %v\n", err)
+	}
+}
+
+func (s *Server) handleSettingsTestDingtalk(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	appKey := strFromBody(body, "app_key")
+	if appKey == "" {
+		appKey = s.cfg.DingtalkAppKey
+	}
+	appSecret := strFromBody(body, "app_secret")
+	if appSecret == "" {
+		appSecret = s.cfg.DingtalkAppSecret
+	}
+	if appKey == "" || appSecret == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false, "message": "app_key / app_secret 未填写（留空时用已保存值，当前也没有）"})
+		return
+	}
+	tokenURL := fmt.Sprintf("%s/gettoken?appkey=%s&appsecret=%s",
+		s.cfg.DingtalkOAPIBase, queryEscape(appKey), queryEscape(appSecret))
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Get(tokenURL)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": "连接失败：" + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	var data map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&data)
+	if resp.StatusCode == 200 && data["access_token"] != nil && data["access_token"] != "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "message": "钉钉凭据有效（gettoken 成功）"})
+		return
+	}
+	errmsg := ""
+	if v, ok := data["errmsg"].(string); ok {
+		errmsg = v
+	} else if v, ok := data["message"].(string); ok {
+		errmsg = v
+	}
+	if errmsg == "" {
+		errmsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": false, "message": "gettoken 失败：" + errmsg})
+}
+
+func strFromBody(body map[string]any, key string) string {
+	if body == nil {
+		return ""
+	}
+	s, _ := body[key].(string)
+	return strings.TrimSpace(s)
+}
+
+func (s *Server) handleSettingsTestLLM(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	baseURL := strFromBody(body, "base_url")
+	if baseURL == "" {
+		baseURL = s.cfg.LLMBaseURL
+	}
+	apiKey := strFromBody(body, "api_key")
+	if apiKey == "" {
+		apiKey = s.cfg.LLMAPIKey
+	}
+	model := strFromBody(body, "model")
+	if model == "" {
+		model = s.cfg.LLMModel
+	}
+	if apiKey == "" || model == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": "api_key / model 未配置"})
+		return
+	}
+	if baseURL != "" {
+		// 只探测可达性，404/401 也算通
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Get(baseURL)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": false, "message": "端点不可达：" + err.Error()})
+			return
+		}
+		resp.Body.Close()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": fmt.Sprintf("端点可达（HTTP %d）；api_key/model 已填，保存后调度即用", resp.StatusCode)})
+		return
+	}
+	// deepseek/dashscope 官方 provider 无需 base_url
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "message": "api_key/model 已填（官方 provider，无需 base_url）"})
+}
+
+// ---------- 渠道回调 ----------
+
+func (s *Server) handleDingtalkCallback(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	result := s.dingtalkCh.HandleHTTPCallback(body)
+	if errMsg, ok := result["error"].(string); ok && errMsg != "" {
+		writeJSON(w, 400, result)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) handleWechatCallback(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	result := s.wechatCh.HandleHTTPCallback(body)
+	if errMsg, ok := result["error"].(string); ok && errMsg != "" {
+		writeJSON(w, 400, result)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) handleWechatQRRefresh(w http.ResponseWriter, _ *http.Request) {
+	result := s.wechatCh.RefreshQRCode()
+	if ok, _ := result["ok"].(bool); !ok {
+		writeJSON(w, 400, result)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// ---------- 附件下载 ----------
+
+func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	att, err := s.database.GetAttachmentByToken(token)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if att == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "附件不存在"})
+		return
+	}
+	if st, ferr := os.Stat(att.LocalPath); ferr != nil || st.IsDir() {
+		writeJSON(w, http.StatusGone, map[string]any{"error": "附件文件已不存在"})
+		return
+	}
+	w.Header().Set("Content-Type", att.Mime)
+	w.Header().Set("Content-Disposition",
+		fmt.Sprintf("attachment; filename*=UTF-8''%s", queryEscape(att.OrigName)))
+	http.ServeFile(w, r, att.LocalPath)
+}
+
+// Stop 等待后台任务退出（占位；优雅关闭由 main 统一协调）。
+func (s *Server) Stop() {}

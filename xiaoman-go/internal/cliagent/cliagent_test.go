@@ -1,8 +1,11 @@
 package cliagent
 
 import (
+	"slices"
 	"strings"
 	"testing"
+
+	"xiaoman/internal/config"
 )
 
 func TestComposePrompt(t *testing.T) {
@@ -48,6 +51,32 @@ func TestBuildArgv(t *testing.T) {
 	argvClaude := buildArgv(specs["claude"], "/tmp/w", "fixed-id", false)
 	if !containsStr(argvClaude, "--session-id") || !containsStr(argvClaude, "fixed-id") {
 		t.Fatalf("force id argv wrong: %v", argvClaude)
+	}
+}
+
+func TestOpenCodeDispatchModel(t *testing.T) {
+	t.Setenv("AGENT_HUB_ENV_FILE", t.TempDir()+"/missing.env")
+	t.Setenv("AGENT_HUB_OPENCODE_MODEL", " provider/env ")
+	e := &Engine{cfg: config.Load()}
+	const requested = "moss/nex-n2.6"
+	if model := e.dispatchModel("opcnode", " "); model != "provider/env" {
+		t.Fatalf("env model = %q", model)
+	}
+	if model := e.dispatchModel("opcnode", " "+requested+" "); model != requested {
+		t.Fatalf("explicit model = %q", model)
+	}
+	if model := e.dispatchModel("codex", requested); model != "" {
+		t.Fatalf("OpenCode model leaked into another agent: %q", model)
+	}
+	spec := e.cfg.AgentSpecs()["opcnode"]
+	argv := e.runArgv(spec, "opcnode", "/work", "ses_test", true, requested)
+	if !slices.Equal(argv[1:], []string{"acp", "--cwd", "/work", "--resume", "ses_test", "--model", requested}) {
+		t.Fatalf("unexpected resume argv: %v", argv)
+	}
+	e.cfg.OpenCodeModel = ""
+	argv = e.runArgv(spec, "opcnode", "/work", "", false, e.dispatchModel("opcnode", ""))
+	if !slices.Equal(argv[1:], []string{"acp", "--cwd", "/work"}) {
+		t.Fatalf("unexpected no-model argv: %v", argv)
 	}
 }
 

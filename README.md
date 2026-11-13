@@ -100,13 +100,18 @@ CLI 在 `agent_workspace/<session_id>/` 目录内以**可写权限**执行
 ### opcnode（OpenCode，ACP 接入）
 
 `opcnode` 不是一次性跑 `opencode` CLI，而是以 **ACP（Agent Client Protocol）** 接入：
-`app/acp_runner.py` 充当 ACP client，拉起 `opencode acp`（stdio 行分隔 JSON-RPC，协议 v1），
+Go 版用 `xiaoman acp`（Python 回滚版用 `app/acp_runner.py`）充当 ACP client，拉起 `opencode acp`（stdio 行分隔 JSON-RPC，协议 v1），
 按 `initialize → session/new 或 session/load → session/prompt` 完成一次派发，流式转发
 `session/update` 到 run 日志。要点：
 
 - **无人值守权限放行**：对 `session/request_permission` 自动选择 allow 选项，不改 opencode 全局配置；
 - **session 复用**：session id（`ses_…`）由 OpenCode 生成，首次执行后解析落库，后续同一件事
   经 `session/load` 续接（必须同工作目录；目录不一致/加载失败时自动降级新建并轮换登记的 id）；
+- **按任务选模型（Go 版）**：`run_opcnode` 的可选参数 `model` 接受完整的 `provider/model`，例如
+  `{"task":"检查项目构建","model":"moss/nex-n2.6"}`。优先使用任务参数，其次使用 `AGENT_HUB_OPENCODE_MODEL`；
+  两者留空时不改会话配置。指定时在建/加载会话后通过 `session/set_config_option` 设置，不修改 OpenCode 全局配置。
+  设置被拒时会记录原因，并继续发送任务；实际模型以 OpenCode 回传的会话配置为准，读不到时标记「未能确认」。
+  直接使用 `@opcnode` 时可用环境变量默认值，任务正文里的模型名不会触发选模；
 - **前置条件**：模型凭据沿用 opencode 自身配置，未登录先 `opencode auth login`；
   opencode 不在 PATH 时设 `OPENCODE_BIN` 绝对路径。
 
@@ -117,6 +122,7 @@ CLI 在 `agent_workspace/<session_id>/` 目录内以**可写权限**执行
 | `LLM_PROVIDER` | `openai_compatible`（默认，兼容 DeepSeek 官方/火山方舟/vLLM 等）/ `deepseek` / `dashscope` |
 | `LLM_API_KEY` / `LLM_MODEL` | 调度 LLM 凭据；留空则进入 @前缀模式 |
 | `LLM_BASE_URL` | openai_compatible 的端点地址 |
+| `AGENT_HUB_OPENCODE_MODEL` | Go 版 OpenCode 派发的可选默认模型（`provider/model`）；显式 `run_opcnode.model` 优先 |
 | `CONTEXT_MESSAGE_LIMIT` | 每次取最近多少条 DB 消息做上下文（默认 12） |
 | `HISTORY_INJECTION_ENABLED` / `HISTORY_INJECTION_MAX_MESSAGES` | 程序注入最近聊天记录：每轮事件构造模型输入时，由调度员程序从 SQLite messages 表读取最近 N 条用户/助手纯文本对话（不含思考过程与工具调用记录；agent_hook 压缩汇报保留），按「`[时间 \| 渠道] 角色: 内容`」格式拼进系统提示。默认开关 `true`、`N=30`（1~200 可调，也可在管理页「调度行为」里改，保存即时生效）；`read_chat_history` 工具仍保留用于关键词补查与超范围检索 |
 | `CLI_TIMEOUT_SECONDS` | CLI 执行超时（默认 600s），超时杀进程并记录 `timeout` |

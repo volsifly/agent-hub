@@ -14,6 +14,7 @@ import (
 	"xiaoman/internal/agentsessions"
 	"xiaoman/internal/breaker"
 	"xiaoman/internal/cliproc"
+	"xiaoman/internal/config"
 	"xiaoman/internal/db"
 	"xiaoman/internal/events"
 )
@@ -159,16 +160,16 @@ type RunSummary struct {
 // status="running"（已 detached 拉起）或 "queued"（同 cli_session 有执行在跑且 policy=queue）。
 func (e *Engine) RunCLIAgent(agentName, task, sessionID string, messageID *int64,
 	workdirOverride, sessionKey, taskID, sessionPolicy string,
-	forceNewSession, allowFallback bool) (*RunSummary, error) {
+	forceNewSession, allowFallback bool, model string) (*RunSummary, error) {
 	unlock := e.lock()
 	defer unlock()
 	return e.startCLIRunLocked(agentName, task, sessionID, messageID,
-		workdirOverride, sessionKey, taskID, sessionPolicy, forceNewSession, allowFallback)
+		workdirOverride, sessionKey, taskID, sessionPolicy, forceNewSession, allowFallback, model)
 }
 
 func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID *int64,
 	workdirOverride, sessionKey, taskID, sessionPolicy string,
-	forceNewSession, allowFallback bool) (*RunSummary, error) {
+	forceNewSession, allowFallback bool, model string) (*RunSummary, error) {
 	cfg := e.cfg
 	specs := cfg.AgentSpecs()
 	spec, ok := specs[agentName]
@@ -210,7 +211,7 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 	if !reused && resolved.CanResume && spec.Session != nil && len(spec.Session.ForceIDArgv) > 0 {
 		cliSessionID = agentsessions.GenerateCLISessionID()
 	}
-	argv := injectPermissionArgs(cfg, agentName, buildArgv(spec, workdir, cliSessionID, reused))
+	argv := e.runArgv(spec, agentName, workdir, cliSessionID, reused, model)
 	// session 行派发即落库（不只执行结束才写）：并发派发才能在此刻查到可复用 session
 	if cliSessionID != "" {
 		agentsessions.RecordUsage(e.database, resolved, cliSessionID, taskID, messageID)
@@ -286,6 +287,9 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 		},
 		"env": map[string]any{"npm_config_prefix": npmPrefix},
 	}
+	if model != "" && agentName == "opcnode" {
+		meta["payload"].(map[string]any)["requested_model"] = model
+	}
 	if err := cliproc.WriteJSON(metaPath, meta); err != nil {
 		return nil, err
 	}
@@ -320,6 +324,14 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 	logf("run#%d 已提交（status=%s，pid=%v），调度员不轮询不监视，等待钩子返回（hook → %s）",
 		runID, summary.Status, pid, cfg.HookURL)
 	return summary, nil
+}
+
+func (e *Engine) runArgv(spec *config.AgentSpec, agentName, workdir, cliSessionID string, reused bool, model string) []string {
+	argv := injectPermissionArgs(e.cfg, agentName, buildArgv(spec, workdir, cliSessionID, reused))
+	if agentName == "opcnode" && model != "" {
+		argv = append(argv, "--model", model) // xiaoman acp 的参数，不转发给 opencode acp
+	}
+	return argv
 }
 
 func queueKeyOf(sessionID, cliSessionID string) string {
@@ -369,8 +381,8 @@ func (e *Engine) promoteNextQueued(queueKey string) *int64 {
 		if cid != "" {
 			if closed, cerr := e.database.CLISessionIsClosed(row.AgentName, cid); cerr == nil && closed {
 				spec := e.cfg.AgentSpecs()[row.AgentName]
-				argv := injectPermissionArgs(e.cfg, row.AgentName,
-					buildArgv(spec, row.Cwd, "", false))
+				model, _ := payload["requested_model"].(string)
+				argv := e.runArgv(spec, row.AgentName, row.Cwd, "", false, model)
 				meta["argv"] = argv
 				if payload != nil {
 					payload["cli_session_id"] = nil
@@ -615,6 +627,7 @@ func (e *Engine) FinalizeRunFromEvent(payload map[string]any) map[string]any {
 		agentsessions.LooksLikeResumeFailure(output) && allowFallback &&
 		breaker.BlockedReason(taskID) == "" {
 		logf("resume 疑似不被支持（agent=%s），降级新建重跑 run#%d", row.AgentName, runID)
+		model, _ := payload["requested_model"].(string)
 		go func() {
 			msgID := row.MessageID
 			if msgID == 0 {
@@ -626,7 +639,7 @@ func (e *Engine) FinalizeRunFromEvent(payload map[string]any) map[string]any {
 			}
 			if _, rerr := e.RunCLIAgent(row.AgentName, row.Task, row.SessionID,
 				msgPtr, row.Cwd, fallbackSessionKey,
-				taskID, "queue", true, false); rerr != nil {
+				taskID, "queue", true, false, model); rerr != nil {
 				logf("resume 降级重跑失败 run#%d: %v", runID, rerr)
 			}
 		}()
@@ -648,13 +661,14 @@ func (e *Engine) CheckQuotaDispatch(agent string) (bool, string) {
 // 完成回报由 hook（task_hook_runner → POST /api/events）推送；派发体系自身异常
 // （未跑起 CLI）仍投递失败事件。
 func (e *Engine) ScheduleCLIAgent(agentName, task, sessionID string, messageID *int64,
-	taskID, cwd, sessionKey, sessionPolicy string) (map[string]any, error) {
+	taskID, cwd, sessionKey, sessionPolicy, requestedModel string) (map[string]any, error) {
 	if _, ok := e.cfg.AgentSpecs()[agentName]; !ok {
 		return nil, fmt.Errorf("未知 agent：%s", agentName)
 	}
 	if !e.cfg.AgentEnabled(agentName) {
 		return nil, fmt.Errorf("agent %s 已停用", agentName)
 	}
+	model := e.dispatchModel(agentName, requestedModel)
 	workdirOverride := ""
 	if cwd != "" {
 		if abs, err := filepath.Abs(cwd); err == nil {
@@ -665,7 +679,7 @@ func (e *Engine) ScheduleCLIAgent(agentName, task, sessionID string, messageID *
 	}
 	go func() {
 		summary, err := e.RunCLIAgent(agentName, task, sessionID, messageID,
-			workdirOverride, sessionKey, taskID, sessionPolicy, false, true)
+			workdirOverride, sessionKey, taskID, sessionPolicy, false, true, model)
 		if err != nil {
 			// 派发体系自身异常（未跑起 CLI / 系统级失败）：hook 不会推送，
 			// 必须投递失败事件，避免任务无声消失
@@ -682,6 +696,16 @@ func (e *Engine) ScheduleCLIAgent(agentName, task, sessionID string, messageID *
 			summary.RunID)
 	}()
 	return map[string]any{"submitted": true, "agent": agentName, "task": task}, nil
+}
+
+func (e *Engine) dispatchModel(agentName, requested string) string {
+	if agentName != "opcnode" {
+		return ""
+	}
+	if model := strings.TrimSpace(requested); model != "" {
+		return model
+	}
+	return e.cfg.OpenCodeModel
 }
 
 // emitTaskCompleted CLI agent 执行完成钩子 → 投递任务完成事件（对应 events.emit_task_completed）。

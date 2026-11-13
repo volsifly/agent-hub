@@ -89,6 +89,7 @@ type Config struct {
 
 	// 权限放行参数（CLI_PERMISSION_ARGS，CLI_PERMISSION_ARGS_JSON 可覆盖）
 	CLIPermissionArgs map[string][]string
+	OpenCodeModel     string // 可选：未按任务指定时使用的 ACP 会话模型
 
 	// mock agent（MOCK_AGENT=1 启用）
 	MockAgentEnabled bool
@@ -303,6 +304,7 @@ func Load() *Config {
 			"claude":    {"--dangerously-skip-permissions"},
 			"codebuddy": {"-y", "--permission-mode", "bypassPermissions"},
 		},
+		OpenCodeModel: getenv("AGENT_HUB_OPENCODE_MODEL", ""),
 
 		MockAgentEnabled:     getenvBoolLoose("MOCK_AGENT", false),
 		AgentEnabledOverride: map[string]bool{},
@@ -471,12 +473,12 @@ func (c *Config) AgentSpecs() map[string]*AgentSpec {
 		},
 		"opcnode": {
 			Label:       "OpenCode (ACP)",
-			Argv:        []string{hookRunnerCommand(), "--cwd", "{workdir}", "acp"},
+			Argv:        []string{hookRunnerCommand(), "acp", "--cwd", "{workdir}"},
 			StdinPrompt: true,
 			Description: "OpenCode agent（经 ACP 接入），适合代码生成、工程实现与多步骤任务",
 			Session: &AgentSessionSpec{
-				ResumeArgv: []string{hookRunnerCommand(), "--cwd", "{workdir}",
-					"--resume", "{cli_session_id}", "acp"},
+				ResumeArgv: []string{hookRunnerCommand(), "acp", "--cwd", "{workdir}",
+					"--resume", "{cli_session_id}"},
 			},
 		},
 	}

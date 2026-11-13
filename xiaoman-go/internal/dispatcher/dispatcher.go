@@ -438,6 +438,11 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 				" 必须从下面原样选一个，不要新造名字；确实是全新事情才另起新 key）：\n" +
 				strings.Join(lines, "\n"))
 		}
+		if name == "opcnode" {
+			t, derr := utils.InferTool(toolName, doc, d.makeOpenCodeDispatchTool(req))
+			add1(t, derr, toolName)
+			continue
+		}
 		t, derr := utils.InferTool(toolName, doc, d.makeDispatchTool(req, name))
 		add1(t, derr, toolName)
 	}

@@ -378,6 +378,7 @@ func acpMain(argv []string) int {
 	fs := flag.NewFlagSet("acp", flag.ContinueOnError)
 	cwd := fs.String("cwd", "", "ACP session 工作目录（OpenCode 按该目录加载配置）")
 	resume := fs.String("resume", "", "复用既有 ACP session id（需与创建时同 cwd）")
+	model := fs.String("model", "", "请求 ACP 会话使用的 provider/model（可选）")
 	command := fs.String("command", "", "ACP agent 启动命令（默认 OPENCODE_BIN 或 opencode）")
 	var agentArgs agentArgsFlag
 	fs.Var(&agentArgs, "agent-arg", "附加给 agent 进程的参数（默认 ['acp']，可重复）")
@@ -391,7 +392,7 @@ func acpMain(argv []string) int {
 		return 2
 	}
 	opts := acp.Options{
-		Cwd: *cwd, Resume: *resume, Command: *command, AgentArgs: agentArgs,
+		Cwd: *cwd, Resume: *resume, Model: *model, Command: *command, AgentArgs: agentArgs,
 		InitTimeout:   time.Duration(*initTimeout * float64(time.Second)),
 		PromptTimeout: time.Duration(*promptTimeout * float64(time.Second)),
 	}

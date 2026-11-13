@@ -8,6 +8,7 @@
 //	spawn `opencode acp`
 //	  → initialize 握手
 //	  → session/new（新任务）或 session/load（复用既有 session，必须同 cwd）
+//	  → session/set_config_option（可选：按任务指定 OpenCode 模型）
 //	  → session/prompt 发送任务（stdin 读入），流式转发 session/update 到 stdout
 //	  → 对 session/request_permission 自动选放行选项（无人值守，不卡审批）
 //	  → prompt 结束后打印 session_id=… 与统计，按 stopReason 决定退出码
@@ -38,6 +39,7 @@ func filepathAbs(p string) (string, error) { return filepath.Abs(p) }
 type Options struct {
 	Cwd           string
 	Resume        string
+	Model         string // provider/model；为空则不修改会话配置
 	Command       string // 缺省 OPENCODE_BIN 或 opencode
 	AgentArgs     []string
 	InitTimeout   time.Duration
@@ -46,6 +48,7 @@ type Options struct {
 
 // Run 一次性适配器主流程，返回退出码（对应 acp_runner.main）。
 func Run(opts Options) int {
+	model := strings.TrimSpace(opts.Model)
 	bin := opts.Command
 	if bin == "" {
 		bin = os.Getenv("OPENCODE_BIN")
@@ -89,6 +92,21 @@ func Run(opts Options) int {
 		fmt.Printf("[acp] ❌ %v\n", err)
 		return 1
 	}
+	var modelErr error
+	var actualModel string
+	if model != "" {
+		// 钩子只保留输出尾部；即使任务失败或输出很长，仍要带上选模结果。
+		defer func() {
+			fmt.Printf("\n[acp] 请求模型：%s\n", model)
+			if modelErr != nil {
+				fmt.Printf("[acp] 模型设置失败：%v\n", modelErr)
+			}
+			if actualModel == "" {
+				actualModel = "未能确认"
+			}
+			fmt.Printf("[acp] 实际生效模型：%s\n", actualModel)
+		}()
+	}
 	// SIGTERM → 取消会话并退出（对齐 Python 版 signal 处理）
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
@@ -129,9 +147,10 @@ func Run(opts Options) int {
 		authMethods, _ = init["authMethods"].([]any)
 
 		// 2) session 建立：复用 → session/load；失败降级 session/new（带标记）
+		var sessionConfig map[string]any
 		if opts.Resume != "" {
 			conn.setMute(true)
-			_, err := conn.request("session/load", map[string]any{
+			res, err := conn.request("session/load", map[string]any{
 				"cwd": cwd, "sessionId": opts.Resume, "mcpServers": []any{},
 			}, initTimeout)
 			conn.setMute(false)
@@ -139,6 +158,7 @@ func Run(opts Options) int {
 				fmt.Printf("[acp] session_load_failed: %v\n", err)
 				fmt.Println("[acp] 降级为新建 session（本任务继续执行，不中断）")
 			} else {
+				sessionConfig = res
 				conn.sid = opts.Resume
 				fmt.Printf("[acp] session load ok: %s\n", conn.sid)
 			}
@@ -159,10 +179,17 @@ func Run(opts Options) int {
 				return 1
 			}
 			conn.sid = sid
+			sessionConfig = res
 			fmt.Printf("[acp] session new ok: %s\n", sid)
 		}
 		// session id 立即落行（先于任务输出，parse_cli_session_id 首个命中即它）
 		fmt.Printf("session_id=%s\n", conn.sid)
+		if model != "" {
+			actualModel, modelErr = selectSessionModel(conn, sessionConfig, model, min(initTimeout, 10*time.Second))
+			if modelErr != nil {
+				fmt.Printf("[acp] WARNING 模型设置失败：%v；继续执行本次任务\n", modelErr)
+			}
+		}
 
 		// 3) 发送任务并等待完成
 		fmt.Printf("[acp] prompt 已发送（chars=%d），开始执行…\n\n", len(task))
@@ -196,6 +223,41 @@ func Run(opts Options) int {
 		// cancelled / max_tokens / 其他：一律按失败收尾（外层会汇报输出节选）
 		return 1
 	}
+}
+
+func selectSessionModel(conn *Connection, sessionConfig map[string]any, requested string, timeout time.Duration) (string, error) {
+	res, err := conn.request("session/set_config_option", map[string]any{
+		"sessionId": conn.sid, "configId": "model", "value": requested,
+	}, timeout)
+	if err != nil {
+		// 明确拒绝时沿用会话原模型；超时等传输错误无法确认是否已修改。
+		if clientErr, ok := err.(*ClientError); ok && clientErr.rpcRejected {
+			return sessionModel(sessionConfig), err
+		}
+		return "", err
+	}
+	actual := sessionModel(res)
+	if actual != "" && actual != requested {
+		return actual, fmt.Errorf("OpenCode 回传的模型为 %s（请求 %s）", actual, requested)
+	}
+	// 不把成功响应里缺失的模型值脑补成请求值。
+	return actual, nil
+}
+
+func sessionModel(config map[string]any) string {
+	options, _ := config["configOptions"].([]any)
+	for _, raw := range options {
+		option, _ := raw.(map[string]any)
+		if option["id"] == "model" {
+			value, _ := option["currentValue"].(string)
+			if value != "" {
+				return value
+			}
+		}
+	}
+	models, _ := config["models"].(map[string]any)
+	value, _ := models["currentModelId"].(string)
+	return value
 }
 
 func exitCodeOf(err error) int {
@@ -236,8 +298,9 @@ func absPath(p string) (string, error) {
 
 // ClientError ACP 流程失败（含 agent 进程异常退出 / 协议错误）。
 type ClientError struct {
-	Msg      string
-	ExitCode int
+	Msg         string
+	ExitCode    int
+	rpcRejected bool
 }
 
 func (e *ClientError) Error() string { return e.Msg }
@@ -581,7 +644,7 @@ func (c *Connection) request(method string, params map[string]any,
 			code := em["code"]
 			message, _ := em["message"].(string)
 			return nil, &ClientError{
-				Msg: fmt.Sprintf("ACP %s 出错 code=%v message=%s", method, code, message)}
+				Msg: fmt.Sprintf("ACP %s 出错 code=%v message=%s", method, code, message), rpcRejected: true}
 		}
 		result, _ := resp["result"].(map[string]any)
 		if result == nil {

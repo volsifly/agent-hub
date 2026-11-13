@@ -264,7 +264,7 @@ func (p *Pipeline) HandleUserMessage(ctx context.Context, sessionID, content, ta
 		} else {
 			spec := p.cfg.AgentSpecs()[agentName]
 			_, derr := p.engine.ScheduleCLIAgent(agentName, task, sessionID, &messageID,
-				taskID, "", "", "queue")
+				taskID, "", "", "queue", "")
 			if derr != nil {
 				replyText = "派发失败：" + derr.Error()
 			} else {

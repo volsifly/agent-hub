@@ -318,7 +318,7 @@ func (d *Dispatcher) makeSelfEvolve(req HandleRequest) func(context.Context, sel
 			"2. 在输出末尾列出修改的文件与改动要点；\n"+
 			"3. 不要重启服务（由调度员决定何时重启生效）。", selfEvolveBrief, args.Goal)
 		if _, err := d.engine.ScheduleCLIAgent(agent, task, req.SessionID, req.MessageID,
-			req.TaskID, d.cfg.BaseDir, "", "queue"); err != nil {
+			req.TaskID, d.cfg.BaseDir, "", "queue", ""); err != nil {
 			return "派发失败：" + err.Error(), nil
 		}
 		return ("已后台提交给 " + agent + " 执行程序进化（工作目录=项目根目录）。" +
@@ -615,38 +615,53 @@ type dispatchArgs struct {
 	SessionPolicy string `json:"session_policy" jsonschema:"可选，默认 \"queue\"（排队串行）；传 \"restart\" 表示用户要变更/重做该 session 正在做的事。"`
 }
 
+type openCodeDispatchArgs struct {
+	dispatchArgs
+	Model string `json:"model,omitempty" jsonschema:"OpenCode 的可选模型全名（provider/model）。留空时采用 AGENT_HUB_OPENCODE_MODEL 或 OpenCode 默认模型。"`
+}
+
+func (d *Dispatcher) makeOpenCodeDispatchTool(req HandleRequest) func(context.Context, openCodeDispatchArgs) (string, error) {
+	return func(_ context.Context, args openCodeDispatchArgs) (string, error) {
+		return d.dispatchCLI(req, "opcnode", args.dispatchArgs, args.Model)
+	}
+}
+
 // makeDispatchTool 生成某 agent 的派发闭包（绑定本轮上下文）。
 func (d *Dispatcher) makeDispatchTool(req HandleRequest, agentName string) func(context.Context, dispatchArgs) (string, error) {
 	return func(_ context.Context, args dispatchArgs) (string, error) {
-		// 熔断/退避/停止期间拒绝派发：不给调度 LLM 自动改派的机会
-		if blocked := breaker.BlockedReason(req.TaskID); blocked != "" {
-			return ("⛔ 派发被系统拒绝：" + blocked + "。请立即停止尝试改派任何 agent 执行此任务，" +
-				"如实告知用户：已熔断（CLI 层启动失败），请用户检查环境后再发新任务；" +
-				"不要无人值守地重试。"), nil
-		}
-		// 额度预检（quota_guard）：codex 7 天窗口耗尽/接近耗尽 → 拒绝派发
-		if allowed, reason := d.engine.CheckQuotaDispatch(agentName); !allowed {
-			return ("⛔ 派发被系统拒绝：" + reason +
-				" 不要反复重试派给同一 agent，也不要无人值守地轮转其他 agent。"), nil
-		}
-		task := args.Task
-		if m := workdirLineRe.FindStringSubmatch(task); m != nil {
-			declared := strings.Trim(strings.TrimSpace(m[1]), "`'\"")
-			if strings.HasPrefix(declared, "/") {
-				task = "工作区确认：" + declared + "\n" + task
-			}
-		}
-		policy := strings.ToLower(strings.TrimSpace(args.SessionPolicy))
-		if policy == "" {
-			policy = "queue"
-		}
-		if _, err := d.engine.ScheduleCLIAgent(agentName, task, req.SessionID, req.MessageID,
-			req.TaskID, "", strings.TrimSpace(args.SessionKey), policy); err != nil {
-			return "派发失败：" + err.Error(), nil
-		}
-		return (fmt.Sprintf("已后台提交给 %s（提交即返回，CLI 正在后台执行，"+
-			"完成后系统会以任务完成事件通知你汇报）。现在请给用户简短回执，不要编造执行结果。", agentName)), nil
+		return d.dispatchCLI(req, agentName, args, "")
 	}
+}
+
+func (d *Dispatcher) dispatchCLI(req HandleRequest, agentName string, args dispatchArgs, model string) (string, error) {
+	// 熔断/退避/停止期间拒绝派发：不给调度 LLM 自动改派的机会
+	if blocked := breaker.BlockedReason(req.TaskID); blocked != "" {
+		return ("⛔ 派发被系统拒绝：" + blocked + "。请立即停止尝试改派任何 agent 执行此任务，" +
+			"如实告知用户：已熔断（CLI 层启动失败），请用户检查环境后再发新任务；" +
+			"不要无人值守地重试。"), nil
+	}
+	// 额度预检（quota_guard）：codex 7 天窗口耗尽/接近耗尽 → 拒绝派发
+	if allowed, reason := d.engine.CheckQuotaDispatch(agentName); !allowed {
+		return ("⛔ 派发被系统拒绝：" + reason +
+			" 不要反复重试派给同一 agent，也不要无人值守地轮转其他 agent。"), nil
+	}
+	task := args.Task
+	if m := workdirLineRe.FindStringSubmatch(task); m != nil {
+		declared := strings.Trim(strings.TrimSpace(m[1]), "`'\"")
+		if strings.HasPrefix(declared, "/") {
+			task = "工作区确认：" + declared + "\n" + task
+		}
+	}
+	policy := strings.ToLower(strings.TrimSpace(args.SessionPolicy))
+	if policy == "" {
+		policy = "queue"
+	}
+	if _, err := d.engine.ScheduleCLIAgent(agentName, task, req.SessionID, req.MessageID,
+		req.TaskID, "", strings.TrimSpace(args.SessionKey), policy, model); err != nil {
+		return "派发失败：" + err.Error(), nil
+	}
+	return (fmt.Sprintf("已后台提交给 %s（提交即返回，CLI 正在后台执行，"+
+		"完成后系统会以任务完成事件通知你汇报）。现在请给用户简短回执，不要编造执行结果。", agentName)), nil
 }
 
 // ---------- 小工具 ----------

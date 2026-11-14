@@ -63,6 +63,10 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
 .modal { position:fixed; inset:0; background:rgba(6,10,18,.62); display:flex;
          align-items:flex-start; justify-content:center; z-index:50;
          overflow:auto; padding:44px 12px; }
+/* 修复：.modal 的 display:flex 与 .hidden 的 display:none 同优先级且声明在后，
+   会覆盖 hidden，导致 #ws-modal 初始就显示且 wsCloseModal 关不掉；
+   提高选择器优先级，确保 hidden 初始态与关闭逻辑生效 */
+.modal.hidden { display:none; }
 .modal-box { background:var(--card); border:1px solid var(--line);
              border-radius:10px; padding:16px 18px; width:min(880px,100%); }
 .ws-warn { background:#39331d; border:1px solid var(--warn); color:var(--warn);
@@ -724,7 +728,15 @@ async function wsOpenEdit(i, viewOnly) {
   } catch (e) { toast("加载工作区失败：" + e.message); }
 }
 function wsViewTask(i) { wsOpenEdit(i, true); }
-function wsCloseModal() { $("ws-modal").classList.add("hidden"); }
+function wsCloseModal() { $("ws-modal").classList.add("hidden"); wsDirsClose(); }
+// 点击遮罩（.modal 背板本身，而非内部 .modal-box）时关闭弹窗
+$("ws-modal").addEventListener("click", e => {
+  if (e.target === $("ws-modal")) wsCloseModal();
+});
+// 按 ESC 关闭弹窗（仅当弹窗处于打开状态）
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && !$("ws-modal").classList.contains("hidden")) wsCloseModal();
+});
 async function wsSave() {
   const payload = {
     name: $("ws.name").value.trim(),

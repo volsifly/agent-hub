@@ -2,7 +2,7 @@
 //
 // 板块：系统概览 / 任务台账（过滤/详情/重试/取消）/ 执行记录 / 定时任务 CRUD /
 // 运行日志（logs 目录尾部查看）/ Skill 管理（data/skills 查看+编辑）/
-// 记忆管理（memory.md、AGENTS.md 编辑）。
+// 记忆管理（memory.md、AGENTS.md 编辑）/ 工作区台账（workspaces 表只读分页）。
 //
 // 安全约束：只读/写白名单目录（logs/、data/skills、memory.md、AGENTS.md），
 // resolve 后前缀校验防目录穿越；覆盖写之前落 .bak.<时间戳> 备份；可选访问令牌
@@ -99,6 +99,7 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("POST /admin/api/tasks/{task_id}/cancel", guard(s.adminCancelTask))
 	mux.HandleFunc("GET /admin/api/runs", guard(s.adminListRuns))
 	mux.HandleFunc("GET /admin/api/runs/{run_id}", guard(s.adminGetRun))
+	mux.HandleFunc("GET /admin/api/workspaces", guard(s.adminListWorkspaces))
 	mux.HandleFunc("GET /admin/api/schedules", guard(s.adminListSchedules))
 	mux.HandleFunc("POST /admin/api/schedules", guard(s.adminCreateSchedule))
 	mux.HandleFunc("POST /admin/api/schedules/{job_id}/update", guard(s.adminUpdateSchedule))
@@ -437,6 +438,46 @@ func parseID(w http.ResponseWriter, raw string) int64 {
 		return -1
 	}
 	return n
+}
+
+// ---------- workspaces（工作区台账，只读） ----------
+
+// workspaceView 工作区只读出参：仅管理页展示字段（名称/路径/用途摘要/常用
+// agent/最近任务/更新时间）；task_desc 任务说明不进管理页。
+func workspaceView(w db.Workspace) map[string]any {
+	return map[string]any{
+		"id": w.ID, "name": w.Name, "path": w.Path,
+		"summary": w.Summary, "agents": w.Agents,
+		"last_task": w.LastTask, "updated_at": w.UpdatedAt,
+	}
+}
+
+// adminListWorkspaces GET /admin/api/workspaces?limit=&offset= —— workspaces 表
+// 只读分页查询。台账行数有限，直接复用既有 ListWorkspaces 读取后内存切片，
+// 不引入新的写路径，也不改表结构。
+func (s *Server) adminListWorkspaces(w http.ResponseWriter, r *http.Request) {
+	limit := clampInt(queryInt(r, "limit", 50), 1, 200)
+	offset := maxInt(queryInt(r, "offset", 0), 0)
+	rows, err := s.database.ListWorkspaces()
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	total := len(rows)
+	page := make([]map[string]any, 0, limit)
+	if offset < total {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		for _, row := range rows[offset:end] {
+			page = append(page, workspaceView(row))
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspaces": page, "count": len(page), "total": total,
+		"limit": limit, "offset": offset, "has_more": offset+len(page) < total,
+	})
 }
 
 // ---------- schedules ----------

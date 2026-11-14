@@ -41,6 +41,7 @@ th { color:var(--dim); font-weight:normal; white-space:nowrap; }
 button.act { background:transparent; color:var(--acc); border:1px solid var(--line);
              border-radius:5px; padding:2px 10px; cursor:pointer; font-size:12px; }
 button.act:hover { border-color:var(--acc); }
+button.act:disabled { opacity:.35; cursor:default; }
 button.act.danger { color:var(--err); }
 pre { background:#0b1018; border:1px solid var(--line); border-radius:6px;
       padding:10px; overflow:auto; max-height:420px; white-space:pre-wrap;
@@ -70,6 +71,7 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
     <button data-tab="agents">Agent 管理</button>
     <button data-tab="settings">设置</button>
     <button data-tab="tasks">任务</button>
+    <button data-tab="workspaces">工作区</button>
     <button data-tab="schedules">定时任务</button>
     <button data-tab="logs">运行日志</button>
     <button data-tab="skills">Skills</button>
@@ -152,6 +154,20 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
         </select>
         <button class="act" onclick="loadRuns()">刷新</button></div>
       <div id="runs-table"></div>
+    </div>
+  </section>
+
+  <section id="tab-workspaces" class="hidden">
+    <div class="card">
+      <div class="row"><b>工作区台账（workspaces 表，只读）</b>
+        <button class="act" onclick="loadWorkspaces()">刷新</button>
+        <span class="dim" id="ws-page-info"></span></div>
+      <div id="workspaces-table"></div>
+      <div class="row" style="margin-top:10px">
+        <button class="act" id="ws-prev" onclick="wsPage(-1)">上一页</button>
+        <button class="act" id="ws-next" onclick="wsPage(1)">下一页</button>
+        <span class="dim">只读展示；新增/更新工作区请用调度员的 list_workspaces / upsert_workspace / touch_workspace 工具</span>
+      </div>
     </div>
   </section>
 
@@ -297,6 +313,7 @@ document.querySelectorAll("#nav button").forEach(b => b.onclick = () => {
   document.querySelectorAll("main > section").forEach(s => s.classList.add("hidden"));
   $("tab-" + b.dataset.tab).classList.remove("hidden");
   ({overview: loadOverview, tasks: () => { loadTasks(); loadRuns(); },
+    workspaces: loadWorkspaces,
     schedules: loadSchedules,
     logs: loadLogs, skills: loadSkills, memory: loadMemory,
     channels: loadChannels, agents: loadAgents, settings: loadSettings})[b.dataset.tab]();
@@ -557,6 +574,36 @@ async function taskAct(id, act) {
     toast(act === "retry" ? "已重新入队" : "已取消");
     loadTasks();
   } catch (e) { toast("操作失败：" + e.message); }
+}
+
+// ---- 工作区（workspaces 只读台账，分页） ----
+const wsState = { limit: 20, offset: 0, total: 0 };
+async function loadWorkspaces(offset) {
+  if (typeof offset === "number") wsState.offset = Math.max(0, offset);
+  try {
+    const d = await api(`workspaces?limit=${wsState.limit}&offset=${wsState.offset}`);
+    wsState.total = d.total;
+    const rows = d.workspaces || [];
+    $("workspaces-table").innerHTML = rows.length ? `<table>
+      <tr><th>名称</th><th>绝对路径</th><th>用途摘要</th><th>常用 agent</th><th>最近任务</th><th>更新时间</th></tr>
+      ${rows.map(w => `<tr>
+        <td>${esc(w.name)}</td>
+        <td class="dim" style="max-width:300px;word-break:break-all">${esc(w.path)}</td>
+        <td class="dim" style="max-width:280px">${esc(w.summary || "-")}</td>
+        <td class="dim">${esc(w.agents || "-")}</td>
+        <td class="dim" style="max-width:280px">${esc(w.last_task || "-")}</td>
+        <td class="dim">${fmt(w.updated_at)}</td></tr>`).join("")}</table>`
+      : `<span class="dim">workspaces 表为空：暂无工作区记录。调度员登记工作区（upsert_workspace）或同步记忆台账后会自动出现在这里。</span>`;
+    const from = rows.length ? wsState.offset + 1 : 0;
+    const to = wsState.offset + rows.length;
+    $("ws-page-info").textContent = `共 ${d.total} 个工作区` +
+      (rows.length ? `，本页 ${from}-${to}` : "");
+    $("ws-prev").disabled = wsState.offset <= 0;
+    $("ws-next").disabled = !d.has_more;
+  } catch (e) { toast("工作区加载失败：" + e.message); }
+}
+function wsPage(delta) {
+  loadWorkspaces(wsState.offset + delta * wsState.limit);
 }
 
 // ---- 定时任务 ----

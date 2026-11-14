@@ -70,6 +70,17 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
            word-break:break-all; }
 td.ws-path { max-width:300px; word-break:break-all; }
 .ws-miss { color:var(--warn); cursor:help; }
+/* 新增工作区：目录浏览选择器（沿用页面变量与既有配色） */
+.ws-dirs { border:1px solid var(--line); border-radius:6px; padding:8px 10px;
+           margin:0 0 10px; background:#0b1018; }
+.ws-dirs-list { max-height:260px; overflow:auto; }
+.ws-dirs-item { display:flex; align-items:center; gap:8px; padding:3px 4px;
+                border-bottom:1px solid var(--line); font-size:13px; }
+.ws-dirs-item:last-child { border-bottom:none; }
+.ws-dirs-item .nm { cursor:pointer; flex:1; word-break:break-all; min-width:0; }
+.ws-dirs-item .nm:hover { color:var(--acc); }
+.ws-dirs-item .git { color:var(--ok); font-size:11px; border:1px solid var(--ok);
+                     border-radius:8px; padding:0 6px; }
 </style>
 </head>
 <body>
@@ -191,7 +202,19 @@ td.ws-path { max-width:300px; word-break:break-all; }
       <div class="row">
         <div class="field"><label>名称 name（唯一，必填）</label><input id="ws.name" placeholder="如 agent-hub"></div>
         <div class="field" style="flex:2"><label>路径 path（必填，绝对路径；不存在时允许保存并标注 ⚠）</label>
-          <input id="ws.path" placeholder="/home/volsifly/AI-WORK-SPACE/xxx"></div>
+          <div class="row" style="margin-bottom:0;flex-wrap:nowrap;align-items:center">
+            <input id="ws.path" placeholder="/home/volsifly/AI-WORK-SPACE/xxx" style="flex:1;min-width:0">
+            <button class="act" type="button" onclick="wsBrowseDirs()">浏览</button>
+          </div></div>
+      </div>
+      <div id="ws-dirs" class="ws-dirs hidden">
+        <div class="row" style="margin-bottom:6px;align-items:center">
+          <b style="font-size:12px;color:var(--acc)">目录浏览</b>
+          <button class="act" type="button" onclick="wsDirsUp()">上一级</button>
+          <span class="dim" id="ws-dirs-cur" style="word-break:break-all;flex:1"></span>
+          <button class="act" type="button" onclick="wsDirsClose()">收起</button>
+        </div>
+        <div id="ws-dirs-list" class="ws-dirs-list"></div>
       </div>
       <div class="row">
         <div class="field"><label>用途摘要 summary</label><input id="ws.summary"></div>
@@ -632,6 +655,7 @@ async function loadWorkspaces(offset) {
         <td class="dim" style="max-width:260px">${esc(w.last_task || "-")}</td>
         <td class="dim">${fmt(w.updated_at)}</td>
         <td style="white-space:nowrap">
+          <button class="act" data-ws-refresh="${w.id}" ${wsRefreshing.has(w.id) ? "disabled" : ""} onclick="wsRefreshSummary(${i})">${wsRefreshing.has(w.id) ? "生成中…" : "更新摘要"}</button>
           <button class="act" onclick="wsViewTask(${i})">查看</button>
           <button class="act" onclick="wsOpenEdit(${i})">编辑</button>
           <button class="act danger" onclick="wsDelete(${i})">删除</button>
@@ -744,6 +768,89 @@ async function wsDelete(i) {
     toast(`已删除工作区「${row.name}」，列表已刷新`);
     loadWorkspaces();
   } catch (e) { toast("删除失败：" + e.message); }
+}
+
+// ---- 新增工作区：目录浏览选择器（GET /admin/api/fs/dirs，只读、层层下钻） ----
+let wsDirsPath = "";      // 当前浏览目录
+let wsDirsParent = "";    // 上一级目录
+let wsDirsItems = [];     // 当前返回的子目录列表
+async function wsBrowseDirs() {
+  const panel = $("ws-dirs");
+  if (!panel.classList.contains("hidden")) { wsDirsClose(); return; }
+  panel.classList.remove("hidden");
+  // 输入框已有路径就从它开始浏览，否则后端默认返回用户 home
+  await wsLoadDirs($("ws.path").value.trim());
+}
+function wsDirsClose() { $("ws-dirs").classList.add("hidden"); }
+function wsDirsUp() {
+  if (wsDirsParent && wsDirsParent !== wsDirsPath) wsLoadDirs(wsDirsParent);
+}
+async function wsLoadDirs(path) {
+  const list = $("ws-dirs-list");
+  list.innerHTML = `<span class="dim">加载中…</span>`;
+  try {
+    const d = await api("fs/dirs" + (path ? `?path=${encodeURIComponent(path)}` : ""));
+    wsDirsPath = d.path; wsDirsParent = d.parent || ""; wsDirsItems = d.dirs || [];
+    $("ws-dirs-cur").textContent = "当前：" + d.path + (d.truncated ? "（子目录过多，仅显示前 500 个）" : "");
+    if (!wsDirsItems.length) {
+      list.innerHTML = `<span class="dim">（该目录下没有子目录）</span>`;
+      return;
+    }
+    list.innerHTML = wsDirsItems.map((dir, i) => `
+      <div class="ws-dirs-item">
+        <span class="nm" data-i="${i}" title="${esc(dir.path)}">📁 ${esc(dir.name)}</span>
+        ${dir.is_git ? `<span class="git" title="git 仓库顶层">git</span>` : ""}
+        <button class="act" type="button" data-pick="${i}">选择</button>
+      </div>`).join("");
+    // 点目录名 = 下钻；点「选择」= 把绝对路径填回输入框并收起
+    list.querySelectorAll(".nm").forEach(el => el.onclick = () => wsLoadDirs(wsDirsItems[+el.dataset.i].path));
+    list.querySelectorAll("[data-pick]").forEach(el => el.onclick = () => {
+      const dir = wsDirsItems[+el.dataset.pick];
+      $("ws.path").value = dir.path;
+      wsDirsClose();
+      toast("已选择路径：" + dir.path);
+    });
+  } catch (e) {
+    wsDirsItems = [];
+    list.innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`;
+  }
+}
+
+// ---- 工作区摘要一键刷新（POST/GET /admin/api/workspaces/{id}/refresh_summary） ----
+const wsRefreshing = new Set();  // 生成中的工作区 id（重渲染表格时保持按钮态）
+async function wsRefreshSummary(i) {
+  const row = wsRow(i);
+  if (!row) return;
+  const id = row.id;
+  try {
+    const d = await api(`workspaces/${id}/refresh_summary`, {method: "POST"});
+    wsRefreshing.add(id);
+    wsSetRefreshing(id, true);
+    toast(d.status === "running" ? "该工作区摘要已在生成中，请稍候"
+      : `已提交摘要生成（agent: ${esc(d.agent || "omp")}），完成后自动刷新摘要`);
+    wsPollSummary(id);
+  } catch (e) { toast("提交失败：" + e.message); }
+}
+async function wsPollSummary(id) {
+  try {
+    const d = await api(`workspaces/${id}/refresh_summary`);
+    if (d.status === "running") { setTimeout(() => wsPollSummary(id), 3000); return; }
+    wsRefreshing.delete(id);
+    wsSetRefreshing(id, false);
+    if (d.status === "done") { toast("摘要已更新"); loadWorkspaces(); }
+    else toast("摘要生成失败：" + (d.error || "未知原因"));
+  } catch (e) {
+    // 404（服务重启丢状态）或查询异常：结束轮询并恢复按钮
+    wsRefreshing.delete(id);
+    wsSetRefreshing(id, false);
+    toast("查询摘要状态失败：" + e.message);
+  }
+}
+function wsSetRefreshing(id, on) {
+  const btn = document.querySelector(`[data-ws-refresh="${id}"]`);
+  if (!btn) return;
+  btn.disabled = on;
+  btn.textContent = on ? "生成中…" : "更新摘要";
 }
 
 // ---- 定时任务 ----

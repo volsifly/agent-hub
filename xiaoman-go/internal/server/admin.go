@@ -107,6 +107,10 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("PUT /admin/api/workspaces/{key}", guard(s.adminUpdateWorkspace))
 	mux.HandleFunc("PATCH /admin/api/workspaces/{key}", guard(s.adminUpdateWorkspace))
 	mux.HandleFunc("DELETE /admin/api/workspaces/{key}", guard(s.adminDeleteWorkspace))
+	// 目录浏览（新增工作区选路径）+ 摘要一键刷新（异步 agent 生成，写回 summary）
+	mux.HandleFunc("GET /admin/api/fs/dirs", guard(s.adminListDirs))
+	mux.HandleFunc("POST /admin/api/workspaces/{key}/refresh_summary", guard(s.adminRefreshWorkspaceSummary))
+	mux.HandleFunc("GET /admin/api/workspaces/{key}/refresh_summary", guard(s.adminWorkspaceSummaryStatus))
 	mux.HandleFunc("GET /admin/api/schedules", guard(s.adminListSchedules))
 	mux.HandleFunc("POST /admin/api/schedules", guard(s.adminCreateSchedule))
 	mux.HandleFunc("POST /admin/api/schedules/{job_id}/update", guard(s.adminUpdateSchedule))

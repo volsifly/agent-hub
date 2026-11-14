@@ -231,9 +231,21 @@ func runServer() {
 	signalNotify(sig)
 	<-sig
 	log.Println("[server] 收到退出信号，开始优雅关闭…")
+	// 兜底看门狗：bus/queue 的 Stop 会等待在途处理，若组件不响应取消会永久卡死
+	// （进程僵死但 pm2 仍报 online，端口已不监听），超时强制退出，保证 pm2 能重新拉起。
+	go func() {
+		time.Sleep(15 * time.Second)
+		log.Println("[server] 优雅关闭超时，强制退出")
+		os.Exit(0)
+	}()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	// 优雅关闭（C）：终止所有 app-server 子进程（Manager.Close → SIGTERM→超时 SIGKILL），
+	// 保证退出后不残留常驻子进程；exec 模式下 CodexManager() 返回 nil，无操作。
+	if mgr := engine.CodexManager(); mgr != nil {
+		mgr.Close()
+	}
 	close(done)
 	wechatCh.Stop()
 	dingtalkCh.Stop()

@@ -395,7 +395,7 @@ func TestAdminWorkspacesLiveProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{cfg: &config.Config{SharedSessionID: "default",
-		StaticDir: filepath.Join("..", "..", "..", "app", "static")}, database: database}
+		StaticDir: filepath.Join("..", "..", "..", "static")}, database: database}
 
 	before := dumpLiveWorkspaces(t, database)
 	t.Logf("初始工作区 %d 条（应为线上真实记录）：", len(before))

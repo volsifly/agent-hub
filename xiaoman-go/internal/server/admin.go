@@ -63,17 +63,8 @@ func (s *Server) adminHandler() http.Handler {
 			next(w, r)
 		}
 	}
-	// 管理页 HTML（单文件原生 HTML/JS/CSS）
+	// 管理页 HTML（单文件原生 HTML/JS/CSS，已迁入 Go 版 static 目录）
 	adminHTML := filepath.Join(s.cfg.StaticDir, "admin.html")
-	if _, err := os.Stat(adminHTML); err == nil {
-		// Python 版管理页在 app/static/admin.html；若项目 static/ 里没有则
-		// 尝试 app/static 目录（与 Python 版共用同一份页面文件）
-	} else {
-		alt := filepath.Join(s.cfg.BaseDir, "app", "static", "admin.html")
-		if _, err := os.Stat(alt); err == nil {
-			adminHTML = alt
-		}
-	}
 	page := func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, adminHTML)
 	}

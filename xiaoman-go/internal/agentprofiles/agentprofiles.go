@@ -32,6 +32,8 @@ var surveyCommands = map[string][][2]string{
 	"codebuddy": {{"版本", "codebuddy --version"}, {"MCP 服务", "codebuddy mcp list"}},
 	// opcnode = OpenCode（经 ACP 接入）；models 列表截断由 runCmd 的 2000 字上限负责
 	"opcnode": {{"版本", "opencode --version"}, {"可用模型", "opencode models"}},
+	// omp = OMP（经 ACP 接入，默认 GLM-5.3-flash）
+	"omp": {{"版本", "omp --version"}, {"可用模型", "omp models"}},
 }
 
 // 会话存储目录（用于估算历史 session 数量）与 Skills 目录

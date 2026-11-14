@@ -764,6 +764,18 @@ func (d *Dispatcher) makeOpenCodeDispatchTool(req HandleRequest) func(context.Co
 	}
 }
 
+// ompDispatchArgs 与 run_opcnode 参数形态一致：task / session_key / session_policy / 可选 model。
+type ompDispatchArgs struct {
+	dispatchArgs
+	Model string `json:"model,omitempty" jsonschema:"omp 的可选模型全名（provider/model，如 zhipu-coding-plan/glm-5.3-flash）。留空时采用 AGENT_HUB_OMP_MODEL，默认 GLM-5.3-flash。"`
+}
+
+func (d *Dispatcher) makeOmpDispatchTool(req HandleRequest) func(context.Context, ompDispatchArgs) (string, error) {
+	return func(_ context.Context, args ompDispatchArgs) (string, error) {
+		return d.dispatchCLI(req, "omp", args.dispatchArgs, args.Model)
+	}
+}
+
 // makeDispatchTool 生成某 agent 的派发闭包（绑定本轮上下文）。
 func (d *Dispatcher) makeDispatchTool(req HandleRequest, agentName string) func(context.Context, dispatchArgs) (string, error) {
 	return func(_ context.Context, args dispatchArgs) (string, error) {

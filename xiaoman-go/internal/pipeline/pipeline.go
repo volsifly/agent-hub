@@ -24,10 +24,22 @@ import (
 	"xiaoman/internal/vision"
 )
 
-// @前缀直连路由：@opcnode（= opencode，经 ACP 接入）/ @opencode 别名同义
-var prefixRe = regexp.MustCompile(`(?is)^@(opcnode|opencode|codex|claude|codebuddy|mock)\b\s*(.*)`)
+// @前缀直连路由：@opcnode（= opencode，经 ACP 接入）/ @opencode 别名同义 /
+// @omp（OMP，经 ACP 接入）/ @acp（按 ACP_DEFAULT_AGENT 解析到默认 ACP agent）。
+var prefixRe = regexp.MustCompile(`(?is)^@(opcnode|opencode|omp|acp|codex|claude|codebuddy|mock)\b\s*(.*)`)
 
 var prefixAlias = map[string]string{"opencode": "opcnode"}
+
+// resolvePrefixAgent 把 @ 前缀解析为内部 agent 名；@acp 跟随配置里的默认 ACP agent。
+func (p *Pipeline) resolvePrefixAgent(name string) string {
+	if name == "acp" {
+		return p.cfg.DefaultACPAgentName()
+	}
+	if alias, ok := prefixAlias[name]; ok {
+		return alias
+	}
+	return name
+}
 
 const silentMark = "[静默]"
 
@@ -115,7 +127,8 @@ func noLLMHint() string {
 	return ("当前未配置调度 LLM（`.env` 里的 `LLM_API_KEY` / `LLM_MODEL` 为空），" +
 		"我还不能理解自然语言并自动选择 agent。\n\n请用 **@前缀** 直接指定执行者，例如：\n" +
 		"- `@codex 写一个快速排序并用示例验证`\n" +
-		"- `@codebuddy 在 workspace 里创建一个输出当前时间的脚本并运行`\n\n" +
+		"- `@codebuddy 在 workspace 里创建一个输出当前时间的脚本并运行`\n" +
+		"- `@omp 用 GLM-5.3-flash 做个任务` / `@acp 交给默认 ACP agent` / `@opcnode 交给 OpenCode`\n\n" +
 		"配置好 LLM 后，直接说需求（不加前缀）即可由我自动调度。")
 }
 
@@ -246,16 +259,13 @@ func (p *Pipeline) HandleUserMessage(ctx context.Context, sessionID, content, ta
 	// 2. 路由：@前缀直连后台提交 → LLM 事件调度 → 无 LLM 提示
 	var replyText, producer string
 	if m := prefixRe.FindStringSubmatch(strings.TrimSpace(content)); m != nil {
-		agentName := strings.ToLower(m[1])
-		if alias, ok := prefixAlias[agentName]; ok {
-			agentName = alias
-		}
+		agentName := p.resolvePrefixAgent(strings.ToLower(m[1]))
 		task := strings.TrimSpace(m[2])
 		if task == "" {
 			task = strings.TrimSpace(content)
 		}
 		if _, exists := p.cfg.AgentSpecs()[agentName]; !exists {
-			replyText = fmt.Sprintf("未知 agent：%s（可选 codex / claude / codebuddy / opcnode）", agentName)
+			replyText = fmt.Sprintf("未知 agent：%s（可选 codex / claude / codebuddy / opcnode / omp / acp）", agentName)
 		} else if !p.cfg.AgentEnabled(agentName) {
 			replyText = fmt.Sprintf("agent %s 已停用", agentName)
 		} else if allowed, reason := p.engine.CheckQuotaDispatch(agentName); !allowed {

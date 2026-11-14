@@ -1,0 +1,174 @@
+package config
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"xiaoman/internal/acp"
+)
+
+// TestNormalizeCodexMode 校验开关归一化：默认/合法值原样，非法值回退 exec 并保留原值供告警。
+func TestNormalizeCodexMode(t *testing.T) {
+	cases := []struct {
+		raw         string
+		wantMode    string
+		wantInvalid string
+	}{
+		{"appserver", "appserver", ""},
+		{"APPSERVER", "appserver", ""},
+		{" Appserver ", "appserver", ""},
+		{"exec", "exec", ""},
+		{"EXEC", "exec", ""},
+		{"", "appserver", ""},
+		{"foo", "exec", "foo"},
+		{"ClI", "exec", "cli"},
+	}
+	for _, c := range cases {
+		mode, invalid := normalizeCodexMode(c.raw)
+		if mode != c.wantMode || invalid != c.wantInvalid {
+			t.Errorf("normalizeCodexMode(%q) = (%q, %q)，期望 (%q, %q)",
+				c.raw, mode, invalid, c.wantMode, c.wantInvalid)
+		}
+	}
+}
+
+// TestCodexModeDefaultIsAppserver 环境变量未设置时默认 appserver，且不产生非法值告警。
+func TestCodexModeDefaultIsAppserver(t *testing.T) {
+	t.Setenv("AGENT_HUB_CODEX_MODE", "") // getenv 回退到默认 appserver
+	cfg := Load()
+	if cfg.CodexMode != "appserver" {
+		t.Fatalf("默认 CodexMode=%q，期望 appserver", cfg.CodexMode)
+	}
+	if cfg.CodexModeInvalid != "" {
+		t.Fatalf("默认不应产生非法值告警，实际 %q", cfg.CodexModeInvalid)
+	}
+}
+
+// TestCodexModeInvalidFallsBackToExec 非法值回退 exec，并保留原值供启动日志明确告警。
+func TestCodexModeInvalidFallsBackToExec(t *testing.T) {
+	t.Setenv("AGENT_HUB_CODEX_MODE", "bogus_mode")
+	cfg := Load()
+	if cfg.CodexMode != "exec" {
+		t.Fatalf("非法值应回退 exec，实际 %q", cfg.CodexMode)
+	}
+	if cfg.CodexModeInvalid != "bogus_mode" {
+		t.Fatalf("应保留非法原值供启动日志告警，实际 %q", cfg.CodexModeInvalid)
+	}
+}
+
+// TestNormalizeACPDefaultAgent 校验默认 ACP agent 开关归一化：默认/合法值、非法值回退。
+func TestNormalizeACPDefaultAgent(t *testing.T) {
+	cases := []struct {
+		raw         string
+		wantAgent   string
+		wantInvalid string
+	}{
+		{"omp", "omp", ""},
+		{"OMP", "omp", ""},
+		{" opencode ", "opencode", ""},
+		{"opcnode", "opencode", ""},
+		{"", "omp", ""},
+		{"bogus", "omp", "bogus"},
+	}
+	for _, c := range cases {
+		agent, invalid := normalizeACPDefaultAgent(c.raw)
+		if agent != c.wantAgent || invalid != c.wantInvalid {
+			t.Errorf("normalizeACPDefaultAgent(%q) = (%q, %q)，期望 (%q, %q)",
+				c.raw, agent, invalid, c.wantAgent, c.wantInvalid)
+		}
+	}
+}
+
+// TestACPDefaultAgentSwitch 默认 ACP agent 开关端到端：默认 omp、可切 opencode、
+// 非法值保留原值并回退 omp；同时验证内部派发名与对外工具名映射。
+func TestACPDefaultAgentSwitch(t *testing.T) {
+	t.Setenv("AGENT_HUB_ENV_FILE", t.TempDir()+"/missing.env")
+	cases := []struct {
+		env, wantAgent, wantName, wantTool, wantInvalid string
+	}{
+		{"", "omp", "omp", "run_omp", ""},
+		{"omp", "omp", "omp", "run_omp", ""},
+		{"opencode", "opencode", "opcnode", "run_opcnode", ""},
+		{"bogus", "omp", "omp", "run_omp", "bogus"},
+	}
+	for _, c := range cases {
+		t.Setenv("ACP_DEFAULT_AGENT", c.env)
+		cfg := Load()
+		if cfg.ACPDefaultAgent != c.wantAgent {
+			t.Errorf("env=%q ACPDefaultAgent=%q，期望 %q", c.env, cfg.ACPDefaultAgent, c.wantAgent)
+		}
+		if cfg.ACPDefaultAgentInvalid != c.wantInvalid {
+			t.Errorf("env=%q ACPDefaultAgentInvalid=%q，期望 %q", c.env, cfg.ACPDefaultAgentInvalid, c.wantInvalid)
+		}
+		if got := cfg.DefaultACPAgentName(); got != c.wantName {
+			t.Errorf("env=%q DefaultACPAgentName=%q，期望 %q", c.env, got, c.wantName)
+		}
+		if got := cfg.DefaultACPToolName(); got != c.wantTool {
+			t.Errorf("env=%q DefaultACPToolName=%q，期望 %q", c.env, got, c.wantTool)
+		}
+	}
+}
+
+// TestIsACPAgent 两个 ACP agent 均被识别，其它不是。
+func TestIsACPAgent(t *testing.T) {
+	for _, name := range []string{"opcnode", "omp"} {
+		if !IsACPAgent(name) {
+			t.Errorf("IsACPAgent(%q) 应为 true", name)
+		}
+	}
+	for _, name := range []string{"codex", "claude", "codebuddy", "mock"} {
+		if IsACPAgent(name) {
+			t.Errorf("IsACPAgent(%q) 应为 false", name)
+		}
+	}
+}
+
+// TestOmpSpecAndDefaultModel omp 注册为 ACP agent，argv 选择 --agent omp，默认模型为 GLM-5.3-flash。
+func TestOmpSpecAndDefaultModel(t *testing.T) {
+	t.Setenv("AGENT_HUB_ENV_FILE", t.TempDir()+"/missing.env")
+	cfg := Load()
+	if cfg.OmpModel != acp.OmpDefaultModel {
+		t.Fatalf("默认 OmpModel=%q，期望 %q", cfg.OmpModel, acp.OmpDefaultModel)
+	}
+	spec, ok := cfg.AgentSpecs()["omp"]
+	if !ok {
+		t.Fatal("omp 未注册到 AgentSpecs")
+	}
+	joined := strings.Join(spec.Argv, " ")
+	if !strings.Contains(joined, "--agent omp") || !strings.Contains(joined, "acp") {
+		t.Fatalf("omp argv 未选择 omp 启动配置: %v", spec.Argv)
+	}
+	if !strings.Contains(strings.Join(spec.Session.ResumeArgv, " "), "--agent omp") {
+		t.Fatalf("omp resume argv 未带 --agent omp: %v", spec.Session.ResumeArgv)
+	}
+}
+
+// TestWorkspaceDirAbsolute cwd 重复拼接回归（run#242）：workspace 会作为 --cwd 进入
+// 派发 argv，而 CLI 子进程的工作目录是 workspace 本身，相对值会被二次解析成
+// <root>/agent_workspace/default/agent_workspace/default。因此 AGENT_HUB_WORKSPACE
+// 的相对值与默认值都必须在 Load 时基于调度员工作目录解析为绝对路径；绝对值原样直通。
+func TestWorkspaceDirAbsolute(t *testing.T) {
+	t.Setenv("AGENT_HUB_ENV_FILE", t.TempDir()+"/missing.env")
+	t.Setenv("AGENT_HUB_WORKSPACE", "agent_workspace")
+	cfg := Load()
+	if !filepath.IsAbs(cfg.WorkspaceDir) {
+		t.Fatalf("相对 AGENT_HUB_WORKSPACE 应解析为绝对路径，实际 %q", cfg.WorkspaceDir)
+	}
+	if filepath.Base(cfg.WorkspaceDir) != "agent_workspace" {
+		t.Fatalf("WorkspaceDir 基名应保留，实际 %q", cfg.WorkspaceDir)
+	}
+	// 默认值同样必须是绝对路径
+	t.Setenv("AGENT_HUB_WORKSPACE", "")
+	cfg = Load()
+	if !filepath.IsAbs(cfg.WorkspaceDir) || filepath.Base(cfg.WorkspaceDir) != "agent_workspace" {
+		t.Fatalf("默认 WorkspaceDir 应为绝对路径 <base>/agent_workspace，实际 %q", cfg.WorkspaceDir)
+	}
+	// 绝对路径配置直通，不二次拼接
+	abs := filepath.Join(t.TempDir(), "ws")
+	t.Setenv("AGENT_HUB_WORKSPACE", abs)
+	cfg = Load()
+	if cfg.WorkspaceDir != abs {
+		t.Fatalf("绝对 AGENT_HUB_WORKSPACE 应原样保留，实际 %q", cfg.WorkspaceDir)
+	}
+}

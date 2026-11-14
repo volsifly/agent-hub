@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/joho/godotenv"
+
+	"xiaoman/internal/acp"
 )
 
 // AgentSpec 单个 CLI agent 的命令模板（对应 config.AGENT_SPECS 条目）。
@@ -89,7 +91,38 @@ type Config struct {
 
 	// 权限放行参数（CLI_PERMISSION_ARGS，CLI_PERMISSION_ARGS_JSON 可覆盖）
 	CLIPermissionArgs map[string][]string
-	OpenCodeModel     string // 可选：未按任务指定时使用的 ACP 会话模型
+	OpenCodeModel     string // 可选：未按任务指定时 opcnode 使用的 ACP 会话模型
+	OmpModel          string // omp 默认模型（AGENT_HUB_OMP_MODEL），默认 acp.OmpDefaultModel
+
+	// 默认 ACP agent 开关：ACP_DEFAULT_AGENT=omp|opencode，默认 omp。
+	// ACPDefaultAgent 为归一化后的 omp|opencode；ACPDefaultAgentInvalid 为非法原值，
+	// 供启动日志明确 WARN（不静默吞掉），非法时已回退默认 omp。
+	ACPDefaultAgent        string
+	ACPDefaultAgentInvalid string
+
+	// Codex App Server 接入（internal/codexapp）
+	// CodexMode: appserver（默认，常驻 app-server + stdio JSON-RPC）| exec（旧一次性子进程；
+	// appserver 初始化失败自动回退 exec）。非法值回退 exec 并由 CodexModeInvalid 触发启动告警。
+	CodexMode string
+	// CodexModeInvalid 非法的 AGENT_HUB_CODEX_MODE 原值（合法时为空），供启动日志告警说明已回退 exec。
+	CodexModeInvalid string
+	// CodexAppServerAddr 连接目标：空=自起 `codex app-server --stdio` 单例；
+	// daemon|proxy=经 `codex app-server proxy` 连本机共享 daemon（可与用户 TUI 共享实例）；
+	// unix://PATH=直连 Unix socket；ws://HOST:PORT / wss://=WebSocket 直连。
+	CodexAppServerAddr string
+	// CodexApproval 审批策略：whitelist（默认，只读/白名单命令自动放行，其余拒绝并上报）|
+	// allow_all（全部放行）| deny_all（全部拒绝并上报）
+	CodexApproval string
+	// CodexApprovalWhitelist 额外放行的命令前缀（逗号分隔，大小写不敏感）
+	CodexApprovalWhitelist []string
+	// CodexSandbox thread 沙箱策略（read-only | workspace-write | danger-full-access）
+	CodexSandbox string
+	// CodexAskForApproval thread 审批策略（untrusted | on-request | never）
+	CodexAskForApproval string
+	// CodexIdleTimeoutSecs app-server 连接空闲回收秒数（无在跑 turn 超过该时长则断开，按需重连）
+	CodexIdleTimeoutSecs float64
+	// CodexMaxConcurrent 不同 thread 的 turn 并行上限
+	CodexMaxConcurrent int
 
 	// mock agent（MOCK_AGENT=1 启用）
 	MockAgentEnabled bool
@@ -176,6 +209,50 @@ func getenv(key, def string) string {
 	return def
 }
 
+// resolveBasePath 把配置里的相对目录解析为基于调度员工作目录（BaseDir）的绝对路径，
+// 绝对路径原样返回。workspace 这类目录会作为 --cwd 写进派发 argv，而 CLI 子进程的
+// 工作目录可能不同于调度员（hook-runner 会把 CLI 的 cwd 设为 workspace 本身），
+// 相对值会被子进程按自身 cwd 二次解析（历史 bug：agent_workspace/default 被拼成
+// <root>/agent_workspace/default/agent_workspace/default）。
+func resolveBasePath(base, p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(base, p)
+}
+
+// normalizeCodexMode 归一化并校验 AGENT_HUB_CODEX_MODE（默认 appserver）：
+//   - 空 / appserver → appserver（常驻 app-server，默认）；
+//   - exec → exec（一次性子进程回退路径，始终可用）；
+//   - 其它非法值 → 返回 (exec, 原值)：回退 exec，原值交由启动日志明确告警，不静默。
+func normalizeCodexMode(raw string) (mode, invalid string) {
+	m := strings.ToLower(strings.TrimSpace(raw))
+	switch m {
+	case "", "appserver":
+		return "appserver", ""
+	case "exec":
+		return "exec", ""
+	default:
+		return "exec", m
+	}
+}
+
+// normalizeACPDefaultAgent 归一化 ACP_DEFAULT_AGENT（默认 omp）：
+//   - 空 / omp → omp（omp 为新的默认 ACP 编码 agent）；
+//   - opencode / opcnode → opencode（保留旧 ACP agent 可用）；
+//   - 其它非法值 → 返回 (omp, 原值)：回退默认并由启动日志明确告警，不静默。
+func normalizeACPDefaultAgent(raw string) (agent, invalid string) {
+	a := strings.ToLower(strings.TrimSpace(raw))
+	switch a {
+	case "", "omp":
+		return "omp", ""
+	case "opencode", "opcnode":
+		return "opencode", ""
+	default:
+		return "omp", a
+	}
+}
+
 func getenvInt(key string, def int) int {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -243,6 +320,11 @@ func Load() *Config {
 	dataDir := getenv("AGENT_HUB_DATA_DIR", "data")
 	baseDir, _ := os.Getwd()
 
+	// 默认 appserver；非法值回退 exec 并保留原值供启动日志明确告警（不静默）。
+	codexMode, codexModeInvalid := normalizeCodexMode(getenv("AGENT_HUB_CODEX_MODE", "appserver"))
+	// 默认 ACP agent=omp；非法值回退 omp 并保留原值供启动日志明确告警（不静默）。
+	acpDefault, acpDefaultInvalid := normalizeACPDefaultAgent(getenv("ACP_DEFAULT_AGENT", "omp"))
+
 	cfg := &Config{
 		SharedSessionID: "default",
 		Host:            getenv("AGENT_HUB_HOST", "192.168.27.4"),
@@ -251,7 +333,7 @@ func Load() *Config {
 		BaseDir:         baseDir,
 		DataDir:         dataDir,
 		DBPath:          getenv("AGENT_HUB_DB", dataDir+"/agent_hub.sqlite3"),
-		WorkspaceDir:    getenv("AGENT_HUB_WORKSPACE", "agent_workspace"),
+		WorkspaceDir:    resolveBasePath(baseDir, getenv("AGENT_HUB_WORKSPACE", "agent_workspace")),
 		MemoryPath:      getenv("AGENT_HUB_MEMORY", dataDir+"/memory.md"),
 		AgentsMdPath:    getenv("AGENT_HUB_AGENTS_MD", dataDir+"/AGENTS.md"),
 		CustomSkillsDir: getenv("AGENT_HUB_CUSTOM_SKILLS", dataDir+"/skills"),
@@ -304,7 +386,20 @@ func Load() *Config {
 			"claude":    {"--dangerously-skip-permissions"},
 			"codebuddy": {"-y", "--permission-mode", "bypassPermissions"},
 		},
-		OpenCodeModel: getenv("AGENT_HUB_OPENCODE_MODEL", ""),
+		OpenCodeModel:          getenv("AGENT_HUB_OPENCODE_MODEL", ""),
+		OmpModel:               getenv("AGENT_HUB_OMP_MODEL", acp.OmpDefaultModel),
+		ACPDefaultAgent:        acpDefault,
+		ACPDefaultAgentInvalid: acpDefaultInvalid,
+
+		CodexMode:              codexMode,
+		CodexModeInvalid:       codexModeInvalid,
+		CodexAppServerAddr:     strings.TrimSpace(os.Getenv("AGENT_HUB_CODEX_APPSERVER_ADDR")),
+		CodexApproval:          strings.ToLower(getenv("AGENT_HUB_CODEX_APPROVAL", "whitelist")),
+		CodexSandbox:           strings.TrimSpace(getenv("AGENT_HUB_CODEX_SANDBOX", "workspace-write")),
+		CodexAskForApproval:    strings.TrimSpace(getenv("AGENT_HUB_CODEX_ASK_FOR_APPROVAL", "on-request")),
+		CodexIdleTimeoutSecs:   getenvFloat("AGENT_HUB_CODEX_IDLE_TIMEOUT", 1800),
+		CodexMaxConcurrent:     getenvInt("AGENT_HUB_CODEX_MAX_CONCURRENT", 4),
+		CodexApprovalWhitelist: splitCSV(os.Getenv("AGENT_HUB_CODEX_APPROVAL_WHITELIST")),
 
 		MockAgentEnabled:     getenvBoolLoose("MOCK_AGENT", false),
 		AgentEnabledOverride: map[string]bool{},
@@ -437,6 +532,23 @@ func (c *Config) AgentEnabled(name string) bool {
 	return name != "claude"
 }
 
+// IsACPAgent 是否为经 ACP（stdio JSON-RPC）接入的编码 agent。
+// opcnode=OpenCode，omp=OMP；两者共用 acp.go 的协议实现。
+func IsACPAgent(name string) bool { return name == "opcnode" || name == "omp" }
+
+// DefaultACPAgentName 把默认 ACP agent 映射为 cliagent 内部派发名。
+func (c *Config) DefaultACPAgentName() string {
+	if c.ACPDefaultAgent == "opencode" {
+		return "opcnode"
+	}
+	return "omp"
+}
+
+// DefaultACPToolName 默认 ACP agent 对应的对外工具名（run_omp / run_opcnode）。
+func (c *Config) DefaultACPToolName() string {
+	return "run_" + c.DefaultACPAgentName()
+}
+
 // AgentSpecs 当前可用 agent 注册表（含 mock，若启用）。
 func (c *Config) AgentSpecs() map[string]*AgentSpec {
 	specs := map[string]*AgentSpec{
@@ -478,6 +590,18 @@ func (c *Config) AgentSpecs() map[string]*AgentSpec {
 			Description: "OpenCode agent（经 ACP 接入），适合代码生成、工程实现与多步骤任务",
 			Session: &AgentSessionSpec{
 				ResumeArgv: []string{hookRunnerCommand(), "acp", "--cwd", "{workdir}",
+					"--resume", "{cli_session_id}"},
+			},
+		},
+		// omp：同样走 xiaoman acp 适配器，但 --agent omp 选择 launch.go 的 omp 启动配置
+		// （spawn `omp acp`），默认模型 glm-5.3-flash（omp 侧命名 zhipu-coding-plan/glm-5.3-flash）。
+		"omp": {
+			Label:       "OMP (ACP)",
+			Argv:        []string{hookRunnerCommand(), "acp", "--agent", "omp", "--cwd", "{workdir}"},
+			StdinPrompt: true,
+			Description: "OMP agent（经 ACP 接入，默认 GLM-5.3-flash），适合代码生成、工程实现与多步骤任务",
+			Session: &AgentSessionSpec{
+				ResumeArgv: []string{hookRunnerCommand(), "acp", "--agent", "omp", "--cwd", "{workdir}",
 					"--resume", "{cli_session_id}"},
 			},
 		},

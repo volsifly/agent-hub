@@ -1,19 +1,21 @@
-// Package acp ACP 适配器（对应 app/acp_runner.py）：把 ACP agent（默认 `opencode acp`）
-// 包装成小满派发基建要的一次性 CLI 形态。
+// Package acp ACP 适配器（对应 app/acp_runner.py）：把 ACP agent
+// （`opencode acp` / `omp acp`，由 LaunchConfig 选择）包装成小满派发基建要的
+// 一次性 CLI 形态。
 //
 // 小满派发契约是"一条命令 + stdin 任务 + stdout 日志 + 退出码"；ACP
 // （Agent Client Protocol）agent 则是常驻 stdio 的 JSON-RPC 服务（行分隔消息，
-// 协议版本 1）。本适配器作为 ACP **client**：
+// 协议版本 1）。本适配器作为 ACP **client**，协议实现只有这一份，各 agent 的
+// 差异全部收敛到 launch.go 的 LaunchConfig（command/args/env/默认模型）：
 //
-//	spawn `opencode acp`
+//	spawn `<LaunchConfig>`（如 `omp acp` 或 `opencode acp`）
 //	  → initialize 握手
 //	  → session/new（新任务）或 session/load（复用既有 session，必须同 cwd）
-//	  → session/set_config_option（可选：按任务指定 OpenCode 模型）
+//	  → session/set_config_option（可选：按任务指定模型）
 //	  → session/prompt 发送任务（stdin 读入），流式转发 session/update 到 stdout
 //	  → 对 session/request_permission 自动选放行选项（无人值守，不卡审批）
 //	  → prompt 结束后打印 session_id=… 与统计，按 stopReason 决定退出码
 //
-// 退出码：0=end_turn 正常结束；1=失败；3=需要认证（提示 opencode auth login）。
+// 退出码：0=end_turn 正常结束；1=失败；3=需要认证（提示对应 agent 登录）。
 // session/load 失败时自动降级新建并打 `[acp] session_load_failed` 标记
 // （cliagent 收尾时据此轮换登记的 session id）。
 package acp
@@ -39,28 +41,49 @@ func filepathAbs(p string) (string, error) { return filepath.Abs(p) }
 type Options struct {
 	Cwd           string
 	Resume        string
-	Model         string // provider/model；为空则不修改会话配置
-	Command       string // 缺省 OPENCODE_BIN 或 opencode
-	AgentArgs     []string
+	Model         string // provider/model；为空则用 Launch 的 Model 或不修改会话配置
+	Agent         string // 内置启动配置名：opencode | omp；空=opencode
+	Command       string // 显式覆盖启动命令（优先于内置配置）
+	AgentArgs     []string // 显式覆盖启动参数（优先于内置配置）
+	Env           []string // 追加给子进程的 KEY=VALUE
 	InitTimeout   time.Duration
 	PromptTimeout time.Duration // 0 = 不设（由外层 hook-runner 统一超时 killpg）
 }
 
 // Run 一次性适配器主流程，返回退出码（对应 acp_runner.main）。
 func Run(opts Options) int {
-	model := strings.TrimSpace(opts.Model)
-	bin := opts.Command
+	// 解析启动配置：命名配置 + 显式覆盖。协议实现（下方）对 opencode / omp 完全复用。
+	launch := BuiltinLaunch(opts.Agent)
+	if opts.Command != "" {
+		launch.Command = opts.Command
+	}
+	if len(opts.AgentArgs) > 0 {
+		launch.Args = opts.AgentArgs
+	}
+	if len(opts.Env) > 0 {
+		launch.Env = append(launch.Env, opts.Env...)
+	}
+	bin := launch.Command
 	if bin == "" {
 		bin = os.Getenv("OPENCODE_BIN")
 		if bin == "" {
 			bin = "opencode"
 		}
 	}
-	args := opts.AgentArgs
+	args := launch.Args
 	if len(args) == 0 {
 		args = []string{"acp"}
 	}
 	command := append([]string{bin}, args...)
+	model := strings.TrimSpace(opts.Model)
+	if model == "" {
+		model = launch.Model
+	}
+	// 认证提示按实际 agent 给出正确登录命令（opencode / omp 不同）。
+	loginHint := "opencode auth login"
+	if bin == "omp" || strings.HasSuffix(bin, "/omp") {
+		loginHint = "omp login"
+	}
 
 	taskB, _ := io.ReadAll(os.Stdin)
 	task := string(taskB)
@@ -86,8 +109,13 @@ func Run(opts Options) int {
 	}
 
 	started := time.Now()
+	// 启动日志固定打印最终解析后的绝对 cwd：--cwd 相对路径只在这里解析一次，
+	// 之后（含 --resume 的 session/load）都用同一个绝对路径，便于一眼排查拼接问题。
+	if cwd != opts.Cwd {
+		fmt.Printf("[acp] --cwd 相对路径已解析: %s -> %s\n", opts.Cwd, cwd)
+	}
 	fmt.Printf("[acp] 启动 ACP agent: %v cwd=%s\n", command, cwd)
-	conn, err := newConnection(command, cwd)
+	conn, err := newConnection(command, cwd, launch.Env)
 	if err != nil {
 		fmt.Printf("[acp] ❌ %v\n", err)
 		return 1
@@ -129,7 +157,7 @@ func Run(opts Options) int {
 		if err != nil {
 			fmt.Printf("[acp] ❌ %v\n", err)
 			if strings.Contains(strings.ToLower(err.Error()), "auth") && len(authMethods) > 0 {
-				fmt.Println("[acp] 提示：agent 侧需要认证，请先在终端执行 `opencode auth login` 后重试")
+				fmt.Printf("[acp] 提示：agent 侧需要认证，请先在终端执行 `%s` 后重试\n", loginHint)
 				conn.close()
 				return 3
 			}
@@ -200,7 +228,7 @@ func Run(opts Options) int {
 		if err != nil {
 			fmt.Printf("[acp] ❌ %v\n", err)
 			if strings.Contains(strings.ToLower(err.Error()), "auth") && len(authMethods) > 0 {
-				fmt.Println("[acp] 提示：agent 侧需要认证，请先在终端执行 `opencode auth login` 后重试")
+				fmt.Printf("[acp] 提示：agent 侧需要认证，请先在终端执行 `%s` 后重试\n", loginHint)
 				conn.close()
 				return 3
 			}
@@ -238,7 +266,7 @@ func selectSessionModel(conn *Connection, sessionConfig map[string]any, requeste
 	}
 	actual := sessionModel(res)
 	if actual != "" && actual != requested {
-		return actual, fmt.Errorf("OpenCode 回传的模型为 %s（请求 %s）", actual, requested)
+		return actual, fmt.Errorf("ACP agent 回传的模型为 %s（请求 %s）", actual, requested)
 	}
 	// 不把成功响应里缺失的模型值脑补成请求值。
 	return actual, nil
@@ -287,6 +315,9 @@ func summarizeUsage(usage any) string {
 	return "usage: " + strings.Join(parts, " ")
 }
 
+// absPath 把 --cwd 解析为绝对路径：~ 先展开，相对路径基于当前进程 cwd 只解析一次；
+// 绝对路径原样直通（filepath.Abs 仅做清洗，不会二次拼接）。调度侧（cliagent.ResolveCwd）
+// 保证写入 argv 的 cwd 已是绝对路径，因此 --resume 复用会话时不会发生 cwd 二次叠加。
 func absPath(p string) (string, error) {
 	if strings.HasPrefix(p, "~") {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -323,12 +354,13 @@ type Connection struct {
 	stderrLines int
 }
 
-func newConnection(command []string, cwd string) (*Connection, error) {
+func newConnection(command []string, cwd string, extraEnv []string) (*Connection, error) {
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Dir = cwd
 	// 标记小满托管：opencode 侧插件（agent-hub-report）据此跳过上报，
-	// 避免与小满自身 task_hook_runner 的完成钩子双重汇报
+	// 避免与小满自身 task_hook_runner 的完成钩子双重汇报；extraEnv 来自 LaunchConfig。
 	cmd.Env = append(os.Environ(), "AGENT_HUB_MANAGED=1")
+	cmd.Env = append(cmd.Env, extraEnv...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, &ClientError{Msg: err.Error()}
@@ -343,7 +375,7 @@ func newConnection(command []string, cwd string) (*Connection, error) {
 	}
 	if err := cmd.Start(); err != nil {
 		return nil, &ClientError{
-			Msg: fmt.Sprintf("无法启动 ACP agent：%v（%v）；请确认已安装并可用（或用 OPENCODE_BIN 指定绝对路径）",
+			Msg: fmt.Sprintf("无法启动 ACP agent：%v（%v）；请确认已安装并可用（或用 --command 指定绝对路径，opencode 也可用 OPENCODE_BIN）",
 				command, err)}
 	}
 	conn := &Connection{

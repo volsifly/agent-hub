@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"xiaoman/internal/acp"
 	"xiaoman/internal/config"
 )
 
@@ -77,6 +78,29 @@ func TestOpenCodeDispatchModel(t *testing.T) {
 	argv = e.runArgv(spec, "opcnode", "/work", "", false, e.dispatchModel("opcnode", ""))
 	if !slices.Equal(argv[1:], []string{"acp", "--cwd", "/work"}) {
 		t.Fatalf("unexpected no-model argv: %v", argv)
+	}
+}
+
+// TestOmpDispatchModel 验证 omp 走 ACP 派发：默认模型 GLM-5.3-flash、显式模型透传、
+// argv 带 --agent omp 且 --model 追加在尾部；非 ACP agent 不注入模型。
+func TestOmpDispatchModel(t *testing.T) {
+	t.Setenv("AGENT_HUB_ENV_FILE", t.TempDir()+"/missing.env")
+	e := &Engine{cfg: config.Load()}
+	if model := e.dispatchModel("omp", " "); model != acp.OmpDefaultModel {
+		t.Fatalf("omp 默认模型 = %q，期望 %q", model, acp.OmpDefaultModel)
+	}
+	const requested = "zhipu-coding-plan/glm-4.6"
+	if model := e.dispatchModel("omp", " "+requested+" "); model != requested {
+		t.Fatalf("显式模型 = %q", model)
+	}
+	if model := e.dispatchModel("codex", requested); model != "" {
+		t.Fatalf("模型不应泄漏给非 ACP agent: %q", model)
+	}
+	spec := e.cfg.AgentSpecs()["omp"]
+	argv := e.runArgv(spec, "omp", "/work", "ses_test", true, requested)
+	want := []string{"acp", "--agent", "omp", "--cwd", "/work", "--resume", "ses_test", "--model", requested}
+	if !slices.Equal(argv[1:], want) {
+		t.Fatalf("omp resume argv 不符: %v", argv)
 	}
 }
 

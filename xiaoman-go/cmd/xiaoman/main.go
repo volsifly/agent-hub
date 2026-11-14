@@ -5,7 +5,7 @@
 //	xiaoman                服务主体（HTTP + 调度员 + 通道 + 定时任务）
 //	xiaoman hook-runner <meta.json>   任务完成 hook 执行器（detached 拉起）
 //	xiaoman restart-check --session …  重启后自检守护进程
-//	xiaoman acp --cwd … [--resume …]   ACP 适配器（opcnode 的 argv 模板）
+//	xiaoman acp --cwd … [--agent omp] [--resume …]   ACP 适配器（opcnode / omp 的 argv 模板）
 package main
 
 import (
@@ -373,15 +373,16 @@ func restartCheckMain(argv []string) int {
 	return 1
 }
 
-// acpMain ACP 子命令（opcnode 的 argv 模板入口；对应 acp_runner.main）。
+// acpMain ACP 子命令（opcnode / omp 的 argv 模板入口；对应 acp_runner.main）。
 func acpMain(argv []string) int {
 	fs := flag.NewFlagSet("acp", flag.ContinueOnError)
 	cwd := fs.String("cwd", "", "ACP session 工作目录（OpenCode 按该目录加载配置）")
 	resume := fs.String("resume", "", "复用既有 ACP session id（需与创建时同 cwd）")
 	model := fs.String("model", "", "请求 ACP 会话使用的 provider/model（可选）")
-	command := fs.String("command", "", "ACP agent 启动命令（默认 OPENCODE_BIN 或 opencode）")
+	agent := fs.String("agent", "opencode", "内置 ACP 启动配置：opencode|omp（omp 会 spawn `omp acp`）")
+	command := fs.String("command", "", "显式覆盖 ACP agent 启动命令（优先于 --agent）")
 	var agentArgs agentArgsFlag
-	fs.Var(&agentArgs, "agent-arg", "附加给 agent 进程的参数（默认 ['acp']，可重复）")
+	fs.Var(&agentArgs, "agent-arg", "显式覆盖 agent 进程参数（优先于 --agent，默认 ['acp']，可重复）")
 	initTimeout := fs.Float64("init-timeout", 60, "initialize 握手超时秒数")
 	promptTimeout := fs.Float64("prompt-timeout", 0, "单次 session/prompt 超时秒数；0=不设")
 	if err := fs.Parse(argv); err != nil {
@@ -391,8 +392,13 @@ func acpMain(argv []string) int {
 		fmt.Println("[acp] --cwd 必填")
 		return 2
 	}
+	if !acp.ValidLaunchName(*agent) {
+		fmt.Printf("[acp][WARN] --agent %q 为未知启动配置（可选 opencode|omp），已回退 opencode\n", *agent)
+		*agent = "opencode"
+	}
 	opts := acp.Options{
-		Cwd: *cwd, Resume: *resume, Model: *model, Command: *command, AgentArgs: agentArgs,
+		Cwd: *cwd, Resume: *resume, Model: *model, Agent: *agent,
+		Command: *command, AgentArgs: agentArgs,
 		InitTimeout:   time.Duration(*initTimeout * float64(time.Second)),
 		PromptTimeout: time.Duration(*promptTimeout * float64(time.Second)),
 	}

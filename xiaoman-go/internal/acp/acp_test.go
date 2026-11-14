@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -27,12 +28,17 @@ func TestRunModelSelection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestACPTestProcess$")
 			cmd.Stdin = strings.NewReader("test prompt")
+			cwd := t.TempDir()
 			cmd.Env = append(os.Environ(), "XIAOMAN_ACP_TEST_PHASE=client", "XIAOMAN_ACP_TEST_CASE="+tc.name,
-				"XIAOMAN_ACP_TEST_MODEL="+tc.model, "XIAOMAN_ACP_TEST_RESUME="+tc.resume, "XIAOMAN_ACP_TEST_CWD="+t.TempDir())
+				"XIAOMAN_ACP_TEST_MODEL="+tc.model, "XIAOMAN_ACP_TEST_RESUME="+tc.resume, "XIAOMAN_ACP_TEST_CWD="+cwd)
 			b, err := cmd.CombinedOutput()
 			out := string(b)
 			if err != nil || !strings.Contains(out, "stopReason=end_turn") {
 				t.Fatalf("prompt did not finish: %v\n%s", err, out)
+			}
+			// 启动日志必须打印最终解析后的绝对 cwd
+			if !strings.Contains(out, "cwd="+cwd) {
+				t.Fatalf("startup log missing absolute cwd %s: %s", cwd, out)
 			}
 			if tc.model == "" {
 				if strings.Contains(out, "请求模型：") || strings.Contains(out, "实际生效模型：") {
@@ -117,5 +123,43 @@ func fakeAgent() {
 		_ = json.NewEncoder(os.Stdout).Encode(reply)
 	}
 	for scanner.Scan() { // wait for the adapter to close stdin
+	}
+}
+
+// TestAbsPathSingleResolution cwd 单次解析契约（run#242 回归）：
+// 相对 --cwd 基于当前进程 cwd 只解析一次；解析出的绝对路径再次解析必须原样直通——
+// --resume 复用会话时 argv 携带的已是绝对路径，不得二次叠加成
+// …/agent_workspace/default/agent_workspace/default。
+func TestAbsPathSingleResolution(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+	rel := filepath.Join("agent_workspace", "default")
+	once, err := absPath(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(base, "agent_workspace", "default")
+	if once != want {
+		t.Fatalf("首次解析=%q，期望 %q", once, want)
+	}
+	// resume 场景：再次解析绝对路径必须不变（不得二次叠加）
+	twice, err := absPath(once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if twice != once {
+		t.Fatalf("绝对 cwd 被二次叠加: %q -> %q", once, twice)
+	}
+	// ~/ 展开
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("无法获取 HOME: %v", err)
+	}
+	got, err := absPath("~/agent_workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != filepath.Join(home, "agent_workspace") {
+		t.Fatalf("~/ 展开=%q，期望 %q", got, filepath.Join(home, "agent_workspace"))
 	}
 }

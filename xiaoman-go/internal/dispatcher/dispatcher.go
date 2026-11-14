@@ -183,6 +183,7 @@ func (d *Dispatcher) systemPrompt() string {
 	prompt := strings.NewReplacer(
 		"{agents_md}", d.LoadAgentsMd(),
 		"{history_max}", fmt.Sprintf("%d", d.cfg.HistoryAutoContextMaxMessages),
+		"{default_acp_agent}", d.cfg.DefaultACPToolName(),
 	).Replace(sysPrompt)
 	prompt += "\n\n" + systemTimeReminder()
 	if section := d.database.PromptSection(1500, d.workspaceTaskDigest); section != "" {
@@ -423,8 +424,9 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		"claude":    "后台提交编码任务给本机 Claude Code CLI agent 执行（立即返回，完成后由完成事件汇报）。适合多步骤编码任务与全流程实现。",
 		"codebuddy": "后台提交编码任务给本机 CodeBuddy CLI agent 执行（立即返回，完成后由完成事件汇报）。适合代码生成与工程任务。",
 		"opcnode":   "后台提交编码任务给本机 OpenCode agent（经 ACP / Agent Client Protocol 接入）执行（立即返回，完成后由完成事件汇报）。适合代码生成、工程实现与多步骤任务。",
+		"omp":       "后台提交编码任务给本机 OMP agent（经 ACP / Agent Client Protocol 接入，默认 GLM-5.3-flash）执行（立即返回，完成后由完成事件汇报）。与 run_opcnode 是同一套 GLM 模型，区别是 ACP 客户端实现换成 omp（spawn `omp acp`）；适合代码生成、工程实现与多步骤任务。",
 	}
-	for _, name := range []string{"codex", "claude", "codebuddy", "opcnode"} {
+	for _, name := range []string{"codex", "claude", "codebuddy", "opcnode", "omp"} {
 		if _, exists := d.cfg.AgentSpecs()[name]; !exists {
 			continue
 		}
@@ -461,6 +463,11 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		}
 		if name == "opcnode" {
 			t, derr := utils.InferTool(toolName, doc, d.makeOpenCodeDispatchTool(req))
+			add1(t, derr, toolName)
+			continue
+		}
+		if name == "omp" {
+			t, derr := utils.InferTool(toolName, doc, d.makeOmpDispatchTool(req))
 			add1(t, derr, toolName)
 			continue
 		}

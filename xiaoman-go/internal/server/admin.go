@@ -148,9 +148,16 @@ func (s *Server) adminAgents(w http.ResponseWriter, _ *http.Request) {
 	agents := make([]map[string]any, 0, len(names))
 	for _, name := range names {
 		spec := specs[name]
-		executable := "opencode"
-		if name != "opcnode" && len(spec.Argv) > 0 {
+		executable := ""
+		if len(spec.Argv) > 0 {
 			executable = spec.Argv[0]
+		}
+		// ACP agent 的 argv[0] 是 xiaoman 自身，真正探测的是底层 agent 命令。
+		switch name {
+		case "opcnode":
+			executable = "opencode"
+		case "omp":
+			executable = "omp"
 		}
 		found := execLookPath(executable)
 		health := "未找到可执行命令"
@@ -158,7 +165,7 @@ func (s *Server) adminAgents(w http.ResponseWriter, _ *http.Request) {
 			health = "命令可执行，登录状态未检测"
 		}
 		agentType := "CLI"
-		if name == "opcnode" {
+		if config.IsACPAgent(name) {
 			agentType = "ACP"
 		}
 		agents = append(agents, map[string]any{
@@ -327,7 +334,7 @@ func orModel(model string) string {
 
 func enabledAgents(cfg *config.Config) []string {
 	var out []string
-	for _, name := range []string{"codex", "claude", "codebuddy", "opcnode", "mock"} {
+	for _, name := range []string{"codex", "claude", "codebuddy", "opcnode", "omp", "mock"} {
 		if _, exists := cfg.AgentSpecs()[name]; exists && cfg.AgentEnabled(name) {
 			out = append(out, name)
 		}

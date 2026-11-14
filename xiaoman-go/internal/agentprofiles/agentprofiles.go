@@ -8,8 +8,10 @@
 package agentprofiles
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -415,8 +417,61 @@ func scanClaude() []map[string]string {
 	return items
 }
 
+// codexMetaScanMaxLines 元数据逐行扫描的行数上限：rollout 正常首行即
+// session_meta，第一行就能返回；仅当首行缺失/损坏时才继续向后找，
+// 设上限避免在无元数据的大文件上做无谓的全量扫描。
+const codexMetaScanMaxLines = 100
+
+// parseCodexRolloutMeta 从 rollout JSONL 流中逐行扫描，返回首个元数据行里的
+// (session_id, cwd)，以及因解析失败被跳过的行数（供日志体现跳过原因）。
+// 注意：消息行 payload 里也有 id（如 msg_xxx / at_xxx），不能当作 session id，
+// 因此除 payload.session_id 外，只接受 type=session_meta 行上的 payload.id。
+func parseCodexRolloutMeta(r io.Reader) (sid, cwd string, malformedLines int) {
+	scanner := bufio.NewScanner(r)
+	// session_meta 行可能很长（含 base_instructions，实测可超 20KB），放大缓冲上限
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for lineNo := 1; scanner.Scan(); lineNo++ {
+		if lineNo > codexMetaScanMaxLines {
+			break
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			malformedLines++
+			continue
+		}
+		payload, _ := obj["payload"].(map[string]any)
+		if payload == nil {
+			continue
+		}
+		if s, _ := payload["session_id"].(string); s != "" {
+			sid = s
+		} else if t, _ := obj["type"].(string); t == "session_meta" {
+			sid, _ = payload["id"].(string)
+		}
+		if sid == "" {
+			continue
+		}
+		cwd, _ = payload["cwd"].(string)
+		return sid, cwd, malformedLines
+	}
+	if err := scanner.Err(); err != nil {
+		logf("读取 rollout 流中断（已跳过，解析失败 %d 行）: %v", malformedLines, err)
+	}
+	return "", "", malformedLines
+}
+
 func scanCodex() []map[string]string {
-	root := expandHome("~/.codex/sessions")
+	return scanCodexDir(expandHome("~/.codex/sessions"))
+}
+
+// scanCodexDir 扫描目录下所有 rollout-*.jsonl，登记 codex 历史 session。
+// rollout 是 JSONL：首行为 session_meta 元数据，其后还有大量消息行，
+// 必须逐行解析取元数据；整块 json.Unmarshal 会因"多余数据"报错导致整文件被跳过。
+func scanCodexDir(root string) []map[string]string {
 	var items []map[string]string
 	var files []string
 	_ = filepath.WalkDir(root, func(cur string, d os.DirEntry, err error) error {
@@ -430,27 +485,15 @@ func scanCodex() []map[string]string {
 	for _, f := range files {
 		handle, err := os.Open(f)
 		if err != nil {
+			logf("跳过 rollout 文件 %s: %v", f, err)
 			continue
 		}
-		buf := make([]byte, 65536)
-		n, _ := handle.Read(buf)
+		sid, cwd, malformed := parseCodexRolloutMeta(handle)
 		handle.Close()
-		var obj map[string]any
-		if json.Unmarshal(buf[:n], &obj) != nil {
-			continue
-		}
-		payload, _ := obj["payload"].(map[string]any)
-		if payload == nil {
-			continue
-		}
-		sid, _ := payload["session_id"].(string)
 		if sid == "" {
-			sid, _ = payload["id"].(string)
-		}
-		if sid == "" {
+			logf("跳过 rollout 文件 %s: 未找到含 session id 的元数据行（解析失败 %d 行）", f, malformed)
 			continue
 		}
-		cwd, _ := payload["cwd"].(string)
 		firstText, _ := peekJSONL(f, 50)
 		lastUsed := ""
 		if st, err := os.Stat(f); err == nil {

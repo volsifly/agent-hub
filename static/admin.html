@@ -563,7 +563,7 @@ async function loadOverview() {
       <div class="card"><h2>服务</h2><div class="grid">
         ${kv("状态", `<span class="badge ok">running</span>`)}
         ${kv("PID", d.service.pid)} ${kv("运行时长", Math.round(d.service.uptime_seconds/60) + " 分钟")}
-        ${kv("监听", d.service.host + ":" + d.service.port)} ${kv("运行时", d.service.python)}
+        ${kv("监听", d.service.host + ":" + d.service.port)} ${kv("运行时", d.service.runtime || d.service.python)}
         ${kv("DB", d.service.db_path)}
       </div></div>
       <div class="card"><h2>调度 LLM</h2><div class="grid">

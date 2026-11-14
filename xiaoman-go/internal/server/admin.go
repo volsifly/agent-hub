@@ -287,10 +287,11 @@ func (s *Server) adminOverview(w http.ResponseWriter, _ *http.Request) {
 		events = []map[string]any{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		// 字段名严格对齐 app/admin.py 的 overview（前端 admin.html 直接读取）。
+		// service.runtime 是当前字段；service.python 仅作为旧前端兜底保留。
 		"service": map[string]any{
 			"pid":            os.Getpid(),
 			"uptime_seconds": int(time.Since(s.startedAt).Seconds()),
+			"runtime":        runtime.Version(),
 			"python":         runtime.Version(),
 			"host":           s.cfg.Host,
 			"port":           s.cfg.Port,

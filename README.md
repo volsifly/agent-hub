@@ -2,7 +2,7 @@
 
 <img src="assets/xiaoman.jpg" alt="小满，CLI Agent 调度员的形象" width="160">
 
-小满是一套以事件驱动的调度员为核心的 CLI agent 调度系统。仓库当前只保留 **Go 实现**（`xiaoman-go/`）；旧的 Python 回滚版代码、依赖清单和部署脚本已移除。
+小满是一套以事件驱动的调度员为核心的 CLI agent 调度系统。仓库当前只保留 **Go 实现**（`xiaoman-go/`），采用单二进制部署与共享 SQLite 数据目录。
 
 调度员自己不执行编码任务，而是把用户需求派发给本机 CLI agent（`codex` / `claude` / `codebuddy` / `opcnode` / `omp`）执行，实时接收输出回调、落库并汇报结果。
 

@@ -45,6 +45,7 @@ nohup.out
 node_modules/
 __pycache__/
 *.py[cod]
+*.pyc
 *.log
 venv/
 .venv/

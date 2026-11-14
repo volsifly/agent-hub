@@ -4,7 +4,7 @@
 
 主图 `xiaoman-light.png` 为 1440 像素宽；`xiaoman-light@2x.png` 保留浏览器 1440 CSS 像素、deviceScaleFactor=2 的原始截图（2880 像素宽）。主图从 2x 原图经 Lanczos 重采样，以同时保留 2x 渲染和指定的交付宽度。完整页面截图避免内容裁切。
 
-> 说明：原一次性截图/重采样脚本已随 Python 回滚版清理一并移除。图片资源仍保留在仓库中，便于对照界面设计；如需复现，可使用 Chrome headless 截图 `xiaoman-light.html`，再以任意本地图像工具完成裁剪与缩放。
+> 说明：原一次性截图/重采样脚本已移除。图片资源仍保留在仓库中，便于对照界面设计；如需复现，可使用 Chrome headless 截图 `xiaoman-light.html`，再以任意本地图像工具完成裁剪与缩放。
 
 ## 设计范围
 

@@ -185,13 +185,16 @@ func TestScheduledJobs(t *testing.T) {
 
 func TestWorkspaces(t *testing.T) {
 	database := openTestDB(t)
-	w, err := database.UpsertWorkspace("工作区A", "/home/volsifly/AI-WORK-SPACE",
-		"主项目", "codex", "", "")
+	w, err := database.UpsertWorkspace(WorkspaceWrite{
+		Name: "工作区A", Path: strPtr("/home/volsifly/AI-WORK-SPACE"),
+		Summary: strPtr("主项目"), Agents: strPtr("codex")})
 	if err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
+	_ = w
 	// 相对路径拒绝
-	if _, err := database.UpsertWorkspace("坏工作区", "relative/path", "", "", "", ""); err == nil {
+	if _, err := database.UpsertWorkspace(WorkspaceWrite{
+		Name: "坏工作区", Path: strPtr("relative/path")}); err == nil {
 		t.Fatalf("relative path should be rejected")
 	}
 	// touch 更新最近任务

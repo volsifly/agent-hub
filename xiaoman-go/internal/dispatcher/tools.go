@@ -11,13 +11,13 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"xiaoman/internal/breaker"
 	"xiaoman/internal/cliproc"
 	"xiaoman/internal/db"
 	"xiaoman/internal/iolayers"
 	"xiaoman/internal/scheduler"
-	"xiaoman/internal/wstask"
 )
 
 var workdirLineRe = regexp.MustCompile(`(?m)^\s*工作目录[：:]\s*([^\r\n]+)`)
@@ -191,31 +191,51 @@ func (d *Dispatcher) writeMemory(_ context.Context, args writeMemoryArgs) (strin
 
 // ---------- 工作区台账 ----------
 
+const (
+	// taskDescPreviewRunes list_workspaces / find_workspace 输出里任务说明摘要长度。
+	taskDescPreviewRunes = 300
+	// maxTaskReadBytes read_workspace_task 全文读取上限（20KB），超出截断并标注，
+	// 防止超长说明拖垮调度员上下文。
+	maxTaskReadBytes = 20 * 1024
+	// taskDigestRunes 系统提示「工作区台账」里每条任务说明摘要长度。
+	taskDigestRunes = 70
+)
+
 // workspaceView list_workspaces / find_workspace 的输出行：台账字段 +
-// 任务说明文件信息（文件名/完整路径/是否存在/内容摘要，每次实时读磁盘）。
+// 任务说明（task_desc）摘要；全文用 read_workspace_task 读取。
 type workspaceView struct {
-	db.Workspace
-	TaskFile       string `json:"task_file"`        // 解析后的任务说明文件名（空配置 → TASK.md）
-	TaskFilePath   string `json:"task_file_path"`   // 任务说明文件完整路径
-	TaskFileExists bool   `json:"task_file_exists"` // 文件当前是否存在于磁盘
-	TaskSummary    string `json:"task_summary"`     // 内容摘要（超长截断并标注）
+	ID              int64  `json:"id"`
+	Name            string `json:"name"`
+	Path            string `json:"path"`
+	Summary         string `json:"summary"`
+	Agents          string `json:"agents"`
+	LastTask        string `json:"last_task"`
+	UpdatedAt       string `json:"updated_at"`
+	HasTaskDesc     bool   `json:"has_task_desc"`     // task_desc 是否非空
+	TaskDescPreview string `json:"task_desc_preview"` // 任务说明摘要（压缩空白，超长截断标注）
 }
 
-// workspaceViewOf 组装单行视图；任务说明实时读盘（无缓存），读取失败不掩盖。
-func (d *Dispatcher) workspaceViewOf(w db.Workspace) workspaceView {
-	v := workspaceView{Workspace: w}
-	v.TaskFile = wstask.FileName(w.TaskFile)
-	v.TaskFilePath = wstask.PathFor(w.Path, w.TaskFile)
-	content, exists, err := wstask.Read(w.Path, w.TaskFile)
-	if err != nil {
-		v.TaskSummary = "（任务说明读取失败：" + err.Error() + "）"
-		return v
+// workspaceViewOf 组装单行视图；task_desc 每次实时取自台账（无缓存）。
+func workspaceViewOf(w db.Workspace) workspaceView {
+	v := workspaceView{
+		ID: w.ID, Name: w.Name, Path: w.Path, Summary: w.Summary,
+		Agents: w.Agents, LastTask: w.LastTask, UpdatedAt: w.UpdatedAt,
 	}
-	v.TaskFileExists = exists
-	if exists {
-		v.TaskSummary = wstask.Summary(content, wstask.SummaryRunes)
+	if text := strings.TrimSpace(w.TaskDesc); text != "" {
+		v.HasTaskDesc = true
+		v.TaskDescPreview = previewRunes(text, taskDescPreviewRunes)
 	}
 	return v
+}
+
+// previewRunes 压缩空白后取前 maxRunes 字；超长时追加截断标注。
+func previewRunes(text string, maxRunes int) string {
+	text = strings.Join(strings.Fields(text), " ")
+	r := []rune(text)
+	if maxRunes <= 0 || len(r) <= maxRunes {
+		return text
+	}
+	return string(r[:maxRunes]) + fmt.Sprintf("…（已截断，全文 %d 字）", len(r))
 }
 
 func (d *Dispatcher) listWorkspaces(_ context.Context, _ noArgs) (string, error) {
@@ -225,7 +245,7 @@ func (d *Dispatcher) listWorkspaces(_ context.Context, _ noArgs) (string, error)
 	}
 	views := make([]workspaceView, 0, len(rows))
 	for _, w := range rows {
-		views = append(views, d.workspaceViewOf(w))
+		views = append(views, workspaceViewOf(w))
 	}
 	return toJSON(views)
 }
@@ -236,24 +256,30 @@ type upsertWorkspaceArgs struct {
 	Summary  string `json:"summary" jsonschema:"用途（可选，留空保留原值）"`
 	Agents   string `json:"agents" jsonschema:"常用 agent / 占用者（可选，留空保留原值）"`
 	LastTask string `json:"last_task" jsonschema:"最近任务（可选，留空保留原值）"`
-	TaskFile string `json:"task_file" jsonschema:"任务说明文件名（可选，默认 TASK.md；留空保留原值；只能是纯文件名，不含路径）"`
+	TaskDesc string `json:"task_desc" jsonschema:"任务说明全文（可选，留空保留原值；需清空用 update_workspace_task 传空串）"`
 }
 
+// upsertWorkspace 创建或更新工作区（按 name 定位；可选字段留空保留原值，
+// 立即落库无缓存）。path 必须为绝对路径且是磁盘上真实存在的目录——比管理页
+// 更严格（管理页 path 不存在时仅告警仍可保存）。
 func (d *Dispatcher) upsertWorkspace(_ context.Context, args upsertWorkspaceArgs) (string, error) {
 	path := strings.TrimSpace(args.Path)
 	// 路径必须真实存在且是目录：不静默成功，给出明确提示
 	if st, err := os.Stat(path); err != nil || !st.IsDir() {
 		return fmt.Sprintf("工作区更新失败：path 必须是真实存在的目录，当前不可用：%s（未写入台账）", path), nil
 	}
-	taskFile := strings.TrimSpace(args.TaskFile)
-	if taskFile != "" && !wstask.ValidFileName(taskFile) {
-		return fmt.Sprintf("工作区更新失败：task_file 必须是纯文件名（不含 / \\ 与 ..），当前：%s", args.TaskFile), nil
-	}
-	w, err := d.database.UpsertWorkspace(args.Name, path, args.Summary, args.Agents, args.LastTask, taskFile)
+	w, err := d.database.UpsertWorkspace(db.WorkspaceWrite{
+		Name:     args.Name,
+		Path:     &path,
+		Summary:  strPtr(args.Summary),
+		Agents:   strPtr(args.Agents),
+		LastTask: strPtr(args.LastTask),
+		TaskDesc: strPtr(args.TaskDesc),
+	})
 	if err != nil {
 		return "工作区更新失败：" + err.Error(), nil
 	}
-	return toJSON(d.workspaceViewOf(*w))
+	return toJSON(workspaceViewOf(*w))
 }
 
 type touchWorkspaceArgs struct {
@@ -281,19 +307,20 @@ func (d *Dispatcher) findWorkspace(_ context.Context, args findWorkspaceArgs) (s
 	}
 	views := make([]workspaceView, 0, len(rows))
 	for _, w := range rows {
-		views = append(views, d.workspaceViewOf(w))
+		views = append(views, workspaceViewOf(w))
 	}
 	return toJSON(views)
 }
 
-// ---------- 工作区任务说明（目录内文件，实时读盘） ----------
+// ---------- 工作区任务说明（台账 task_desc 字段，实时查库） ----------
 
 type workspaceNameArgs struct {
 	Name string `json:"name" jsonschema:"工作区名称（workspaces 台账中的名称）"`
 }
 
-// readWorkspaceTask 实时读取工作区目录内任务说明文件全文（每次直接读磁盘，
-// 用户手改立即生效；单次最多 20KB，超出截断并标注；文件不存在返回「无任务说明」）。
+// readWorkspaceTask 读取指定工作区台账里的任务说明（task_desc）全文。
+// 每次直接查库，管理页或其他工具更新后立即生效；单次最多 20KB，超出截断并标注；
+// task_desc 为空时返回「无任务说明」。
 func (d *Dispatcher) readWorkspaceTask(_ context.Context, args workspaceNameArgs) (string, error) {
 	name := strings.TrimSpace(args.Name)
 	w, err := d.database.GetWorkspaceByName(name)
@@ -303,25 +330,37 @@ func (d *Dispatcher) readWorkspaceTask(_ context.Context, args workspaceNameArgs
 	if w == nil {
 		return fmt.Sprintf("工作区不存在：%s", name), nil
 	}
-	text, exists, _, err := wstask.ReadBounded(w.Path, w.TaskFile)
-	if err != nil {
-		return "任务说明读取失败：" + err.Error(), nil
+	if strings.TrimSpace(w.TaskDesc) == "" {
+		return fmt.Sprintf("无任务说明（工作区「%s」的 task_desc 为空）", w.Name), nil
 	}
-	if !exists {
-		return fmt.Sprintf("无任务说明（%s 不存在）", wstask.PathFor(w.Path, w.TaskFile)), nil
+	text, truncated := truncateTaskText(w.TaskDesc, maxTaskReadBytes)
+	if truncated {
+		text += fmt.Sprintf("\n\n…（任务说明超过 %dKB 上限，已截断；完整内容请直接查看台账 task_desc）",
+			maxTaskReadBytes/1024)
 	}
-	// 截断标注已由 ReadBounded 附在文末
 	return text, nil
 }
 
-type writeWorkspaceTaskArgs struct {
-	Name    string `json:"name" jsonschema:"工作区名称"`
-	Content string `json:"content" jsonschema:"任务说明全文（markdown 文本，整体覆写目录内说明文件）；传空串表示清空"`
+// truncateTaskText 按字节截断并去掉尾部可能残留的不完整 UTF-8 序列。
+func truncateTaskText(text string, limit int) (string, bool) {
+	if len(text) <= limit {
+		return text, false
+	}
+	b := []byte(text)[:limit]
+	for i := 0; i < 3 && len(b) > 0 && !utf8.Valid(b); i++ {
+		b = b[:len(b)-1]
+	}
+	return string(b), true
 }
 
-// writeWorkspaceTask 把任务说明写入工作区目录内的说明文件（整体覆写），
-// 方便调度员在用户要求时代为维护；文件仍以磁盘为准，后续手改立即生效。
-func (d *Dispatcher) writeWorkspaceTask(_ context.Context, args writeWorkspaceTaskArgs) (string, error) {
+type updateWorkspaceTaskArgs struct {
+	Name    string `json:"name" jsonschema:"工作区名称"`
+	Content string `json:"content" jsonschema:"任务说明全文（整体覆写台账 task_desc）；传空串表示清空"`
+}
+
+// updateWorkspaceTask 按 name 整体覆写指定工作区的任务说明（task_desc 入库；
+// 立即落库无缓存，管理页刷新与下一次 list_workspaces 立即可见；传空串清空）。
+func (d *Dispatcher) updateWorkspaceTask(_ context.Context, args updateWorkspaceTaskArgs) (string, error) {
 	name := strings.TrimSpace(args.Name)
 	w, err := d.database.GetWorkspaceByName(name)
 	if err != nil {
@@ -330,20 +369,19 @@ func (d *Dispatcher) writeWorkspaceTask(_ context.Context, args writeWorkspaceTa
 	if w == nil {
 		return fmt.Sprintf("工作区不存在：%s", name), nil
 	}
-	path := wstask.PathFor(w.Path, w.TaskFile)
-	if len([]byte(args.Content)) > wstask.MaxReadBytes {
-		return fmt.Sprintf("任务说明写入失败：内容 %d 字节超过单文件上限 %dKB",
-			len([]byte(args.Content)), wstask.MaxReadBytes/1024), nil
-	}
-	if err := os.WriteFile(path, []byte(args.Content), 0o644); err != nil {
-		return "任务说明写入失败：" + err.Error(), nil
+	updated, err := d.database.UpsertWorkspace(db.WorkspaceWrite{
+		Name:     w.Name,
+		TaskDesc: &args.Content,
+	})
+	if err != nil {
+		return "任务说明更新失败：" + err.Error(), nil
 	}
 	action := "已更新"
-	if args.Content == "" {
+	if strings.TrimSpace(args.Content) == "" {
 		action = "已清空"
 	}
-	return fmt.Sprintf("%s工作区「%s」的任务说明文件：%s（%d 字节）。后续以磁盘文件为准，手改立即生效。",
-		action, w.Name, path, len([]byte(args.Content))), nil
+	return fmt.Sprintf("%s工作区「%s」的任务说明（task_desc，%d 字节）。管理页刷新或 list_workspaces 立即可见。",
+		action, updated.Name, len(args.Content)), nil
 }
 
 // ---------- AGENTS.md / skill（自我进化记忆级/Skill 级） ----------
@@ -795,6 +833,15 @@ func strOr(s *string, def string) string {
 		return def
 	}
 	return *s
+}
+
+// strPtr 非空字符串转指针（空串 → nil，表示「未提供/保留原值」）。
+func strPtr(s string) *string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 func fileBase(p string) string {

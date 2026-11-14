@@ -1,21 +1,22 @@
-// workspaces_test.go 工作区任务说明工具链路测试 + 验收演示：
-// list_workspaces 摘要 / read_workspace_task 全文 / 手改文件后实时变化 /
-// 文件缺失 / 超长截断 / 路径与文件名校验。全部使用临时目录与临时 SQLite，
-// 不触碰真实 workspaces 数据。
+// workspaces_test.go 工作区台账工具链路测试（task_desc 入库版）：
+// list/find 的 task_desc 摘要、upsert 校验（相对路径/目录不存在/留空保留）、
+// read_workspace_task 全文与截断、update_workspace_task 覆写与清空、
+// touch_workspace。全部使用临时 SQLite，不触碰真实 workspaces 数据。
 package dispatcher
 
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
-	"xiaoman/internal/wstask"
 )
+
+// strp 测试用：字符串转指针。
+func strp(s string) *string { return &s }
 
 func newWorkspaceTestDispatcher(t *testing.T) *Dispatcher {
 	t.Helper()
@@ -30,24 +31,26 @@ func newWorkspaceTestDispatcher(t *testing.T) *Dispatcher {
 	return &Dispatcher{cfg: &config.Config{DataDir: t.TempDir()}, database: database}
 }
 
-func mustUpsert(t *testing.T, d *Dispatcher, name, path, taskFile string) *db.Workspace {
+func mustUpsert(t *testing.T, d *Dispatcher, name, path string) *db.Workspace {
 	t.Helper()
-	w, err := d.database.UpsertWorkspace(name, path, "测试用途", "codex", "", taskFile)
+	w, err := d.database.UpsertWorkspace(db.WorkspaceWrite{
+		Name: name, Path: &path, Summary: strp("测试用途"),
+	})
 	if err != nil {
 		t.Fatalf("upsert workspace %s: %v", name, err)
 	}
 	return w
 }
 
-// TestUpsertWorkspaceToolValidation upsert_workspace：路径必须真实存在（目录）、
-// task_file 必须是纯文件名；通过后返回带任务说明文件信息的视图。
+// TestUpsertWorkspaceToolValidation upsert_workspace：path 必须是绝对路径且
+// 真实存在的目录（否则拒绝且不落库）；合法创建返回台账字段 + task_desc 摘要位。
 func TestUpsertWorkspaceToolValidation(t *testing.T) {
 	d := newWorkspaceTestDispatcher(t)
 	ctx := context.Background()
 
-	// 相对路径 → 拒绝
-	out, err := d.upsertWorkspace(ctx, upsertWorkspaceArgs{Name: "坏", Path: "relative/path"})
-	if err != nil || !strings.Contains(out, "失败") {
+	// 相对路径（即便存在）→ 绝对路径校验拒绝
+	out, err := d.upsertWorkspace(ctx, upsertWorkspaceArgs{Name: "坏", Path: "."})
+	if err != nil || !strings.Contains(out, "失败") || !strings.Contains(out, "绝对路径") {
 		t.Fatalf("relative path should fail: out=%q err=%v", out, err)
 	}
 	// 绝对路径但目录不存在 → 明确提示，不静默成功
@@ -59,33 +62,54 @@ func TestUpsertWorkspaceToolValidation(t *testing.T) {
 	if rows, _ := d.database.ListWorkspaces(); len(rows) != 0 {
 		t.Fatalf("rejected upsert must not write: %+v", rows)
 	}
-	// task_file 带路径分隔符 → 拒绝
+	// 合法：成功创建
 	dir := t.TempDir()
-	out, _ = d.upsertWorkspace(ctx, upsertWorkspaceArgs{Name: "坏名", Path: dir, TaskFile: "a/b.md"})
-	if !strings.Contains(out, "纯文件名") {
-		t.Fatalf("path-like task_file should fail: %q", out)
-	}
-	// 合法：成功并返回 task_file_path
-	out, err = d.upsertWorkspace(ctx, upsertWorkspaceArgs{Name: "好区", Path: dir, TaskFile: "NOTES.md"})
-	if err != nil || !strings.Contains(out, `"task_file":"NOTES.md"`) ||
-		!strings.Contains(out, filepath.Join(dir, "NOTES.md")) {
+	out, err = d.upsertWorkspace(ctx, upsertWorkspaceArgs{
+		Name: "好区", Path: dir, Summary: "测试用途", TaskDesc: "# 任务说明\n- 步骤一"})
+	if err != nil || !strings.Contains(out, `"name":"好区"`) ||
+		!strings.Contains(out, `"has_task_desc":true`) ||
+		!strings.Contains(out, "步骤一") {
 		t.Fatalf("valid upsert: out=%q err=%v", out, err)
 	}
 }
 
-// TestListWorkspacesTaskSummary list_workspaces 输出任务说明文件路径 +
-// 摘要（超长截断并标注）；无文件时 exists=false、摘要为空。
-func TestListWorkspacesTaskSummary(t *testing.T) {
+// TestUpsertWorkspaceToolUpdateKeepsEmpty 按 name 更新时可选字段留空保留原值，
+// 且更新后 list_workspaces 立即可见（无缓存）。
+func TestUpsertWorkspaceToolUpdateKeepsEmpty(t *testing.T) {
 	d := newWorkspaceTestDispatcher(t)
 	ctx := context.Background()
 	dir := t.TempDir()
-	long := strings.Repeat("描", 500) // 超过 300 字摘要上限
-	if err := writeFile(filepath.Join(dir, wstask.DefaultFileName), "# 说明\n"+long); err != nil {
+	if _, err := d.upsertWorkspace(ctx, upsertWorkspaceArgs{
+		Name: "好区", Path: dir, Summary: "原用途", Agents: "codex",
+		TaskDesc: "# 原说明"}); err != nil {
 		t.Fatal(err)
 	}
-	mustUpsert(t, d, "长说明区", dir, "")
-	emptyDir := t.TempDir()
-	mustUpsert(t, d, "无说明区", emptyDir, "")
+	out, err := d.upsertWorkspace(ctx, upsertWorkspaceArgs{
+		Name: "好区", Path: dir, LastTask: "任务1"})
+	if err != nil || !strings.Contains(out, `"last_task":"任务1"`) ||
+		!strings.Contains(out, `"summary":"原用途"`) ||
+		!strings.Contains(out, "原说明") {
+		t.Fatalf("empty fields should keep originals: out=%q err=%v", out, err)
+	}
+	// 立即可见：list 直接反映最新值
+	list, err := d.listWorkspaces(ctx, noArgs{})
+	if err != nil || !strings.Contains(list, "任务1") {
+		t.Fatalf("list should reflect update immediately: %s err=%v", list, err)
+	}
+}
+
+// TestListWorkspacesTaskPreview list_workspaces 输出 task_desc 摘要
+// （超长截断并标注）；无说明时 has_task_desc=false、摘要为空。
+func TestListWorkspacesTaskPreview(t *testing.T) {
+	d := newWorkspaceTestDispatcher(t)
+	ctx := context.Background()
+	long := strings.Repeat("描", 500) // 超过 300 字摘要上限
+	mustUpsert(t, d, "长说明区", t.TempDir())
+	if _, err := d.database.UpsertWorkspace(db.WorkspaceWrite{
+		Name: "长说明区", TaskDesc: &long}); err != nil {
+		t.Fatal(err)
+	}
+	mustUpsert(t, d, "无说明区", t.TempDir())
 
 	out, err := d.listWorkspaces(ctx, noArgs{})
 	if err != nil {
@@ -110,56 +134,45 @@ func TestListWorkspacesTaskSummary(t *testing.T) {
 	if longView == nil || emptyView == nil {
 		t.Fatalf("views missing expected entries: %+v", views)
 	}
-	if longView.Name != "长说明区" || longView.TaskFile != wstask.DefaultFileName ||
-		longView.TaskFilePath != filepath.Join(dir, wstask.DefaultFileName) || !longView.TaskFileExists {
-		t.Fatalf("long view wrong: %+v", longView)
+	if !longView.HasTaskDesc || !strings.Contains(longView.TaskDescPreview, "已截断，全文") {
+		t.Fatalf("long preview should be truncated with marker: %+v", longView)
 	}
-	if !strings.Contains(longView.TaskSummary, "已截断，全文") {
-		t.Fatalf("summary should be truncated with marker: %q", longView.TaskSummary)
+	if n := len([]rune(longView.TaskDescPreview)); n > taskDescPreviewRunes+30 {
+		t.Fatalf("preview too long: %d", n)
 	}
-	if n := len([]rune(longView.TaskSummary)); n > wstask.SummaryRunes+30 {
-		t.Fatalf("summary too long: %d", n)
-	}
-	if emptyView.TaskFileExists || emptyView.TaskSummary != "" {
-		t.Fatalf("missing file view wrong: %+v", *emptyView)
+	if emptyView.HasTaskDesc || emptyView.TaskDescPreview != "" {
+		t.Fatalf("empty view wrong: %+v", *emptyView)
 	}
 }
 
-// TestReadWorkspaceTaskTool read_workspace_task：全文、缺失、截断、未知工作区。
+// TestReadWorkspaceTaskTool read_workspace_task：全文、为空、截断、未知工作区。
 func TestReadWorkspaceTaskTool(t *testing.T) {
 	d := newWorkspaceTestDispatcher(t)
 	ctx := context.Background()
-	dir := t.TempDir()
-	mustUpsert(t, d, "有说明区", dir, "")
+	mustUpsert(t, d, "有说明区", t.TempDir())
 
-	// 文件缺失 → 「无任务说明」而不是报错
+	// task_desc 为空 → 「无任务说明」而不是报错
 	out, err := d.readWorkspaceTask(ctx, workspaceNameArgs{Name: "有说明区"})
 	if err != nil || !strings.Contains(out, "无任务说明") {
-		t.Fatalf("missing file: out=%q err=%v", out, err)
+		t.Fatalf("empty task_desc: out=%q err=%v", out, err)
 	}
 	// 写入后读全文
 	content := "# 任务说明\n\n1. 先看 README\n2. 改完跑 go test ./...\n"
-	if err := writeFile(filepath.Join(dir, wstask.DefaultFileName), content); err != nil {
+	if _, err := d.updateWorkspaceTask(ctx, updateWorkspaceTaskArgs{
+		Name: "有说明区", Content: content}); err != nil {
 		t.Fatal(err)
 	}
 	out, err = d.readWorkspaceTask(ctx, workspaceNameArgs{Name: "有说明区"})
 	if err != nil || out != content {
 		t.Fatalf("full read: out=%q err=%v", out, err)
 	}
-	// 自定义文件名的工作区
-	mustUpsert(t, d, "自定义区", t.TempDir(), "NOTES.md")
-	// （该目录无 NOTES.md，读它同样返回「无任务说明」）
-	if out, _ = d.readWorkspaceTask(ctx, workspaceNameArgs{Name: "自定义区"}); !strings.Contains(out, "无任务说明") {
-		t.Fatalf("custom name missing: %q", out)
-	}
 	// 超长截断（>20KB）
-	bigDir := t.TempDir()
-	mustUpsert(t, d, "大文件区", bigDir, "BIG.md")
-	big := strings.Repeat("x", wstask.MaxReadBytes+4096)
-	if err := writeFile(filepath.Join(bigDir, "BIG.md"), big); err != nil {
+	big := strings.Repeat("x", maxTaskReadBytes+4096)
+	if _, err := d.updateWorkspaceTask(ctx, updateWorkspaceTaskArgs{
+		Name: "有说明区", Content: big}); err != nil {
 		t.Fatal(err)
 	}
-	out, err = d.readWorkspaceTask(ctx, workspaceNameArgs{Name: "大文件区"})
+	out, err = d.readWorkspaceTask(ctx, workspaceNameArgs{Name: "有说明区"})
 	if err != nil || !strings.Contains(out, "已截断") || !strings.Contains(out, "20KB") {
 		t.Fatalf("truncated read: err=%v tail=%q", err, out[max(0, len(out)-80):])
 	}
@@ -169,50 +182,106 @@ func TestReadWorkspaceTaskTool(t *testing.T) {
 	}
 }
 
-// TestWriteWorkspaceTaskTool write_workspace_task：写入/清空目录内说明文件。
-func TestWriteWorkspaceTaskTool(t *testing.T) {
+// TestUpdateWorkspaceTaskTool update_workspace_task：按 name 覆写/清空 task_desc，
+// 立即落库（list / read 立即可见）。
+func TestUpdateWorkspaceTaskTool(t *testing.T) {
 	d := newWorkspaceTestDispatcher(t)
 	ctx := context.Background()
-	dir := t.TempDir()
-	mustUpsert(t, d, "可写区", dir, "")
+	mustUpsert(t, d, "可写区", t.TempDir())
 
-	out, err := d.writeWorkspaceTask(ctx, writeWorkspaceTaskArgs{Name: "可写区", Content: "# 新说明"})
+	out, err := d.updateWorkspaceTask(ctx, updateWorkspaceTaskArgs{
+		Name: "可写区", Content: "# 新说明\n- 先测试"})
 	if err != nil || !strings.Contains(out, "已更新") {
-		t.Fatalf("write: out=%q err=%v", out, err)
+		t.Fatalf("update: out=%q err=%v", out, err)
 	}
-	got, err := readFile(filepath.Join(dir, wstask.DefaultFileName))
-	if err != nil || got != "# 新说明" {
-		t.Fatalf("file after write: %q err=%v", got, err)
+	// 立即可见（无缓存）：read 与 list 都反映新内容
+	got, err := d.readWorkspaceTask(ctx, workspaceNameArgs{Name: "可写区"})
+	if err != nil || got != "# 新说明\n- 先测试" {
+		t.Fatalf("read after update: %q err=%v", got, err)
+	}
+	list, _ := d.listWorkspaces(ctx, noArgs{})
+	if !strings.Contains(list, "先测试") {
+		t.Fatalf("list after update should contain new desc: %s", list)
 	}
 	// 清空
-	if out, _ = d.writeWorkspaceTask(ctx, writeWorkspaceTaskArgs{Name: "可写区", Content: ""}); !strings.Contains(out, "已清空") {
+	if out, _ = d.updateWorkspaceTask(ctx, updateWorkspaceTaskArgs{
+		Name: "可写区", Content: ""}); !strings.Contains(out, "已清空") {
 		t.Fatalf("clear: %q", out)
 	}
+	if got, _ = d.readWorkspaceTask(ctx, workspaceNameArgs{Name: "可写区"}); !strings.Contains(got, "无任务说明") {
+		t.Fatalf("read after clear: %q", got)
+	}
 	// 未知工作区
-	if out, _ = d.writeWorkspaceTask(ctx, writeWorkspaceTaskArgs{Name: "不存在", Content: "x"}); !strings.Contains(out, "工作区不存在") {
+	if out, _ = d.updateWorkspaceTask(ctx, updateWorkspaceTaskArgs{
+		Name: "不存在", Content: "x"}); !strings.Contains(out, "工作区不存在") {
 		t.Fatalf("unknown: %q", out)
 	}
 }
 
-// TestWorkspaceTaskFileDemo 验收演示：真实测试数据跑通完整链路——
-// 建临时目录 + TASK.md → list_workspaces 返回摘要 → read_workspace_task 返回全文
-// → 手改文件后再次读取内容变化。临时目录与临时库由 t.TempDir 自动清理，
+// TestTouchWorkspaceTool touch_workspace：更新最近任务，summary 非空才同步。
+func TestTouchWorkspaceTool(t *testing.T) {
+	d := newWorkspaceTestDispatcher(t)
+	ctx := context.Background()
+	mustUpsert(t, d, "任务区", t.TempDir())
+
+	out, err := d.touchWorkspace(ctx, touchWorkspaceArgs{
+		Name: "任务区", LastTask: "刚完成的任务", Summary: ""})
+	if err != nil || !strings.Contains(out, "刚完成的任务") || !strings.Contains(out, "测试用途") {
+		t.Fatalf("touch keep summary: out=%q err=%v", out, err)
+	}
+	out, err = d.touchWorkspace(ctx, touchWorkspaceArgs{
+		Name: "任务区", LastTask: "又一个任务", Summary: "新用途"})
+	if err != nil || !strings.Contains(out, "新用途") {
+		t.Fatalf("touch update summary: out=%q err=%v", out, err)
+	}
+	if out, _ = d.touchWorkspace(ctx, touchWorkspaceArgs{
+		Name: "不存在", LastTask: "x"}); !strings.Contains(out, "不存在") {
+		t.Fatalf("unknown workspace: %q", out)
+	}
+}
+
+// TestFindWorkspaceTool find_workspace：按关键词命中名称/路径/用途。
+func TestFindWorkspaceTool(t *testing.T) {
+	d := newWorkspaceTestDispatcher(t)
+	ctx := context.Background()
+	mustUpsert(t, d, "前端区", t.TempDir())
+	backendDir := t.TempDir()
+	if _, err := d.database.UpsertWorkspace(db.WorkspaceWrite{
+		Name: "后端区", Path: &backendDir, Summary: strp("服务端接口")}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := d.findWorkspace(ctx, findWorkspaceArgs{Query: "服务端"})
+	if err != nil || !strings.Contains(out, "后端区") || strings.Contains(out, "前端区") {
+		t.Fatalf("find by summary: out=%q err=%v", out, err)
+	}
+	out, _ = d.findWorkspace(ctx, findWorkspaceArgs{Query: "前端"})
+	if !strings.Contains(out, "前端区") {
+		t.Fatalf("find by name: %q", out)
+	}
+}
+
+// TestWorkspaceTaskDescDemo 验收演示：真实测试数据跑通完整链路——
+// upsert 建工作区 → update_workspace_task 写说明 → list_workspaces 返回摘要
+// → read_workspace_task 返回全文 → 再更新立即变化。临时库由 t.TempDir 自动清理，
 // 不污染真实 workspaces 数据。
-func TestWorkspaceTaskFileDemo(t *testing.T) {
+func TestWorkspaceTaskDescDemo(t *testing.T) {
 	d := newWorkspaceTestDispatcher(t)
 	ctx := context.Background()
 
-	// 1. 建临时工作区目录 + TASK.md
+	// 1. 建工作区（目录必须真实存在）
 	wsDir := t.TempDir()
-	taskPath := filepath.Join(wsDir, wstask.DefaultFileName)
-	if err := writeFile(taskPath, "# demo 工作区任务说明\n- 只做演示任务 A\n- 提交前跑测试\n"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.database.UpsertWorkspace("demo区", wsDir, "演示用", "", "", ""); err != nil {
+	if _, err := d.database.UpsertWorkspace(db.WorkspaceWrite{
+		Name: "demo区", Path: &wsDir, Summary: strp("演示用")}); err != nil {
 		t.Fatal(err)
 	}
 
-	// 2. list_workspaces 返回任务说明文件路径 + 摘要
+	// 2. 写任务说明（等效调度员调用 update_workspace_task）
+	if _, err := d.updateWorkspaceTask(ctx, updateWorkspaceTaskArgs{
+		Name: "demo区", Content: "# demo 工作区任务说明\n- 只做演示任务 A\n- 提交前跑测试\n"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. list_workspaces 返回 task_desc 摘要
 	out, err := d.listWorkspaces(ctx, noArgs{})
 	if err != nil {
 		t.Fatal(err)
@@ -222,34 +291,25 @@ func TestWorkspaceTaskFileDemo(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &views); err != nil || len(views) != 1 {
 		t.Fatalf("demo list: %v %s", err, out)
 	}
-	if views[0].TaskFilePath != taskPath || !views[0].TaskFileExists ||
-		!strings.Contains(views[0].TaskSummary, "演示任务 A") {
+	if !views[0].HasTaskDesc || !strings.Contains(views[0].TaskDescPreview, "演示任务 A") {
 		t.Fatalf("demo list view wrong: %+v", views[0])
 	}
 
-	// 3. read_workspace_task 返回全文
+	// 4. read_workspace_task 返回全文
 	full, err := d.readWorkspaceTask(ctx, workspaceNameArgs{Name: "demo区"})
 	if err != nil || !strings.Contains(full, "提交前跑测试") {
 		t.Fatalf("demo read: %q err=%v", full, err)
 	}
 	t.Logf("read_workspace_task →\n%s", full)
 
-	// 4. 用户手改 TASK.md（内容 + mtime 变化）→ 立即读到新内容
-	if err := writeFile(taskPath, "# demo 工作区任务说明\n- 手改：改做任务 B\n"); err != nil {
+	// 5. 再次更新 → 立即读到新内容（无缓存）
+	if _, err := d.updateWorkspaceTask(ctx, updateWorkspaceTaskArgs{
+		Name: "demo区", Content: "# demo 工作区任务说明\n- 改做任务 B\n"}); err != nil {
 		t.Fatal(err)
 	}
 	changed, err := d.readWorkspaceTask(ctx, workspaceNameArgs{Name: "demo区"})
 	if err != nil || !strings.Contains(changed, "改做任务 B") || strings.Contains(changed, "任务 A") {
-		t.Fatalf("demo re-read after manual edit: %q err=%v", changed, err)
+		t.Fatalf("demo re-read after update: %q err=%v", changed, err)
 	}
-	t.Logf("after manual edit →\n%s", changed)
-}
-
-func writeFile(path, content string) error {
-	return os.WriteFile(path, []byte(content), 0o644)
-}
-
-func readFile(path string) (string, error) {
-	b, err := os.ReadFile(path)
-	return string(b), err
+	t.Logf("after update →\n%s", changed)
 }

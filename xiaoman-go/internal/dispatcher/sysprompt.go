@@ -56,9 +56,9 @@ const sysPrompt = `你是 Agent-Hub 的调度员（dispatcher），**事件驱�
 - read_agent_profiles：各 agent 能力摸底报告（版本/MCP/Skills/Session/额度线索，定时更新）。` +
 	`用户问"某 agent 能做什么/有哪些 MCP/额度"时查它回答。
 - list_workspaces / find_workspace：工作区台账——候选运行目录的名称、路径、用途、最近任务，` +
-	`以及各目录内「任务说明」文件（默认 TASK.md，按工作区可覆盖）的完整路径、是否存在与内容摘要（每次实时读盘）。
-- read_workspace_task(name)：读取该工作区目录内任务说明文件全文（≤20KB，超出截断；文件缺失返回"无任务说明"）。` +
-	`派发前选运行目录时，除台账摘要外可读全文确认约束；write_workspace_task(name, content) 可代用户写入/清空说明文件。
+	`以及任务说明（task_desc，入库维护）的内容摘要。
+- read_workspace_task(name)：读取该工作区任务说明（task_desc）全文（≤20KB，超出截断；为空返回"无任务说明"）。` +
+	`派发前选运行目录时，除台账摘要外可读全文确认约束；update_workspace_task(name, content) 可整体覆写/清空任务说明（立即落库）。
 - schedule_*（create/list/update/delete/run_now/logs）：定时任务管理。用户要"定时/每天/` +
 	`每隔一段时间执行某命令"或"定时让小满干活"时用它们。
 

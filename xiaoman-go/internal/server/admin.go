@@ -11,11 +11,13 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,6 +102,11 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/api/runs", guard(s.adminListRuns))
 	mux.HandleFunc("GET /admin/api/runs/{run_id}", guard(s.adminGetRun))
 	mux.HandleFunc("GET /admin/api/workspaces", guard(s.adminListWorkspaces))
+	mux.HandleFunc("POST /admin/api/workspaces", guard(s.adminCreateWorkspace))
+	mux.HandleFunc("GET /admin/api/workspaces/{key}", guard(s.adminGetWorkspace))
+	mux.HandleFunc("PUT /admin/api/workspaces/{key}", guard(s.adminUpdateWorkspace))
+	mux.HandleFunc("PATCH /admin/api/workspaces/{key}", guard(s.adminUpdateWorkspace))
+	mux.HandleFunc("DELETE /admin/api/workspaces/{key}", guard(s.adminDeleteWorkspace))
 	mux.HandleFunc("GET /admin/api/schedules", guard(s.adminListSchedules))
 	mux.HandleFunc("POST /admin/api/schedules", guard(s.adminCreateSchedule))
 	mux.HandleFunc("POST /admin/api/schedules/{job_id}/update", guard(s.adminUpdateSchedule))
@@ -440,21 +447,93 @@ func parseID(w http.ResponseWriter, raw string) int64 {
 	return n
 }
 
-// ---------- workspaces（工作区台账，只读） ----------
+// ---------- workspaces（工作区台账 CRUD） ----------
 
-// workspaceView 工作区只读出参：仅管理页展示字段（名称/路径/用途摘要/常用
-// agent/最近任务/更新时间）；task_desc 任务说明不进管理页。
+// workspaceView 管理页出参：展示字段（名称/路径/用途摘要/常用 agent/最近任务/
+// 更新时间）+ path_exists（路径当前是否存在，前端据此标注 ⚠）。
+// task_desc 全文不进列表出参，由 GET /admin/api/workspaces/{key} 详情返回。
 func workspaceView(w db.Workspace) map[string]any {
+	_, err := os.Stat(w.Path)
 	return map[string]any{
 		"id": w.ID, "name": w.Name, "path": w.Path,
 		"summary": w.Summary, "agents": w.Agents,
 		"last_task": w.LastTask, "updated_at": w.UpdatedAt,
+		"path_exists": err == nil,
 	}
 }
 
-// adminListWorkspaces GET /admin/api/workspaces?limit=&offset= —— workspaces 表
-// 只读分页查询。台账行数有限，直接复用既有 ListWorkspaces 读取后内存切片，
-// 不引入新的写路径，也不改表结构。
+// workspacePayload 工作区新增/编辑入参。指针字段：未传 = 保留原值（PATCH 语义）；
+// 传了（含空串）= 覆盖。name/path 必填且校验；task_desc 全文可编辑。
+type workspacePayload struct {
+	Name     *string `json:"name"`
+	Path     *string `json:"path"`
+	Summary  *string `json:"summary"`
+	Agents   *string `json:"agents"`
+	LastTask *string `json:"last_task"`
+	TaskDesc *string `json:"task_desc"`
+}
+
+func (p *workspacePayload) toWrite() db.WorkspaceWrite {
+	w := db.WorkspaceWrite{}
+	if p.Name != nil {
+		w.Name = strings.TrimSpace(*p.Name)
+	}
+	w.Path = p.Path
+	w.Summary = p.Summary
+	w.Agents = p.Agents
+	w.LastTask = p.LastTask
+	w.TaskDesc = p.TaskDesc
+	return w
+}
+
+// resolveWorkspaceKey 按 {key} 定位工作区：纯数字按 id，否则按名称。
+// 找不到 / 出错时已写好响应并返回 nil。
+func (s *Server) resolveWorkspaceKey(w http.ResponseWriter, key string) *db.Workspace {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		errJSON(w, 400, "缺少工作区 id 或名称")
+		return nil
+	}
+	var row *db.Workspace
+	var err error
+	if id, convErr := strconv.ParseInt(key, 10, 64); convErr == nil {
+		row, err = s.database.GetWorkspaceByID(id)
+	} else {
+		row, err = s.database.GetWorkspaceByName(key)
+	}
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return nil
+	}
+	if row == nil {
+		errJSON(w, 404, "工作区不存在："+key)
+		return nil
+	}
+	return row
+}
+
+// pathWarnings 保存后告警：path 当前不存在或不可访问（允许保存，但界面明确标注）。
+func pathWarnings(row db.Workspace) []string {
+	out := []string{}
+	if _, err := os.Stat(row.Path); err != nil {
+		out = append(out, "path 当前不存在或不可访问："+row.Path+
+			"（已按绝对路径保存；目录创建后即可正常使用）")
+	}
+	return out
+}
+
+// nameTakenJSON 名称唯一冲突（结构化错误：code=name_conflict，HTTP 409）。
+func nameTakenJSON(w http.ResponseWriter, name string) {
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"ok":     false,
+		"code":   "name_conflict",
+		"error":  "工作区名称已存在：" + name,
+		"detail": "工作区名称已存在：" + name + "（name 唯一，请换一个名称）",
+	})
+}
+
+// adminListWorkspaces GET /admin/api/workspaces?limit=&offset= —— 分页查询
+// （列表不含 task_desc 全文）。台账行数有限，直接复用 ListWorkspaces 后内存切片。
 func (s *Server) adminListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	limit := clampInt(queryInt(r, "limit", 50), 1, 200)
 	offset := maxInt(queryInt(r, "offset", 0), 0)
@@ -478,6 +557,156 @@ func (s *Server) adminListWorkspaces(w http.ResponseWriter, r *http.Request) {
 		"workspaces": page, "count": len(page), "total": total,
 		"limit": limit, "offset": offset, "has_more": offset+len(page) < total,
 	})
+}
+
+// adminGetWorkspace GET /admin/api/workspaces/{id|name} —— 详情（含 task_desc 全文）。
+func (s *Server) adminGetWorkspace(w http.ResponseWriter, r *http.Request) {
+	row := s.resolveWorkspaceKey(w, r.PathValue("key"))
+	if row == nil {
+		return
+	}
+	view := workspaceView(*row)
+	view["task_desc"] = row.TaskDesc
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "workspace": view, "warnings": pathWarnings(*row)})
+}
+
+// validateWorkspacePayload 新增/编辑共用的参数校验：name 非空、path 非空绝对路径、
+// task_desc 不超上限。返回是否通过（不通过时已写响应）。
+func validateWorkspacePayload(w http.ResponseWriter, p *workspacePayload, requireName, requirePath bool) bool {
+	if requireName && (p.Name == nil || strings.TrimSpace(*p.Name) == "") {
+		errJSON(w, 400, "name 必填")
+		return false
+	}
+	if p.Name != nil && strings.TrimSpace(*p.Name) == "" {
+		errJSON(w, 400, "name 不能为空")
+		return false
+	}
+	if requirePath && p.Path == nil {
+		errJSON(w, 400, "path 必填（绝对路径）")
+		return false
+	}
+	if p.Path != nil {
+		path := strings.TrimSpace(*p.Path)
+		if path == "" {
+			errJSON(w, 400, "path 不能为空（如需保留原值请不要传 path 字段）")
+			return false
+		}
+		if !filepath.IsAbs(path) {
+			errJSON(w, 400, "path 必须为绝对路径："+path)
+			return false
+		}
+	}
+	if p.TaskDesc != nil && len(*p.TaskDesc) > db.MaxTaskDescBytes {
+		errJSON(w, 400, fmt.Sprintf("task_desc %d 字节超过上限 %dKB",
+			len(*p.TaskDesc), db.MaxTaskDescBytes/1024))
+		return false
+	}
+	return true
+}
+
+// adminCreateWorkspace POST /admin/api/workspaces —— 新增工作区。
+// name 唯一（冲突返回 409 code=name_conflict）；path 必须为绝对路径；
+// path 不存在时仍保存，但响应带 warnings 提示。
+func (s *Server) adminCreateWorkspace(w http.ResponseWriter, r *http.Request) {
+	var body workspacePayload
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	if !validateWorkspacePayload(w, &body, true, true) {
+		return
+	}
+	name := strings.TrimSpace(*body.Name)
+	if existing, err := s.database.GetWorkspaceByName(name); err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	} else if existing != nil {
+		nameTakenJSON(w, name)
+		return
+	}
+	row, err := s.database.UpsertWorkspace(body.toWrite())
+	if err != nil {
+		if errors.Is(err, db.ErrWorkspaceNameTaken) {
+			nameTakenJSON(w, name)
+			return
+		}
+		errJSON(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ok": true, "workspace": workspaceView(*row), "warnings": pathWarnings(*row)})
+}
+
+// adminUpdateWorkspace PUT/PATCH /admin/api/workspaces/{id|name} —— 更新工作区。
+// 指针字段未传保留原值（幂等：重复提交同一份内容结果一致）；传 name 可改名；
+// 改成已存在的名称返回 409。写入统一走 db.UpsertWorkspace（与内部工具同一实现）。
+func (s *Server) adminUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
+	row := s.resolveWorkspaceKey(w, r.PathValue("key"))
+	if row == nil {
+		return
+	}
+	var body workspacePayload
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	if !validateWorkspacePayload(w, &body, false, false) {
+		return
+	}
+	if body.Name != nil {
+		if newName := strings.TrimSpace(*body.Name); newName != row.Name {
+			if other, err := s.database.GetWorkspaceByName(newName); err != nil {
+				errJSON(w, 500, err.Error())
+				return
+			} else if other != nil {
+				nameTakenJSON(w, newName)
+				return
+			}
+		}
+	}
+	ups := body.toWrite()
+	ups.ID = row.ID // 按 id 定位更新（支持改名），避免按 name upsert 误建新行
+	updated, err := s.database.UpsertWorkspace(ups)
+	if err != nil {
+		if errors.Is(err, db.ErrWorkspaceNameTaken) {
+			taken := ""
+			if body.Name != nil {
+				taken = strings.TrimSpace(*body.Name)
+			}
+			nameTakenJSON(w, taken)
+			return
+		}
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if updated == nil {
+		errJSON(w, 404, "工作区不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "workspace": workspaceView(*updated), "warnings": pathWarnings(*updated)})
+}
+
+// adminDeleteWorkspace DELETE /admin/api/workspaces/{id|name} —— 删除台账记录
+// （只删记录，不动磁盘目录）。目标不存在返回 404。
+func (s *Server) adminDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
+	row := s.resolveWorkspaceKey(w, r.PathValue("key"))
+	if row == nil {
+		return
+	}
+	ok, err := s.database.DeleteWorkspace(row.ID)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	if !ok {
+		errJSON(w, 404, "工作区不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "deleted": map[string]any{"id": row.ID, "name": row.Name},
+		"note": "已删除台账记录（不影响磁盘目录）"})
 }
 
 // ---------- schedules ----------

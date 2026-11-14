@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     summary TEXT NOT NULL DEFAULT '',
     agents TEXT NOT NULL DEFAULT '',
     last_task TEXT NOT NULL DEFAULT '',
-    task_file TEXT NOT NULL DEFAULT '',
+    task_desc TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS workspace_memory_imports (
@@ -223,9 +223,9 @@ func (d *DB) migrate() error {
 		{"tasks", "channel", "TEXT NOT NULL DEFAULT ''"},
 		{"agent_sessions", "source", "TEXT NOT NULL DEFAULT ''"},
 		{"messages", "channel", "TEXT NOT NULL DEFAULT ''"},
-		// workspaces.task_file：目录内任务说明文件名（空值/NULL 按默认 TASK.md 处理，
-		// 内容不落库，每次由工具实时读磁盘，见 internal/wstask）。
-		{"workspaces", "task_file", "TEXT NOT NULL DEFAULT ''"},
+		// workspaces.task_desc：任务说明全文入库（旧「目录内 TASK.md 文件 +
+		// task_file 列」方案已移除，见 workspaces.UpsertWorkspace 统一写入口）。
+		{"workspaces", "task_desc", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		table, column, decl := m[0], m[1], m[2]
@@ -255,5 +255,36 @@ func (d *DB) migrate() error {
 			}
 		}
 	}
+	return d.dropLegacyTaskFileColumn()
+}
+
+// dropLegacyTaskFileColumn 清理上一版遗留的 workspaces.task_file 列
+// （任务说明已统一入库 task_desc）。列不存在时跳过；极旧 SQLite 不支持
+// DROP COLUMN 时忽略错误——残留列不再被任何代码读写，无害。
+func (d *DB) dropLegacyTaskFileColumn() error {
+	rows, err := d.conn.Query("PRAGMA table_info(workspaces)")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hasTaskFile := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == "task_file" {
+			hasTaskFile = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasTaskFile {
+		return nil
+	}
+	_, _ = d.conn.Exec("ALTER TABLE workspaces DROP COLUMN task_file")
 	return nil
 }

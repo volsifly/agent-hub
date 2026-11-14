@@ -30,7 +30,6 @@ import (
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
 	"xiaoman/internal/scheduler"
-	"xiaoman/internal/wstask"
 )
 
 // ErrLLMNotConfigured 调度 LLM 未配置（Python 版行为：退化为 @前缀直连/兜底播报）。
@@ -217,15 +216,15 @@ func (d *Dispatcher) systemPrompt() string {
 	return prompt
 }
 
-// workspaceTaskDigest 系统提示「工作区台账」用：实时读取该工作区目录内的
-// 任务说明文件并压缩成短摘要（无缓存，用户手改立即反映到下一轮系统提示）。
-// 文件缺失/读取失败返回空串，由 PromptSection 统一标注「无」。
+// workspaceTaskDigest 系统提示「工作区台账」用：取台账 task_desc 压缩成短摘要
+// （每次实时查库，无缓存；管理页或工具更新后下一轮系统提示立即反映）。
+// task_desc 为空返回空串，由 PromptSection 统一标注「无」。
 func (d *Dispatcher) workspaceTaskDigest(w db.Workspace) string {
-	content, exists, err := wstask.Read(w.Path, w.TaskFile)
-	if err != nil || !exists {
+	text := strings.TrimSpace(w.TaskDesc)
+	if text == "" {
 		return ""
 	}
-	return wstask.Summary(content, wstask.DigestRunes)
+	return previewRunes(text, taskDigestRunes)
 }
 
 // formatHistoryRow 与 Python 版一致：`[时间 | 渠道] 角色: 内容`。
@@ -350,11 +349,11 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 	add1(t, err, "write_memory")
 	t, err = utils.InferTool("list_workspaces",
 		"列出工作区的名称、路径、用途、常用 agent、最近任务、更新时间，"+
-			"以及目录内任务说明文件（默认 TASK.md）的路径、是否存在与前 300 字摘要（实时读盘）。", d.listWorkspaces)
+			"以及任务说明（task_desc）的前 300 字摘要；需要全文用 read_workspace_task。", d.listWorkspaces)
 	add1(t, err, "list_workspaces")
 	t, err = utils.InferTool("upsert_workspace",
-		"创建或更新工作区；path 必须为绝对路径且是磁盘上真实存在的目录（否则拒绝并提示），"+
-			"可选 task_file 覆盖任务说明文件名（默认 TASK.md）；其余可选空字段保留原值。", d.upsertWorkspace)
+		"创建或更新工作区（按 name 定位，立即落库）；path 必须为绝对路径且是磁盘上真实存在的目录"+
+			"（否则拒绝并提示）；summary / agents / last_task / task_desc 可选，留空保留原值。", d.upsertWorkspace)
 	add1(t, err, "upsert_workspace")
 	t, err = utils.InferTool("touch_workspace",
 		"任务结束后更新指定工作区的最近任务；summary 非空时同步更新用途。", d.touchWorkspace)
@@ -363,13 +362,13 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		"按关键词模糊搜索工作区名称、路径或用途；输出字段同 list_workspaces。", d.findWorkspace)
 	add1(t, err, "find_workspace")
 	t, err = utils.InferTool("read_workspace_task",
-		"实时读取指定工作区目录内任务说明文件（默认 TASK.md，按工作区可覆盖）全文。"+
-			"每次直接读磁盘，用户手改立即生效；单次最多 20KB，超出截断并标注；文件不存在时返回「无任务说明」。", d.readWorkspaceTask)
+		"读取指定工作区台账中的任务说明（task_desc）全文。每次直接查库，"+
+			"管理页或工具更新后立即生效；单次最多 20KB，超出截断并标注；为空时返回「无任务说明」。", d.readWorkspaceTask)
 	add1(t, err, "read_workspace_task")
-	t, err = utils.InferTool("write_workspace_task",
-		"把任务说明全文写入指定工作区目录内的说明文件（整体覆写，最多 20KB；传空串清空）。"+
-			"用于用户要求代为维护说明；写完后仍以磁盘文件为准。", d.writeWorkspaceTask)
-	add1(t, err, "write_workspace_task")
+	t, err = utils.InferTool("update_workspace_task",
+		"按名称整体覆写指定工作区的任务说明（task_desc 入库；传空串表示清空）。"+
+			"立即落库，管理页刷新或 list_workspaces 立即可见。", d.updateWorkspaceTask)
+	add1(t, err, "update_workspace_task")
 	t, err = utils.InferTool("read_agents_md",
 		"读取当前默认注入的核心记忆 AGENTS.md 全文。", d.readAgentsMd)
 	add1(t, err, "read_agents_md")

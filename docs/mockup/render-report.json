@@ -1,0 +1,20 @@
+{
+  "renderTool": "/usr/bin/google-chrome-stable --headless",
+  "deviceScaleFactor": 2,
+  "documentWidth": 1440,
+  "documentHeight": 2261,
+  "footerBottom": 2231,
+  "tabCount": 10,
+  "tableRows": 3,
+  "native_size": [
+    2880,
+    4522
+  ],
+  "final_size": [
+    1440,
+    2261
+  ],
+  "pngBytes": 613764,
+  "horizontalOverflow": false,
+  "footerFullyVisible": true
+}

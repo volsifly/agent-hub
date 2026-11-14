@@ -4,23 +4,7 @@
 
 主图 `xiaoman-light.png` 为 1440 像素宽；`xiaoman-light@2x.png` 保留浏览器 1440 CSS 像素、deviceScaleFactor=2 的原始截图（2880 像素宽）。主图从 2x 原图经 Lanczos 重采样，以同时保留 2x 渲染和指定的交付宽度。完整页面截图避免内容裁切。
 
-## 复现
-
-```bash
-cd /home/volsifly/AI-WORK-SPACE/agent-hub
-node docs/mockup/render.cjs
-ls -l docs/mockup/xiaoman-light.png
-file docs/mockup/xiaoman-light.png
-```
-
-使用本机已有 `/usr/bin/google-chrome-stable` 与 Pillow；不安装依赖、不联网下载。Playwright 已探测存在，但脚本启动浏览器受沙箱限制，因此实际采用下面的 Chrome CLI 命令。`render.cjs` 将同一套测量、截图、裁掉额外底部留白及重采样步骤封装为可复现脚本，在允许启动 Chrome 的普通终端中运行。尺寸、导航数量和文件大小记录见 `render-report.json`。
-
-实测成功的截图命令（先测量页面自然高度 2261px，再加 88px 安全留白，裁掉额外留白并生成交付图）：
-
-```bash
-/usr/bin/google-chrome-stable --headless --no-sandbox --disable-dev-shm-usage --disable-background-networking --hide-scrollbars --force-device-scale-factor=2 --window-size=1440,2349 --screenshot=/home/volsifly/AI-WORK-SPACE/agent-hub/docs/mockup/xiaoman-light@2x.png file:///home/volsifly/AI-WORK-SPACE/agent-hub/docs/mockup/xiaoman-light.html
-python3 -c 'from PIL import Image; p="docs/mockup/xiaoman-light@2x.png"; im=Image.open(p).crop((0,0,2880,4522)); im.save(p,optimize=True); im.resize((1440,2261),Image.Resampling.LANCZOS).save("docs/mockup/xiaoman-light.png",optimize=True)'
-```
+> 说明：原一次性截图/重采样脚本已随 Python 回滚版清理一并移除。图片资源仍保留在仓库中，便于对照界面设计；如需复现，可使用 Chrome headless 截图 `xiaoman-light.html`，再以任意本地图像工具完成裁剪与缩放。
 
 ## 设计范围
 

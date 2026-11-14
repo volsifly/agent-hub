@@ -87,7 +87,7 @@ session_id 决定汇报落到哪个对话（钉钉会话请传钉钉绑定的 se
 
 1. **派发**：`run_cli_agent` 为每个 run 生成 `data/task_runs/<run_id>` 一组文件
    （`.prompt` / `.log` / `.meta.json`，退出码写 `.exit.json`），然后以
-   独立会话 + double-fork 拉起 `app/task_hook_runner.py <meta.json>`——
+   独立会话拉起 Go 版 `xiaoman hook-runner <meta.json>`——
    脱离调度员进程生命周期（调度员重启不带走 agent），**提交即返回**，
    不等待、不流式读取、无独立监督进程。
 2. **hook 回调**：`task_hook_runner` 与 CLI 同生命周期（CLI 的父进程，随其结束

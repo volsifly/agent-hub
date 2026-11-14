@@ -31,7 +31,7 @@
 | Python（app/） | 行数 | Go（xiaoman-go/） | 等价说明 |
 |---|---|---|---|
 | run.py + server.py | 685 | `cmd/xiaoman/main.go`（+ `internal/server/server.go`） | 路由 1:1；SSE 帧格式逐字节一致（`id: N\ndata: <json>\n\n` + 15s `: ping`） |
-| app/server.py 的 /admin 路由 + admin.py | 583+ | `internal/server/admin.go` | agents/channels/overview/tasks(retry/cancel)/runs/schedules(CRUD+run+history)/logs/skills/memory 全部对齐；admin.html 复用 Python 版同目录文件 |
+| app/server.py 的 /admin 路由 + admin.py | 583+ | `internal/server/admin.go` | agents/channels/overview/tasks(retry/cancel)/runs/schedules(CRUD+run+history)/logs/skills/memory 全部对齐；admin.html 已迁入根 static/ 目录 |
 | task_queue.py | 311 | `internal/taskqueue/taskqueue.go` | 状态机 pending→running→done/failed/cancelled、retrying+指数退避（base×2^(n-1)）、重启恢复（running→pending 重排队）、终态回调（per-task callback_url 优先，全局兜底） |
 | pipeline.py | 390 | `internal/pipeline/pipeline.go` | 停止指令（不走 LLM）、@前缀直连（opcnode/opencode 别名）、LLM 调度、无 LLM 提示、附件注入、回复落库+附件回填、task_completed/email/system 分流、[静默] 语义 |
 | cli_agents.py | 985 | `internal/cliagent/{cliagent,dispatch}.go` | detached 提交（setsid + 只 reap 不监督）、meta.json 协议（与 Python 版字段兼容）、session_policy queue/restart、同 cli_session 串行排队（FIFO 原子认领）、stop_run（stop.json 闸门 → 核验身份 → killpg → terminated）、钩子/文件信号对账（heartbeat 120s 失联、hook.json 结束标记、exit.json 兜底收尾）、0 秒失败诊断、resume 降级重跑、cwd 智能解析（显式 > 项目根关键词 > 会话目录 > scratch，绝不 /tmp）、权限参数注入（codex 插在 exec 后）、npm prefix 隔离 |
@@ -75,7 +75,7 @@ env AGENT_HUB_HOST=127.0.0.1 AGENT_HUB_PORT=18058 \
     AGENT_HUB_WORKSPACE=/tmp/xiaoman-smoke/workspace \
     AGENT_HUB_STATIC_DIR=/home/volsifly/AI-WORK-SPACE/agent-hub/static \
     AGENT_HUB_TASK_RUNS_DIR=/tmp/xiaoman-smoke/data/task_runs \
-    MOCK_AGENT=1 MOCK_PYTHON=/usr/bin/python3 \
+    MOCK_AGENT=1 \
     AGENT_HUB_HOOK_URL=http://127.0.0.1:18058/api/events \
     /tmp/xiaoman-test
 ```
@@ -302,7 +302,7 @@ Go 版与 Python 版共用 `data/agent_hub.sqlite3`，切换期间为单写（�
   - 定时任务页 `调度器 未运行（builtin-fallback · ）`；
   - 记忆页空白；渠道页 `w.env is undefined`；
   - 日志页内容空白；Skills 列表缺名称/描述；创建定时任务提示 `d.job.name` 异常。
-- **原因**：`/admin` 直接复用 `app/static/admin.html`，前端按 `app/admin.py` 的出参读取字段；
+- **原因**：`/admin` 由根目录 `static/admin.html` 提供，前端按既有管理 API 的出参读取字段；
   Go 版早期管理 API 用了自拟字段（`tasks`/`runs`/`queue_backlog`/`agents.enabled` 等），
   且 `errJSON` 返回 `{"error"}` 而前端读 `{"detail"}`。
 - **修复**（`internal/server/admin.go`、`server.go`）：

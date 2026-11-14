@@ -14,8 +14,7 @@
 - `/home/volsifly/work/hongling/dingtalk-stream-sdk-nodejs`：同一协议的独立 SDK。
 - `/home/volsifly/AI-WORK-SPACE/dingtalk-notify`：出站 `sampleMarkdown` 消息体构造。
 
-本项目用 Python（`websockets` + `httpx`，均为现有依赖，无新增第三方包）复刻该协议，
-适配层代码在 `app/dingtalk.py`。
+本项目用 Go 实现同一套协议，适配层代码在 `xiaoman-go/internal/dingtalk/`。
 
 ## 消息链路
 
@@ -55,21 +54,17 @@ DINGTALK_CALLBACK_TOKEN=xxxx
 DINGTALK_CALLBACK_AES_KEY=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx   # 43 位 base64
 ```
 
-aesKey 加解密使用 `cryptography`（当前 venv 已安装）；未安装时 HTTP 回调模式不可用，
-Stream 模式不受影响。
+Stream 模式使用 Go 标准库与项目内协议实现完成加解密与长连接；HTTP 回调模式同样由
+`xiaoman-go/internal/dingtalk/` 处理。
 
 ## 启动
 
-默认与主服务同进程（`run.py` 的 lifespan 自动拉起/停止，无需额外操作）：
+默认与主服务同进程：`xiaoman-go/bin/xiaoman` 启动时自动拉起/停止钉钉通道，无需额外操作：
 
 ```bash
-.venv/bin/python run.py
-```
-
-也可以独立进程运行（与主服务共用 SQLite，任务由先取到的进程执行）：
-
-```bash
-.venv/bin/python scripts/run_dingtalk.py
+cd xiaoman-go && go build -o bin/xiaoman ./cmd/xiaoman
+cd ..
+./xiaoman-go/bin/xiaoman
 ```
 
 ## 状态与调试

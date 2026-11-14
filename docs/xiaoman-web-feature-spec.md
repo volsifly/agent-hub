@@ -1,6 +1,6 @@
 # 小满网页版 功能说明文档（UI 设计输入）
 
-> 依据：真实源码 `xiaoman-go/internal/server/`（路由）、`static/index.html`、`app/static/admin.html`、`static/event-api.html`、`internal/db/db.go`（表结构），并经 `curl --noproxy '*' http://192.168.27.4:8058/...` 对运行中服务（pm2 `agent-hub-go`）实测确认。生成日期 2026-11-14。
+> 依据：真实源码 `xiaoman-go/internal/server/`（路由）、`static/index.html`、`static/admin.html`、`static/event-api.html`、`xiaoman-go/internal/db/db.go`（表结构），并经 `curl --noproxy '*' http://192.168.27.4:8058/...` 对运行中服务（pm2 `agent-hub-go`）实测确认。生成日期 2026-11-14。
 
 ## 1. 产品定位与目标用户
 
@@ -61,12 +61,12 @@
 
 **发送后的完整体验**：乐观用户气泡 → 任务卡片（轮询）→ 完成后任务卡片移除 → 回执与完成汇报经增量通道进入线程（assistant 气泡 + run 卡片）。
 
-### 3.2 管理页（`GET /admin`，`app/static/admin.html`）
+### 3.2 管理页（`GET /admin`，`static/admin.html`）
 
 顶部：logo + 「小满管理与设置」+「返回对话」按钮 + 10 个标签按钮（active 用主色填充）+ 右侧时钟。主体每标签若干卡片（`.card`），操作反馈统一右上/右下 toast（3.5s 自动消失），危险操作 `confirm()` 二次确认。
 
 #### ① 概览（默认标签）
-- 服务卡：running 徽章、PID、运行时长（分钟）、监听地址、Python（Go 版仍用 `runtime.Version()` 填充该字段）、DB 路径。
+- 服务卡：running 徽章、PID、运行时长（分钟）、监听地址、运行时（API 字段仍叫 `python` 以兼容旧前端，Go 版填 `runtime.Version()`）、DB 路径。
 - 调度 LLM 卡：Provider / Model / 是否已配置（未配置提示「@前缀直连模式」）。
 - 任务队列卡：Workers、积压、最大尝试次数、任务状态分布（`pending:N running:N…`）、CLI 执行分布。
 - 通道 / Agent 卡：钉钉启用状态、完成 hook URL、已启用 agents、Skills 目录、日志目录。
@@ -126,7 +126,7 @@
 
 ### 3.3 事件接口说明页（`GET /event-api.html`）
 
-静态文档页（深色卡片式）：接口概览（`POST /api/events` 落 `event_logs` 表并进事件总线）、请求体字段表（event_name/content 必填，channel/type/source/timestamp/session_id/payload/metadata 可选，各字段长度限制）、curl 与 Python 调用示例、响应示例（200/400 JSON）、常见问题。顶部「← 返回对话页」「管理与设置」链接。入口：问答首页右上「事件接口」按钮（见 §5 缺口 1）。
+静态文档页（深色卡片式）：接口概览（`POST /api/events` 落 `event_logs` 表并进事件总线）、请求体字段表（event_name/content 必填，channel/type/source/timestamp/session_id/payload/metadata 可选，各字段长度限制）、curl 与 Go 调用示例、响应示例（200/400 JSON）、常见问题。顶部「← 返回对话页」「管理与设置」链接。入口：问答首页右上「事件接口」按钮（见 §5 缺口 1）。
 
 ## 4. 关键跨页面流程
 
@@ -162,7 +162,7 @@
 5. **额度无 UI**：后端有 `GET /api/quota`（GLM 5h 窗口/Codex 5h+周额度百分比）与 `POST /api/quota/cleanup`，但两个页面都没有额度展示——是明确的可设计增量（额度面板）。
 6. **无会话管理 UI**：后端有 `/api/agent_sessions*` 四个接口（CLI 会话复用表），前端无入口。
 7. **消息渲染轻量 markdown**：仅代码块/行内代码/粗体/换行，无列表/标题/表格/链接渲染；长输出 `<pre>` 最大高度 220px 滚动。
-8. **概览卡「Python」字段**：Go 版填的是 Go 版本号，字段名沿用 Python 版，文案与实际不符。
+8. **概览卡「Python」字段**：API 字段名为兼容旧页面保留，但管理页展示文案已改为「运行时」，Go 版填 Go 版本号。
 9. **设置页 nonce 细节**：agent 停用文案「不检测登录、额度或模型服务」与概览页 LLM 卡并存，状态语义分散在多处（首页 chips、Agent 管理、概览），缺少统一状态中心。
 10. **渠道页信息密度高**：微信卡含 10+ 键值项 + 步骤列表 + 二维码，信息架构未分组折叠；钉钉表单与设置页 LLM 表单风格一致但分居两标签。
 

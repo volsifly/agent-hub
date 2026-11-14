@@ -80,20 +80,30 @@
     "source": "github-actions",
     "payload": {"build_id": "b-42"}
   }'</pre>
-    <div class="desc">Python（requests）：</div>
-<pre>import requests
+    <div class="desc">Go（net/http）：</div>
+<pre>package main
 
-resp = requests.post(
-    "http://192.168.27.4:8058/api/events",
-    json={
+import (
+    "bytes"
+    "net/http"
+)
+
+func main() {
+    body := []byte(`{
         "event_name": "部署完成",
         "content": "v1.2.3 已发布到生产环境",
         "channel": "ci",
-        "source": "github-actions",
-    },
-    timeout=10,
-)
-print(resp.json())</pre>
+        "source": "github-actions"
+    }`)
+    req, _ := http.NewRequest(http.MethodPost,
+        "http://192.168.27.4:8058/api/events", bytes.NewReader(body))
+    req.Header.Set("Content-Type", "application/json")
+    resp, err := http.DefaultClient.Do(req)
+    if err != nil {
+        panic(err)
+    }
+    defer resp.Body.Close()
+}</pre>
   </div>
 
   <div class="card">
@@ -118,7 +128,7 @@ print(resp.json())</pre>
       <tr><td><code>event_name</code> / <code>content</code> 为空</td><td>400，error 指明字段</td></tr>
       <tr><td>字段超长</td><td>400（event_name≤100、content≤20000、channel/type≤40、source/session_id≤120）</td></tr>
       <tr><td><code>type</code> 不在支持列表</td><td>400，error 列出可选值</td></tr>
-      <tr><td>请求体不是 JSON / 字段类型错误</td><td>FastAPI 422 校验错误</td></tr>
+      <tr><td>请求体不是 JSON / 字段类型错误</td><td>400，error 指明原因</td></tr>
       <tr><td>服务未启动</td><td>连接拒绝（curl 报 Connection refused）</td></tr>
     </table>
   </div>
@@ -128,7 +138,7 @@ print(resp.json())</pre>
     <div class="desc">
       ① 推送成功后事件去哪了？——先落 <code>event_logs</code> 表，再以完整事件对象进入事件总线（payload 扁平含 event_id / event_name / content / channel / source / timestamp / payload / metadata），由 <code>pipeline.handle_event</code> 与 system 事件同一入口消费。<br>
       ② 谁决定要不要播报？——事件统一交调度员（LLM agent）判断是否播报及播报内容：回复 [静默] 则不打扰，否则经既有出站通道推送；LLM 不可用/调用失败时降级为简洁纯文本播报（「【事件】名称 · 渠道 · 内容摘要 · 来源」），不静默丢弃。<br>
-      ③ 相关开关（环境变量，重启生效，常量集中在 <code>app/config.py</code> 的 <code>EXTERNAL_EVENT_*</code>）：<code>EXTERNAL_EVENT_AGENT_HANDLED=0</code> 关闭 agent 判断（回退纯文本播报）。程序层不做信息过滤与去重：所有事件全量透传给调度员，是否播报由调度员判断；仅当调度员自己回复「[静默]」时不推送。<br>
+      ③ 相关开关（环境变量，重启生效，常量集中在 <code>xiaoman-go/internal/config/config.go</code> 的 <code>EXTERNAL_EVENT_*</code>）：<code>EXTERNAL_EVENT_AGENT_HANDLED=0</code> 关闭 agent 判断（回退纯文本播报）。程序层不做信息过滤与去重：所有事件全量透传给调度员，是否播报由调度员判断；仅当调度员自己回复「[静默]」时不推送。<br>
       ④ agent 完成通知约定：event_name 为 task_completed / agent_completed / agent_done / agent_finish / agent_finished / agent_hook / hook_completed 且未显式指定 type 时，自动映射为 task_completed 走任务完成汇报链路。payload 建议字段：task_id（任务标识，便于台账关联）、agent、status（done/failed/timeout）、exit_code、duration_ms、output 或 output_tail（自动截尾 3000 字符）。小满默认不再自行监听 CLI 进程状态（AGENT_COMPLETION_EVENT_DRIVEN=1），本接口是完成通知唯一入口；hook 链路不可靠时可设 AGENT_COMPLETION_EVENT_DRIVEN=0 回退进程监听（不要两套同开，会重复汇报）。详见 docs/event-api.md。<br>
       ⑥ 如何验证推送成功？——用 <code>GET /api/events</code> 查最近记录，确认 <code>event_name</code>、<code>content</code>、<code>channel</code>；或在对话页/历史接口看调度员转达。<br>
       ⑦ timestamp 格式非法会怎样？——不报错，自动降级为服务端当前时间。<br>

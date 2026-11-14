@@ -627,50 +627,17 @@ func hookRunnerCommand() string {
 
 // mockSpec 本地 mock agent（零成本联调）。
 func (c *Config) mockSpec() *AgentSpec {
-	py := pythonBin()
-	newScript := "import sys, time, uuid\n" +
-		"_args = sys.argv[1:]\n" +
-		"_sid = None\n" +
-		"if '--resume' in _args:\n" +
-		"    _sid = _args[_args.index('--resume') + 1]\n" +
-		"    print('[mock] resume session:', _sid)\n" +
-		"elif '--session-id' in _args:\n" +
-		"    _sid = _args[_args.index('--session-id') + 1]\n" +
-		"if not _sid:\n" +
-		"    _sid = str(uuid.uuid4())\n" +
-		"print('session_id=' + _sid)\n" +
-		"print('[mock] agent 启动，工作目录:', __import__('os').getcwd())\n" +
-		"time.sleep(0.2)\n" +
-		"print('[mock] 收到任务:', sys.stdin.read().strip()[:200])\n" +
-		"with open('mock_output.txt', 'w', encoding='utf-8') as f:\n" +
-		"    f.write('mock 产出文件\\n')\n" +
-		"time.sleep(0.1)\n" +
-		"print('[mock] 执行完成，已生成 mock_output.txt')\n"
-	resumeScript := "import sys, time\n" +
-		"_args = sys.argv[1:]\n" +
-		"_sid = _args[_args.index('--resume') + 1] if '--resume' in _args else 'none'\n" +
-		"print('[mock] resume session:', _sid)\n" +
-		"print('session_id=' + _sid)\n" +
-		"print('[mock] agent 启动，工作目录:', __import__('os').getcwd())\n" +
-		"time.sleep(0.2)\n" +
-		"print('[mock] 收到任务:', sys.stdin.read().strip()[:200])\n"
+	exe := hookRunnerCommand()
 	return &AgentSpec{
 		Label:       "Mock Agent",
-		Argv:        []string{py, "-c", newScript},
+		Argv:        []string{exe, "mock-agent"},
 		StdinPrompt: true,
 		Description: "本地 mock agent，用于零成本联调（MOCK_AGENT=1 启用）",
 		Session: &AgentSessionSpec{
 			ForceIDArgv: []string{"--session-id", "{cli_session_id}"},
-			ResumeArgv:  []string{py, "-c", resumeScript, "--resume", "{cli_session_id}"},
+			ResumeArgv:  []string{exe, "mock-agent", "--resume", "{cli_session_id}"},
 		},
 	}
-}
-
-func pythonBin() string {
-	if v := strings.TrimSpace(os.Getenv("MOCK_PYTHON")); v != "" {
-		return v
-	}
-	return "python3"
 }
 
 // EffectiveLLMBaseURL 解析实际请求端点（对应 orchestrator.py 的 provider 映射）。

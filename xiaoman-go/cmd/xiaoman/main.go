@@ -6,6 +6,7 @@
 //	xiaoman hook-runner <meta.json>   任务完成 hook 执行器（detached 拉起）
 //	xiaoman restart-check --session …  重启后自检守护进程
 //	xiaoman acp --cwd … [--agent omp] [--resume …]   ACP 适配器（opcnode / omp 的 argv 模板）
+//	xiaoman mock-agent [--session-id …|--resume …]   本地 mock agent（MOCK_AGENT=1 联调用）
 package main
 
 import (
@@ -54,6 +55,8 @@ func main() {
 			os.Exit(restartCheckMain(args[1:]))
 		case "acp":
 			os.Exit(acpMain(args[1:]))
+		case "mock-agent":
+			os.Exit(mockAgentMain(args[1:]))
 		}
 	}
 	runServer()

@@ -7,6 +7,7 @@
 # Secrets and environment-specific configuration
 *.env
 .env*
+!.env.example
 *.key
 *.pem
 *.p12

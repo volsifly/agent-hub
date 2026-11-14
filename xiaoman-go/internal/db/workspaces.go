@@ -20,14 +20,15 @@ type Workspace struct {
 	Summary   string `json:"summary"`
 	Agents    string `json:"agents"`
 	LastTask  string `json:"last_task"`
+	TaskFile  string `json:"task_file"` // 任务说明文件名（空 = 默认 TASK.md，见 internal/wstask）
 	UpdatedAt string `json:"updated_at"`
 }
 
-const workspaceCols = `id, name, path, summary, agents, last_task, updated_at`
+const workspaceCols = `id, name, path, summary, agents, last_task, task_file, updated_at`
 
 func scanWorkspace(scan func(dest ...any) error) (Workspace, error) {
 	var w Workspace
-	err := scan(&w.ID, &w.Name, &w.Path, &w.Summary, &w.Agents, &w.LastTask, &w.UpdatedAt)
+	err := scan(&w.ID, &w.Name, &w.Path, &w.Summary, &w.Agents, &w.LastTask, &w.TaskFile, &w.UpdatedAt)
 	return w, err
 }
 
@@ -50,15 +51,17 @@ func (d *DB) ListWorkspaces() ([]Workspace, error) {
 	return out, rows.Err()
 }
 
-const workspaceUpsertSQL = `INSERT INTO workspaces(name,path,summary,agents,last_task,updated_at)
-	VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET path=excluded.path,
+const workspaceUpsertSQL = `INSERT INTO workspaces(name,path,summary,agents,last_task,task_file,updated_at)
+	VALUES(?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET path=excluded.path,
 	summary=CASE WHEN excluded.summary='' THEN workspaces.summary ELSE excluded.summary END,
 	agents=CASE WHEN excluded.agents='' THEN workspaces.agents ELSE excluded.agents END,
 	last_task=CASE WHEN excluded.last_task='' THEN workspaces.last_task ELSE excluded.last_task END,
+	task_file=CASE WHEN excluded.task_file='' THEN workspaces.task_file ELSE excluded.task_file END,
 	updated_at=excluded.updated_at`
 
-// UpsertWorkspace 创建或更新工作区（path 必须为绝对路径）。
-func (d *DB) UpsertWorkspace(name, path, summary, agents, lastTask string) (*Workspace, error) {
+// UpsertWorkspace 创建或更新工作区（path 必须为绝对路径；taskFile 为任务说明
+// 文件名，留空保留原值，新记录留空表示使用默认 TASK.md）。
+func (d *DB) UpsertWorkspace(name, path, summary, agents, lastTask, taskFile string) (*Workspace, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, fmt.Errorf("工作区名称不能为空")
@@ -68,7 +71,7 @@ func (d *DB) UpsertWorkspace(name, path, summary, agents, lastTask string) (*Wor
 	}
 	if _, err := d.conn.Exec(workspaceUpsertSQL, name, strings.TrimSpace(path),
 		strings.TrimSpace(summary), strings.TrimSpace(agents),
-		strings.TrimSpace(lastTask), Now()); err != nil {
+		strings.TrimSpace(lastTask), strings.TrimSpace(taskFile), Now()); err != nil {
 		return nil, err
 	}
 	return d.GetWorkspaceByName(name)
@@ -226,7 +229,7 @@ func (d *DB) SyncWorkspacesFromMemory(text string) (int, error) {
 			continue
 		}
 		if _, err := d.conn.Exec(workspaceUpsertSQL, row["name"], row["path"],
-			row["summary"], row["agents"], row["last_task"], Now()); err != nil {
+			row["summary"], row["agents"], row["last_task"], "", Now()); err != nil {
 			return changed, err
 		}
 		if _, err := d.conn.Exec(
@@ -240,13 +243,17 @@ func (d *DB) SyncWorkspacesFromMemory(text string) (int, error) {
 	return changed, nil
 }
 
-// PromptSection 工作区台账 → 系统提示段落（有界清单）。
-func (d *DB) PromptSection(limit int) string {
+// PromptSection 工作区台账 → 系统提示段落（有界清单，总长不超过 limit 字）。
+// taskDigest 为每行提供「任务说明」摘要（由调用方实时读磁盘，可为 nil）；
+// 摘要缺失时该行标注「无」；超出预算的工作区整行丢弃并提示改用工具查询。
+func (d *DB) PromptSection(limit int, taskDigest func(Workspace) string) string {
 	rows, err := d.ListWorkspaces()
 	if err != nil || len(rows) == 0 {
 		return ""
 	}
-	header := "## 工作区台账\n派发前按台账选择工作目录；任务结束后调用 touch_workspace 更新。\n"
+	header := "## 工作区台账（候选运行目录）\n" +
+		"派发前按台账选择工作目录；「任务说明」来自各目录内的说明文件（默认 TASK.md），" +
+		"需要全文用 read_workspace_task；任务结束后调用 touch_workspace 更新。\n"
 	short := func(v string) string {
 		v = strings.Join(strings.Fields(v), " ")
 		if len([]rune(v)) > 90 {
@@ -256,8 +263,14 @@ func (d *DB) PromptSection(limit int) string {
 	}
 	var lines []string
 	for _, row := range rows {
-		line := fmt.Sprintf("%s | %s | %s | 最近任务: %s",
-			row.Name, row.Path, short(row.Summary), short(row.LastTask))
+		digest := "无"
+		if taskDigest != nil {
+			if v := strings.TrimSpace(taskDigest(row)); v != "" {
+				digest = v
+			}
+		}
+		line := fmt.Sprintf("%s | %s | %s | 任务说明: %s | 最近任务: %s",
+			row.Name, row.Path, short(row.Summary), short(digest), short(row.LastTask))
 		if len(header)+sumLen(lines)+len(line)+1 > limit {
 			break
 		}

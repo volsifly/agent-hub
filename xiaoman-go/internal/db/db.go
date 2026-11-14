@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     summary TEXT NOT NULL DEFAULT '',
     agents TEXT NOT NULL DEFAULT '',
     last_task TEXT NOT NULL DEFAULT '',
+    task_file TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS workspace_memory_imports (
@@ -222,6 +223,9 @@ func (d *DB) migrate() error {
 		{"tasks", "channel", "TEXT NOT NULL DEFAULT ''"},
 		{"agent_sessions", "source", "TEXT NOT NULL DEFAULT ''"},
 		{"messages", "channel", "TEXT NOT NULL DEFAULT ''"},
+		// workspaces.task_file：目录内任务说明文件名（空值/NULL 按默认 TASK.md 处理，
+		// 内容不落库，每次由工具实时读磁盘，见 internal/wstask）。
+		{"workspaces", "task_file", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		table, column, decl := m[0], m[1], m[2]

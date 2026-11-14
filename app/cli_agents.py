@@ -31,7 +31,8 @@ from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
 
-from . import agent_sessions, cli_breaker, cli_processes, config, db, quota_guard
+from . import agent_sessions, cli_breaker, cli_processes, config, db, \
+    profile_sessions, quota_guard
 
 _emit_fn = None  # 类型：(event: str, payload: dict) -> None
 
@@ -474,16 +475,80 @@ def _resolve_session_for_run(row: dict, payload: dict | None) -> dict | None:
         return None
 
 
+# ---------- session id 兜底扫描（profile_scan 反查，仅降级链路） ----------
+
+# 兜底扫描最小间隔：兜底不应成为常规路径，限流防频繁扫盘（测试可改写）。
+fallback_scan_interval = 30.0
+_fallback_scan_last = 0.0
+_fallback_scan_lock = threading.Lock()
+
+
+def _fallback_scan_session_id(agent: str, cwd: str) -> str:
+    """兼容兜底：完成事件 payload 与 CLI 输出都没有 session id 时，
+    才扫描本机既有 session 反查（与 profile_scan 同源，rollout JSONL 已逐行解析）。
+    匹配规则：agent 一致必选；项目路径命中 cwd 优先；其余按最近使用在前。
+    主路径始终是事件源头携带 session id，本函数只服务降级链路。
+    """
+    items = profile_sessions.scan_profile_sessions()
+    norm = agent_sessions.normalize_path(cwd or "")
+    best: dict | None = None
+    for it in items:
+        if it.get("agent") != agent or not it.get("cli_session_id"):
+            continue
+        if best is None:
+            best = it
+            continue
+        best_hit = bool(norm) and best.get("project_path") == norm
+        it_hit = bool(norm) and it.get("project_path") == norm
+        if it_hit != best_hit:
+            if it_hit:
+                best = it
+            continue
+        if (it.get("last_used_at") or "") > (best.get("last_used_at") or ""):
+            best = it
+    return (best or {}).get("cli_session_id") or ""
+
+
+# 兜底扫描实现（测试可替换，对应 Go 侧 profileScanFallback 变量）
+profile_scan_fallback = _fallback_scan_session_id
+
+
+def _fallback_session_id(run_id: int, row: dict) -> str:
+    """兜底入口：限流 + 日志标明走了兜底，再反查 session id。"""
+    global _fallback_scan_last
+    with _fallback_scan_lock:
+        skip = fallback_scan_interval > 0 and \
+            (time.time() - _fallback_scan_last) < fallback_scan_interval
+        _fallback_scan_last = time.time()
+    if skip:
+        print(f"[cli-agents] run#{run_id} 无 session id，但 profile_scan 兜底扫描"
+              f"距上次不足 {fallback_scan_interval:.0f}s，跳过", flush=True)
+        return ""
+    print(f"[cli-agents] run#{run_id} payload 与输出均无 session id，"
+          f"走 profile_scan 兜底扫描（agent={row['agent_name']} cwd={row['cwd']}）",
+          flush=True)
+    sid = profile_scan_fallback(row["agent_name"], row["cwd"])
+    if sid:
+        print(f"[cli-agents] run#{run_id} profile_scan 兜底扫描命中 session id: "
+              f"{sid}", flush=True)
+    else:
+        print(f"[cli-agents] run#{run_id} profile_scan 兜底扫描未命中"
+              f"（agent={row['agent_name']}）", flush=True)
+    return sid
+
+
 def _finalize_run(run_id: int, status: str, exit_code, error,
                   duration_ms: int, output: str,
                   payload: dict | None = None) -> None:
     """收尾一个 run 台账；随后拉起同 session 排队中的下一个。
 
     session id 同步（复用表 agent_sessions）：
-    - 派发时无 id（codex / opcnode 等，id 由 CLI/ACP 侧生成）→ 从输出解析并
-      补登记（agent_sessions 约定"首次派发完成后解析 id 落库"）；
+    - 事件 payload 自带 cli_session_id（codex thread id / ACP session id，
+      源头回报）优先；缺失再从输出解析并补登记（agent_sessions 约定
+      "首次派发完成后解析 id 落库"）；
     - ACP（opcnode）resume 失败时适配器已进程内降级新建并完成任务 → 输出含
-      session_load_failed 标记 + 新 id：把复用表轮换到新 id，不重派任务。
+      session_load_failed 标记 + 新 id：把复用表轮换到新 id，不重派任务；
+    - payload 与输出均无 id 时才走 profile_scan 文件扫描兜底（30s 限流）。
     """
     row = db.get_run(run_id)
     if not row or row["status"] not in ("running", "queued"):
@@ -497,9 +562,13 @@ def _finalize_run(run_id: int, status: str, exit_code, error,
     queue_key = db.run_queue_key(row)
     output = output or ""
     cli_session_id = row.get("cli_session_id")
-    parsed = agent_sessions.parse_cli_session_id(output)
+    # session id 来源优先级（源头回报优先，免回查会话文件）：
+    # ① 事件 payload 自带的 cli_session_id（codex thread id / ACP session id）；
+    # ② 兼容旧行为：从 CLI 输出文本解析。
+    parsed = ((payload or {}).get("cli_session_id") or "").strip() \
+        or agent_sessions.parse_cli_session_id(output)
     if not cli_session_id:
-        # session id 收尾：codex / opcnode（ACP）等 id 从输出解析（补写一次）
+        # session id 收尾：codex / opcnode（ACP）等 id 从事件/输出解析（补写一次）
         if parsed:
             db.set_run_session(run_id, parsed, False)
             cli_session_id = parsed
@@ -518,6 +587,16 @@ def _finalize_run(run_id: int, status: str, exit_code, error,
         resolved = _resolve_session_for_run(row, payload)
         if resolved:
             agent_sessions.record_usage(resolved, cli_session_id=parsed)
+    # 兼容兜底：payload 与输出都拿不到 session id（如 agent 未暴露、旧版 hook 脚本）
+    # 才回落 profile_scan 文件扫描反查；主路径始终是事件源头携带。
+    if not cli_session_id:
+        sid = _fallback_session_id(run_id, row)
+        if sid:
+            db.set_run_session(run_id, sid, False)
+            cli_session_id = sid
+            resolved = _resolve_session_for_run(row, payload)
+            if resolved:
+                agent_sessions.record_usage(resolved, cli_session_id=sid)
     if row.get("session_reused") and status == "failed" and row.get("cli_session_id") and \
             agent_sessions.looks_like_resume_failure(output):
         db.close_cli_session(row["agent_name"], row["cli_session_id"])

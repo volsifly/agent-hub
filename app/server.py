@@ -223,6 +223,17 @@ def _normalize_timestamp(value) -> str:
     return db._now()
 
 
+def _agent_session_id_of(payload: dict) -> str:
+    """从事件 payload 提取 agent 侧会话 id（codex thread/rollout uuid、ACP session id、
+    codebuddy 会话 id 等）。别名统一归一到 cli_session_id 字段：
+    优先级 cli_session_id > thread_id > thread-id > agent_session_id。"""
+    for key in ("cli_session_id", "thread_id", "thread-id", "agent_session_id"):
+        value = (payload or {}).get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
 # agent 完成通知的事件名约定：命中即映射为内部 task_completed 事件
 AGENT_COMPLETION_EVENT_NAMES = {"task_completed", "agent_completed", "agent_done",
                                 "agent_finish", "agent_finished", "agent_hook",
@@ -252,6 +263,8 @@ async def push_event(req: EventPushRequest):
     source = (req.source or "").strip()
     # 所有事件都汇入共享会话；渠道来源仍用 req.channel 显式标识
     session_id = config.SHARED_SESSION_ID
+    # agent 侧会话 id：直接从 payload 解析（源头回报），服务端不再回查会话文件
+    agent_session_id = _agent_session_id_of(req.payload or {})
     # 基本校验（长度限制，统一错误响应）
     if not event_name:
         return JSONResponse({"ok": False, "error": "event_name 不能为空"}, status_code=400)
@@ -297,6 +310,10 @@ async def push_event(req: EventPushRequest):
         # （events.Event.describe / pipeline 汇报模板）直接读取；
         # output/output_tail 双写兼容内部 summary 与 hook 两种风格
         hook = dict(req.payload or {})
+        # 别名归一：codex notify/app-server 的 thread_id 统一映射为 cli_session_id，
+        # 台账（agent_runs）与复用表（agent_sessions）据此直接落库，免回查会话文件
+        if agent_session_id:
+            hook.setdefault("cli_session_id", agent_session_id)
         out = hook.get("output") or hook.get("output_tail") or ""
         hook.setdefault("output_tail", out[-3000:])
         hook.setdefault("output", out)
@@ -308,10 +325,11 @@ async def push_event(req: EventPushRequest):
         type=event_type, session_id=session_id, payload=payload_out,
     ))
     print(f"[events] 外部事件已接收 id={event_id} name={event_name} "
-          f"channel={channel} session={session_id}", flush=True)
+          f"channel={channel} session={session_id} cli_session={agent_session_id}",
+          flush=True)
     return {"ok": True, "event_id": event_id, "status": "accepted",
             "type": event_type, "channel": channel, "session_id": session_id,
-            "received_at": created_at}
+            "cli_session_id": agent_session_id, "received_at": created_at}
 
 
 @app.get("/api/events")

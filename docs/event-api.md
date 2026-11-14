@@ -7,8 +7,9 @@
 
 `POST /api/events`，JSON 字段：`event_name`（必填）、`content`（必填）、可选
 `channel/type/source/timestamp/session_id/payload/metadata`。返回
-`{ok, event_id, status, type, session_id}`。接收即落 `event_logs` 表（可审计），
-并投入内部事件总线（`pipeline.handle_event` 消费）。
+`{ok, event_id, status, type, session_id, cli_session_id}`（`cli_session_id`
+为从 payload 解析/归一出的 agent 会话 id，可能为空）。接收即落 `event_logs`
+表（可审计），并投入内部事件总线（`pipeline.handle_event` 消费）。
 
 ## agent 完成通知约定
 
@@ -31,6 +32,7 @@ agent_finished / agent_hook / hook_completed
 | `duration_ms` | 耗时毫秒（缺省兜 0；汇报模板会展示） |
 | `output` 或 `output_tail` | 输出全文或尾部（自动截尾 3000 字符，双写兼容） |
 | `cwd` / `run_id` | 工作目录 / agent_runs 行 id（可选） |
+| `cli_session_id` | agent 侧会话 id（codex thread id / opcnode ACP session id）。兼容别名 `thread_id` / `thread-id` / `agent_session_id` / `session_id`，服务端入口统一归一为本字段；台账（agent_runs）与复用表（agent_sessions）据此直接落库，免回查会话文件。`session_id` 别名兜底收录 codex 官方 hooks（Stop/Interrupt/PermissionRequest）stdin 载荷——hook 转发脚本把它放在 `payload.session_id`，同时也写在请求体顶层 |
 
 **最小示例**：
 
@@ -42,13 +44,39 @@ curl -X POST http://127.0.0.1:8058/api/events -H 'Content-Type: application/json
   "source": "codex",
   "session_id": "default",
   "payload": {"task_id": "abc123", "status": "done", "exit_code": 0,
-              "duration_ms": 800, "output": "已生成 report.md"}
+              "duration_ms": 800, "output": "已生成 report.md",
+              "cli_session_id": "0198c0a2-7d1a-7f52-9d1a-3c1b5e6f7a88"}
 }'
 ```
 
 session_id 决定汇报落到哪个对话（钉钉会话请传钉钉绑定的 session_id）。
 无调度 LLM 时走模板汇报；有 LLM 时调度员按 task-logs skill 用 `read_task_logs`
 核实后向用户汇报。
+
+**会话归属渲染**：payload 带 `cli_session_id` 时，任务完成事件的调度员描述
+文本会附上会话归属，形如 `……已执行结束（agent=codex，状态=done，退出码=0，
+耗时 0.8s，会话 [session: <id>]）`——同一 CLI session 的多次事件可据此归组。
+仅当 payload 与 CLI 输出均无 session id 时，服务端才回落 profile_scan 文件
+扫描兜底反查（30s 限流，日志标明走了兜底）；主路径始终是事件源头携带。
+
+## codex 生命周期 hook（非完成回报事件）
+
+`~/.codex/config.toml` 的 `[hooks.Stop]` / `[hooks.Interrupt]` /
+`[hooks.PermissionRequest]` 指向 `~/.codex/hooks/agent_hub_event.py`，把 codex
+原生 hook stdin 载荷（含 `session_id` / `turn_id` / `cwd` /
+`last_assistant_message`）转发到本接口，`channel=codex`、`source=codex-hook`、
+`type=system`。转发脚本在请求体顶层与 `payload` 内都写 `session_id`，并附
+`agent=codex`、`cwd`。
+
+服务端处理：
+
+- 每条事件的来源会话 id 落 `event_logs.cli_session_id` 列（幂等迁移，可审计，
+  `GET /api/events` 直接可见）；
+- 非 task_completed 的 hook 事件若带可识别 agent 的 session id，幂等登记进
+  复用表 `agent_sessions`（`source='event_hook'`，session_key 与 profile_scan
+  同构 `agent|profile|<cli_session_id>`）。外部 codex TUI 会话因此可凭事件
+  session_id 直接续接（`thread/resume`），不再依赖 profile_scan 扫文件猜测；
+  复用匹配 `FindProfileSession` 同时认 `profile_scan` 与 `event_hook` 两种来源。
 
 ## 替代的原监听机制
 
@@ -66,7 +94,7 @@ session_id 决定汇报落到哪个对话（钉钉会话请传钉钉绑定的 se
    而退出）：CLI 结束 → 写 `.exit.json` → 向
    `AGENT_HUB_HOOK_URL`（默认 `http://127.0.0.1:<PORT>/api/events`）POST
    `event_name=agent_completed` 事件（payload 含 run_id/status/exit_code/
-   duration_ms/output/log_path），失败按 `AGENT_HUB_HOOK_RETRY_TIMES`（默认 6）
+   duration_ms/output/log_path/cli_session_id），失败按 `AGENT_HUB_HOOK_RETRY_TIMES`（默认 6）
    × `AGENT_HUB_HOOK_RETRY_INTERVAL`（默认 3s）重试，可跨过调度员重启窗口。
 3. **落账**：事件进 `pipeline.handle_event` → `cli_agents.finalize_run_from_event`
    更新 agent_runs 台账 + 拉起同 CLI session 排队中的下一个 run → 走汇报链路。

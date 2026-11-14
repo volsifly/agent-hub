@@ -226,6 +226,9 @@ func (d *DB) migrate() error {
 		// workspaces.task_desc：任务说明全文入库（旧「目录内 TASK.md 文件 +
 		// task_file 列」方案已移除，见 workspaces.UpsertWorkspace 统一写入口）。
 		{"workspaces", "task_desc", "TEXT NOT NULL DEFAULT ''"},
+		// event_logs.cli_session_id：事件源头自带的 agent 会话 id（codex hook
+		// session_id / hook-runner cli_session_id 等），接收时落库可审计、可追踪。
+		{"event_logs", "cli_session_id", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		table, column, decl := m[0], m[1], m[2]

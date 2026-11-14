@@ -44,11 +44,14 @@ class Event:
             channel = (p.get("channel") or "").strip() or "unknown"
             return f"[输入事件: 用户消息 | 渠道: {channel}]\n用户说：{p.get('content', '')}"
         if self.type == TASK_COMPLETED:
+            # 事件文本直接带会话归属：同一 CLI session 的多次事件可据此归组
+            sid = str(p.get("cli_session_id") or "").strip()
+            session_part = f"，会话 [session: {sid}]" if sid else ""
             return (
                 f"[输入事件: 任务完成钩子]\n"
                 f"任务 {p.get('task_id', '')} 已执行结束（agent={p.get('agent')}，"
                 f"状态={p.get('status')}，退出码={p.get('exit_code')}，"
-                f"耗时 {p.get('duration_ms', 0) / 1000:.1f}s）。\n"
+                f"耗时 {p.get('duration_ms', 0) / 1000:.1f}s{session_part}）。\n"
                 f"原始任务：{p.get('task', '')}\n"
                 f"执行输出节选：\n{p.get('output_tail', '')}"
                 + (f"\n本次用量增量：{p['quota_delta']}" if p.get("quota_delta") else "")

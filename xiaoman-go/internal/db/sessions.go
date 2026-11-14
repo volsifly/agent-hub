@@ -3,6 +3,9 @@ package db
 
 import (
 	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
 )
 
 // AgentSession agent_sessions 表行。
@@ -257,10 +260,63 @@ func (d *DB) UpsertProfileSession(agent, cliSessionID, projectPath, topic,
 	return id, "refreshed", nil
 }
 
-// FindProfileSession 派发匹配：按项目路径 + 主题找摸底扫描到的既有本机 session。
+// normalizeProjectPathForHook hook 事件带的 cwd 规范化：绝对路径、去尾斜杠
+// （与 agentsessions.NormalizePath 同规则；db 包不能反向依赖该包，就地实现）。
+func normalizeProjectPathForHook(path string) string {
+	if path == "" {
+		return ""
+	}
+	if strings.HasPrefix(path, "~") {
+		if home, err := os.UserHomeDir(); err == nil {
+			path = filepath.Join(home, path[1:])
+		}
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return strings.TrimRight(path, "/")
+	}
+	return abs
+}
+
+// UpsertHookSession hook 事件源头登记：codex hook / 外部 TUI 会话事件自带
+// session_id 时，幂等登记进复用表（source='event_hook'），后续派发可凭该 id
+// 直接 resume，不再依赖 profile_scan 扫文件反推。
+// session_key 与 profile_scan 同构（agent|profile|<cli_session_id>），两条来源
+// 在同一行上收敛；topic 留空——hook 事件拿不到任务主题，留空使
+// FindProfileSession 按「同 agent 同项目路径」命中（与空主题 profile 行同语义）。
+// 返回 (行 id, 动作 inserted|refreshed)。
+func (d *DB) UpsertHookSession(agent, cliSessionID, projectPath string) (int64, string, error) {
+	sessionKey := agent + "|profile|" + cliSessionID
+	now := Now()
+	action := "inserted"
+	var existing int64
+	if err := d.conn.QueryRow(
+		`SELECT id FROM agent_sessions WHERE session_key = ?`, sessionKey).Scan(&existing); err == nil {
+		action = "refreshed"
+	}
+	if _, err := d.conn.Exec(
+		`INSERT INTO agent_sessions (agent, session_key, cli_session_id,
+		 project_path, topic, status, source, meta, created_at, last_used_at)
+		 VALUES (?, ?, ?, ?, '', 'active', 'event_hook', '{}', ?, ?)
+		 ON CONFLICT(session_key) DO UPDATE SET
+		 cli_session_id = excluded.cli_session_id,
+		 project_path = CASE WHEN excluded.project_path != '' THEN excluded.project_path ELSE agent_sessions.project_path END,
+		 source = 'event_hook', last_used_at = ?`,
+		agent, sessionKey, cliSessionID, normalizeProjectPathForHook(projectPath), now, now, now); err != nil {
+		return 0, "", err
+	}
+	var id int64
+	err := d.conn.QueryRow(
+		`SELECT id FROM agent_sessions WHERE session_key = ?`, sessionKey).Scan(&id)
+	return id, action, err
+}
+
+// FindProfileSession 派发匹配：按项目路径 + 主题找摸底扫描或 hook 事件登记的
+// 既有本机 session（profile_scan / event_hook 两种来源均可直接 resume）。
 func (d *DB) FindProfileSession(agent, projectPath, topic string) (*AgentSession, error) {
 	row := d.conn.QueryRow(
-		`SELECT `+sessionCols+` FROM agent_sessions WHERE agent = ? AND source = 'profile_scan'
+		`SELECT `+sessionCols+` FROM agent_sessions WHERE agent = ?
+		 AND source IN ('profile_scan', 'event_hook')
 		 AND status = 'active' AND project_path = ? AND cli_session_id IS NOT NULL
 		 AND (topic = ? OR topic = '')
 		 ORDER BY (topic = ?) DESC, last_used_at DESC LIMIT 1`,

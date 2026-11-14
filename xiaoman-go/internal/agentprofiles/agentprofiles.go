@@ -613,3 +613,37 @@ func SyncProfileSessions(cfg *config.Config, database *db.DB) map[string]int {
 		stats["scanned"], stats["inserted"], stats["refreshed"], stats["skipped"])
 	return stats
 }
+
+// FallbackScanSessionID 兼容兜底：完成事件 payload 与 CLI 输出都没有 session id 时，
+// 才扫描本机既有 session 反查（与 profile_scan 同源，rollout JSONL 已逐行解析）。
+// 匹配规则：agent 一致必选；项目路径命中 cwd 优先；其余按最近使用在前。
+// 主路径始终是事件源头携带 session id，本函数只服务降级链路。
+func FallbackScanSessionID(agent, cwd string) string {
+	items := ScanProfileSessions()
+	norm := agentsessions.NormalizePath(cwd)
+	var best map[string]string
+	for _, it := range items {
+		if it["agent"] != agent || it["cli_session_id"] == "" {
+			continue
+		}
+		if best == nil {
+			best = it
+			continue
+		}
+		bestHit := norm != "" && best["project_path"] == norm
+		itHit := norm != "" && it["project_path"] == norm
+		if itHit != bestHit {
+			if itHit {
+				best = it
+			}
+			continue
+		}
+		if it["last_used_at"] > best["last_used_at"] {
+			best = it
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best["cli_session_id"]
+}

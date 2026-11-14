@@ -44,11 +44,16 @@ func (e Event) Describe() string {
 		if v, ok := p["duration_ms"].(float64); ok {
 			durationMs = v
 		}
+		// 事件文本直接带会话归属：同一 CLI session 的多次事件可据此归组
+		sessionPart := ""
+		if sid := strAny(p, "cli_session_id"); sid != "" {
+			sessionPart = fmt.Sprintf("，会话 [session: %s]", sid)
+		}
 		out := fmt.Sprintf(
-			"[输入事件: 任务完成钩子]\n任务 %s 已执行结束（agent=%s，状态=%s，退出码=%v，耗时 %.1fs）。\n"+
+			"[输入事件: 任务完成钩子]\n任务 %s 已执行结束（agent=%s，状态=%s，退出码=%v，耗时 %.1fs%s）。\n"+
 				"原始任务：%s\n执行输出节选：\n%s",
 			strAny(p, "task_id"), strAny(p, "agent"), strAny(p, "status"),
-			p["exit_code"], durationMs/1000, strAny(p, "task"), strAny(p, "output_tail"))
+			p["exit_code"], durationMs/1000, sessionPart, strAny(p, "task"), strAny(p, "output_tail"))
 		if qd := strAny(p, "quota_delta"); qd != "" {
 			out += "\n本次用量增量：" + qd
 		}

@@ -350,6 +350,10 @@ func (p *Pipeline) fallbackAnnounceExternalEvent(e events.Event) bool {
 	if source != "" {
 		text += " · " + source
 	}
+	// 源头会话 id 随播报带出：外部 codex hook 等事件的归属一眼可查
+	if sid := strAny(e.Payload, "cli_session_id"); sid != "" {
+		text += fmt.Sprintf("\n会话：%s", sid)
+	}
 	if _, err := p.database.InsertMessage(e.SessionID, "assistant", "event", text,
 		eventChannel(e)); err != nil {
 		logf("事件降级播报落库失败（忽略）: %v", err)

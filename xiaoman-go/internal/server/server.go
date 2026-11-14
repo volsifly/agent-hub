@@ -284,6 +284,22 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// agentSessionIDOf 从事件 payload 提取 agent 侧会话 id（codex thread/rollout uuid、
+// ACP session id、codebuddy 会话 id 等）。别名统一归一到 cli_session_id 字段：
+// 优先级 cli_session_id > thread_id > thread-id > agent_session_id > session_id。
+// session_id 兜底收录 codex 官方 hooks（Stop/Interrupt/PermissionRequest）stdin
+// 载荷里的会话 id——hook 转发脚本把它放在 payload.session_id。
+func agentSessionIDOf(payload map[string]any) string {
+	for _, key := range []string{"cli_session_id", "thread_id", "thread-id", "agent_session_id", "session_id"} {
+		if v, ok := payload[key].(string); ok {
+			if s := strings.TrimSpace(v); s != "" && s != "default" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Server) pushEvent(w http.ResponseWriter, r *http.Request) {
 	var req eventPushRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -303,6 +319,8 @@ func (s *Server) pushEvent(w http.ResponseWriter, r *http.Request) {
 	source := strings.TrimSpace(req.Source)
 	// 所有事件都汇入共享会话；渠道来源仍用 channel 显式标识
 	sessionID := s.cfg.SharedSessionID
+	// agent 侧会话 id：直接从 payload 解析（源头回报），服务端不再回查会话文件
+	agentSessionID := agentSessionIDOf(orEmptyMap(req.Payload))
 
 	if eventName == "" {
 		errJSON(w, 400, "event_name 不能为空")
@@ -348,12 +366,19 @@ func (s *Server) pushEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	metaJSON, _ := json.Marshal(metadata)
 
-	// 1. 接收即落库（event_logs，含 event_name/content/channel，可查可审计）
+	// 1. 接收即落库（event_logs，含 event_name/content/channel，可查可审计）。
+	// 源头自带的 agent 会话 id 一并落列（cli_session_id），台账可按会话追踪。
 	eventID, err := s.database.InsertEventLog(eventName, eventType, channel,
-		content, source, sessionID, string(metaJSON), createdAt)
+		content, source, sessionID, string(metaJSON), createdAt, agentSessionID)
 	if err != nil {
 		errJSON(w, 500, err.Error())
 		return
+	}
+	// codex 生命周期 hook（Stop/Interrupt/PermissionRequest 等非完成回报事件）
+	// 自带 session_id：直接登记进复用表，外部 TUI 会话后续可凭该 id 续接，
+	// 不再依赖 profile_scan 扫文件猜测归属。
+	if agentSessionID != "" && eventType != events.TypeTaskCompleted {
+		s.registerHookSession(channel, source, agentSessionID, orEmptyMap(req.Payload))
 	}
 
 	// 2. 转成内部 Event 走既有事件总线（pipeline.HandleEvent 消费）。
@@ -365,9 +390,22 @@ func (s *Server) pushEvent(w http.ResponseWriter, r *http.Request) {
 		"timestamp": createdAt,
 		"payload":   orEmptyMap(req.Payload), "metadata": orEmptyMap(req.Metadata),
 	}
+	// 源头会话 id 提升到事件顶层：汇报/播报/描述统一可读（task_completed
+	// 分支会再用 hook 载荷覆写一次，别名归一逻辑一致）。
+	if agentSessionID != "" {
+		if cur, _ := payloadOut["cli_session_id"].(string); cur == "" {
+			payloadOut["cli_session_id"] = agentSessionID
+		}
+	}
 	if eventType == events.TypeTaskCompleted {
 		// agent hook 完成通知：payload 字段提升到事件顶层，供完成汇报链路直接读取
 		hook := orEmptyMap(req.Payload)
+		// 别名归一：codex notify/app-server 的 thread_id 统一映射为 cli_session_id，
+		// 台账（agent_runs）与复用表（agent_sessions）据此直接落库，免回查会话文件
+		if sid := agentSessionIDOf(hook); sid != "" {
+			hook["cli_session_id"] = sid
+			agentSessionID = sid
+		}
 		out := ""
 		if v, ok := hook["output"].(string); ok {
 			out = v
@@ -405,18 +443,53 @@ func (s *Server) pushEvent(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, 500, err.Error())
 		return
 	}
-	fmt.Printf("[events] 外部事件已接收 id=%d name=%s channel=%s session=%s\n",
-		eventID, eventName, channel, sessionID)
+	fmt.Printf("[events] 外部事件已接收 id=%d name=%s channel=%s session=%s cli_session=%s\n",
+		eventID, eventName, channel, sessionID, agentSessionID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "event_id": eventID, "status": "accepted",
 		"type": eventType, "channel": channel, "session_id": sessionID,
-		"received_at": createdAt,
+		"cli_session_id": agentSessionID,
+		"received_at":    createdAt,
 	})
 }
 
 var allowedEventTypes = map[string]bool{
 	events.TypeUserMessage: true, events.TypeTaskCompleted: true,
 	events.TypeEmail: true, events.TypeSystem: true,
+}
+
+// registerHookSession 把 hook 事件自带的 agent 会话 id 登记进复用表（best-effort）。
+// 仅登记可识别的 CLI agent（codex hook 默认 agent=codex）；失败只记日志，
+// 不影响事件主链路。
+func (s *Server) registerHookSession(channel, source, cliSessionID string, payload map[string]any) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Printf("[events] hook session 登记异常（忽略）: %v\n", r)
+		}
+	}()
+	agent, _ := payload["agent"].(string)
+	if agent == "" {
+		agent, _ = payload["hook_agent"].(string)
+	}
+	if agent == "" && (channel == "codex" || strings.Contains(source, "codex")) {
+		agent = "codex"
+	}
+	agent = strings.ToLower(strings.TrimSpace(agent))
+	if agent == "" {
+		return
+	}
+	if _, ok := s.cfg.AgentSpecs()[agent]; !ok {
+		return // 未知 agent：不登记，避免垃圾行
+	}
+	cwd, _ := payload["cwd"].(string)
+	id, action, err := s.database.UpsertHookSession(agent, cliSessionID, cwd)
+	if err != nil {
+		fmt.Printf("[events] hook session 登记失败（忽略）agent=%s session=%s: %v\n",
+			agent, cliSessionID, err)
+		return
+	}
+	fmt.Printf("[events] hook 事件登记 agent 会话 id（%s）: agent=%s session=%s row=%d cwd=%s\n",
+		action, agent, cliSessionID, id, cwd)
 }
 
 func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {

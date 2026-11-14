@@ -101,8 +101,9 @@ func (d *Dispatcher) readTaskLogs(_ context.Context, args readTaskLogsArgs) (str
 		var b strings.Builder
 		fmt.Fprintf(&b, "任务 %s 状态=%s 结果：%s", shortID(row.ID), row.Status, result)
 		for _, r := range runs {
-			fmt.Fprintf(&b, "\n  执行#%v %v %v exit=%v 输出尾部：%v",
-				r["id"], r["agent_name"], r["status"], r["exit_code"], r["output"])
+			fmt.Fprintf(&b, "\n  执行#%v %v %v exit=%v session=%v 输出尾部：%v",
+				r["id"], r["agent_name"], r["status"], r["exit_code"],
+				orNil(r["cli_session_id"]), r["output"])
 		}
 		return b.String(), nil
 	}
@@ -126,12 +127,20 @@ func (d *Dispatcher) readTaskLogs(_ context.Context, args readTaskLogsArgs) (str
 		fmt.Fprintf(&b, "    回执/结果：%s\n", truncateRunes(resultOrErr, 300))
 		if row.MessageID != nil {
 			for _, r := range d.runsBrief(*row.MessageID, 300) {
-				fmt.Fprintf(&b, "    执行#%v %v %v exit=%v 输出尾部：%v\n",
-					r["id"], r["agent_name"], r["status"], r["exit_code"], r["output"])
+				fmt.Fprintf(&b, "    执行#%v %v %v exit=%v session=%v 输出尾部：%v\n",
+					r["id"], r["agent_name"], r["status"], r["exit_code"],
+					orNil(r["cli_session_id"]), r["output"])
 			}
 		}
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+func orNil(v any) any {
+	if s, ok := v.(string); ok && s == "" {
+		return nil
+	}
+	return v
 }
 
 func (d *Dispatcher) runsBrief(messageID int64, tailLen int) []map[string]any {
@@ -146,9 +155,13 @@ func (d *Dispatcher) runsBrief(messageID int64, tailLen int) []map[string]any {
 		if len(rr) > tailLen {
 			output = string(rr[len(rr)-tailLen:])
 		}
+		var cliSession any
+		if r.CLISessionID != nil && *r.CLISessionID != "" {
+			cliSession = *r.CLISessionID
+		}
 		out = append(out, map[string]any{
 			"id": r.ID, "agent_name": r.AgentName, "status": r.Status,
-			"exit_code": r.ExitCode, "output": output,
+			"exit_code": r.ExitCode, "output": output, "cli_session_id": cliSession,
 		})
 	}
 	return out

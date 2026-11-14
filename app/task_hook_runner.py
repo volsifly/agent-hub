@@ -34,9 +34,13 @@ import urllib.request
 from pathlib import Path
 
 if __package__:
-    from . import cli_processes
+    from . import agent_sessions, cli_processes
 else:
-    import cli_processes
+    # 脚本方式运行（python3 task_hook_runner.py <meta.json>，派发主路径）：
+    # app/ 在 sys.path[0]，但 agent_sessions 是包内相对导入，必须把仓库根目录
+    # 补进 sys.path 后以 app.agent_sessions 身份加载，否则 ImportError 即死。
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from app import agent_sessions, cli_processes
 
 # 心跳文件 touch 间隔（秒）：等待 CLI 与回调重试期间每片时间 touch 一次，
 # 调度员对账以 mtime 判断本进程是否存活（文件信号，不探进程）。
@@ -61,6 +65,18 @@ def _read_log_tail(log_path: str, limit: int = 4000) -> str:
         return data.decode("utf-8", errors="replace").strip()[-limit:]
     except OSError:
         return ""
+
+
+def _session_id_from_log(log_path: str) -> str:
+    """从本次 run 日志解析 CLI session id（codex "session id: uuid"、
+    opcnode/ACP 首行 "session_id=ses_…"）。读全量日志（设上限防异常大文件），
+    避免"session id 行在日志开头、被 tail 截掉"的漏解析。"""
+    try:
+        with open(log_path, "rb") as f:
+            data = f.read(8 << 20)
+    except OSError:
+        return ""
+    return agent_sessions.parse_cli_session_id(data.decode("utf-8", errors="replace")) or ""
 
 
 def _post_event(url: str, body: dict, retries: int, interval: float,
@@ -185,16 +201,27 @@ def main() -> int:
         "output": tail_log, "output_tail": tail_log,
         "log_path": log_path, "exit_path": exit_path,
     })
+    # 源头带 CLI session id：派发时未预生成（codex / opcnode 等由 CLI 侧生成）→
+    # 从本次 run 日志解析实际 id 写入 payload，服务端免回查 ~/.codex/sessions 等文件。
+    cli_session_id = payload.get("cli_session_id")
+    if not isinstance(cli_session_id, str) or not cli_session_id.strip():
+        cli_session_id = _session_id_from_log(log_path)
+    cli_session_id = (cli_session_id or "").strip()
+    if cli_session_id:
+        payload["cli_session_id"] = cli_session_id
     tail = tail_log
     label = payload.get("label") or payload.get("agent") or "agent"
     first_line = tail.splitlines()[0][:120] if tail else ""
+    content = (f"{label} 任务结束：status={status} exit_code={exit_code} "
+               f"run_id={meta['run_id']} {first_line}")
+    if cli_session_id:
+        content += f" [session: {cli_session_id}]"
     body = {
         "event_name": "agent_completed",
         "channel": "agent_hook",
         "source": "task_hook_runner",
         "session_id": meta.get("session_id") or "default",
-        "content": f"{label} 任务结束：status={status} exit_code={exit_code} "
-                   f"run_id={meta['run_id']} {first_line}",
+        "content": content,
         "payload": payload,
         "metadata": {"hook": "task_hook_runner", "meta_path": meta_path},
     }

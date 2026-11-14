@@ -19,7 +19,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	"xiaoman/internal/agentsessions"
 	"xiaoman/internal/cliproc"
 	"xiaoman/internal/db"
 )
@@ -53,6 +57,14 @@ type Meta struct {
 	RetryIntv  float64        `json:"retry_interval"`
 	Payload    map[string]any `json:"payload"`
 	Env        map[string]any `json:"env"`
+
+	// CLISessionID agent 侧会话 id（codex thread/rollout uuid、ACP session id 等）。
+	// 派发时已知的直接带入；CLI 侧自生成时由 runner 从日志解析后回填，
+	// 随完成事件 payload 上报（服务端免回查会话文件）。
+	CLISessionID string `json:"cli_session_id,omitempty"`
+
+	// MetaPath meta.json 绝对路径（进程内传递，不落盘）
+	MetaPath string `json:"-"`
 }
 
 func touchHeartbeat(metaFile string) {
@@ -92,11 +104,57 @@ func readLogTail(logPath string, limit int) string {
 	return s
 }
 
+// sessionIDFromLog 从本次 run 的日志解析 CLI session id（codex "session id: uuid"、
+// opcnode/ACP 首行 "session_id=ses_…"）。读全量日志（设上限防异常大文件），
+// 避免"session id 行在日志开头、被 tail 截掉"的漏解析。
+func sessionIDFromLog(logPath string) string {
+	f, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 8<<20))
+	if err != nil {
+		return ""
+	}
+	return agentsessions.ParseCLISessionID(string(data))
+}
+
 func postEvent(url string, body map[string]any, retries int, interval float64,
+	heartbeat func()) (bool, string) {
+	return PostEvent(url, body, retries, interval, heartbeat)
+}
+
+// completionProxy keeps callbacks to this host on a direct connection, including
+// a LAN address used when the dispatcher does not listen on loopback.
+func completionProxy(fallback func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		ip := net.ParseIP(req.URL.Hostname())
+		if ip != nil {
+			if ip.IsLoopback() {
+				return nil, nil
+			}
+			addrs, _ := net.InterfaceAddrs()
+			for _, addr := range addrs {
+				if local, ok := addr.(*net.IPNet); ok && local.IP.Equal(ip) {
+					return nil, nil
+				}
+			}
+		}
+		return fallback(req)
+	}
+}
+
+// PostEvent 向调度员事件入口投递完成事件（有限次重试），供 hook-runner 与
+// codexapp（app-server 路径）共用，保证事件载荷形状一致。
+func PostEvent(url string, body map[string]any, retries int, interval float64,
 	heartbeat func()) (bool, string) {
 	data, _ := json.Marshal(body)
 	var lastErr string
-	client := &http.Client{Timeout: 10 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = completionProxy(http.ProxyFromEnvironment)
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
 	for attempt := 1; attempt <= retries; attempt++ {
 		if heartbeat != nil {
 			heartbeat()
@@ -119,6 +177,68 @@ func postEvent(url string, body map[string]any, retries int, interval float64,
 		}
 	}
 	return false, lastErr
+}
+
+// BuildEventBody 构造 agent_completed 事件请求体（hook-runner 与 codexapp 共用）。
+func BuildEventBody(meta *Meta, status string, exitCode int64, errMsg string,
+	durationMs int64, tailLog string) map[string]any {
+	payload := map[string]any{}
+	for k, v := range meta.Payload {
+		payload[k] = v
+	}
+	payload["run_id"] = meta.RunID
+	payload["status"] = status
+	payload["exit_code"] = exitCode
+	payload["error"] = nilIfEmpty(errMsg)
+	payload["duration_ms"] = durationMs
+	payload["output"] = tailLog
+	payload["output_tail"] = tailLog
+	payload["log_path"] = meta.LogPath
+	payload["exit_path"] = meta.ExitPath
+	// 源头携带 CLI session id（codex thread id / ACP session id 等）：
+	// 服务端据此落台账/会话表，不再回查 ~/.codex/sessions 等文件。
+	if meta.CLISessionID != "" {
+		payload["cli_session_id"] = meta.CLISessionID
+	}
+
+	label, _ := payload["label"].(string)
+	if label == "" {
+		if a, _ := payload["agent"].(string); a != "" {
+			label = a
+		} else {
+			label = "agent"
+		}
+	}
+	firstLine := ""
+	if tailLog != "" {
+		for _, line := range strings.Split(tailLog, "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" {
+				r := []rune(line)
+				if len(r) > 120 {
+					line = string(r[:120])
+				}
+				firstLine = line
+				break
+			}
+		}
+	}
+	content := fmt.Sprintf("%s 任务结束：status=%s exit_code=%d run_id=%d %s",
+		label, status, exitCode, meta.RunID, firstLine)
+	if sid, _ := payload["cli_session_id"].(string); sid != "" {
+		content += fmt.Sprintf(" [session: %s]", sid)
+	}
+	return map[string]any{
+		"event_name": "agent_completed",
+		"channel":    "agent_hook",
+		"source":     "task_hook_runner",
+		"session_id": orDefault(meta.SessionID, "default"),
+		"content":    content,
+		"payload":    payload,
+		"metadata": map[string]any{
+			"hook": "task_hook_runner", "meta_path": meta.MetaPath,
+		},
+	}
 }
 
 func ioReadAll(resp *http.Response) ([]byte, error) {
@@ -172,6 +292,7 @@ func Main(metaPath string) int {
 	}
 	started := time.Now()
 	metaFile, _ := filepath.Abs(metaPath)
+	meta.MetaPath = metaFile
 	touchHeartbeat(metaFile) // 首跳：启动即写，调度员对账据此识别"runner 在途"
 
 	// 启动闸门：stop.json 已存在（用户停止）→ 不再启动 CLI
@@ -295,54 +416,15 @@ func Main(metaPath string) int {
 	writeExit(&meta, status, &exitCode, errMsg, durationMs)
 
 	tailLog := readLogTail(meta.LogPath, 4000)
-	payload := map[string]any{}
-	for k, v := range meta.Payload {
-		payload[k] = v
-	}
-	payload["run_id"] = meta.RunID
-	payload["status"] = status
-	payload["exit_code"] = exitCode
-	payload["error"] = nilIfEmpty(errMsg)
-	payload["duration_ms"] = durationMs
-	payload["output"] = tailLog
-	payload["output_tail"] = tailLog
-	payload["log_path"] = meta.LogPath
-	payload["exit_path"] = meta.ExitPath
-
-	label, _ := payload["label"].(string)
-	if label == "" {
-		if a, _ := payload["agent"].(string); a != "" {
-			label = a
-		} else {
-			label = "agent"
+	// 源头带 session id：派发时未预生成（codex / opcnode 等 id 由 CLI 侧生成）→
+	// 从本次 run 的日志解析实际 id，随事件 payload 上报，服务端免回查会话文件。
+	if meta.CLISessionID == "" {
+		if sid := sessionIDFromLog(meta.LogPath); sid != "" {
+			meta.CLISessionID = sid
+			logf("run#%d 从日志解析出 CLI session id: %s", meta.RunID, sid)
 		}
 	}
-	firstLine := ""
-	if tailLog != "" {
-		for _, line := range strings.Split(tailLog, "\n") {
-			line = strings.TrimSpace(line)
-			if line != "" {
-				r := []rune(line)
-				if len(r) > 120 {
-					line = string(r[:120])
-				}
-				firstLine = line
-				break
-			}
-		}
-	}
-	body := map[string]any{
-		"event_name": "agent_completed",
-		"channel":    "agent_hook",
-		"source":     "task_hook_runner",
-		"session_id": orDefault(meta.SessionID, "default"),
-		"content": fmt.Sprintf("%s 任务结束：status=%s exit_code=%d run_id=%d %s",
-			label, status, exitCode, meta.RunID, firstLine),
-		"payload": payload,
-		"metadata": map[string]any{
-			"hook": "task_hook_runner", "meta_path": metaFile,
-		},
-	}
+	body := BuildEventBody(&meta, status, exitCode, errMsg, durationMs, tailLog)
 	retries := meta.RetryTimes
 	if retries <= 0 {
 		retries = 6

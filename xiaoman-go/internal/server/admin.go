@@ -287,12 +287,11 @@ func (s *Server) adminOverview(w http.ResponseWriter, _ *http.Request) {
 		events = []map[string]any{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		// service.runtime 是当前字段；service.python 仅作为旧前端兜底保留。
+		// service.runtime 标识当前运行时版本。
 		"service": map[string]any{
 			"pid":            os.Getpid(),
 			"uptime_seconds": int(time.Since(s.startedAt).Seconds()),
 			"runtime":        runtime.Version(),
-			"python":         runtime.Version(),
 			"host":           s.cfg.Host,
 			"port":           s.cfg.Port,
 			"db_path":        s.cfg.DBPath,

@@ -1,5 +1,5 @@
 // Package cliagent CLI agent 执行器（对应 app/cli_agents.py）：
-// 把任务派发给本机 codex / claude / codebuddy / opcnode。
+// 把任务派发给本机 codex / claude / codebuddy / opcnode / omp。
 //
 // 派发解耦（hook 驱动回报，无监督进程）：
 //   - 每个 run 以独立会话（setsid）拉起 `xiaoman hook-runner <meta.json>`，
@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"xiaoman/internal/codexapp"
 	"xiaoman/internal/cliproc"
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
@@ -56,6 +57,20 @@ type Engine struct {
 
 	mu     sync.Mutex
 	bgKeys map[string]struct{} // 尚未完成提交的后台派发
+
+	mgrOnce   sync.Once
+	codexMgr  *codexapp.Manager
+}
+
+// CodexManager codex app-server 单例管理器（mode=appserver 时启用）。
+func (e *Engine) CodexManager() *codexapp.Manager {
+	if e.cfg.CodexMode != "appserver" {
+		return nil
+	}
+	e.mgrOnce.Do(func() {
+		e.codexMgr = codexapp.NewManager(e.cfg)
+	})
+	return e.codexMgr
 }
 
 // New 构造引擎。
@@ -137,12 +152,36 @@ func (e *Engine) stopRun(row *db.Run, reason string) bool {
 	_ = e.database.MarkRunStopping(current.ID, reason)
 	unlock()
 
+	// app-server 运行：无 CLI 进程组可终止，协作式中断 turn 后由本函数补 terminated 收尾
+	if execMode, _ := cliproc.ReadJSON(metaPath)["exec_mode"].(string); execMode == "appserver" {
+		if mgr := e.CodexManager(); mgr != nil {
+			mgr.InterruptRun(current.ID)
+		}
+		exitPath := cliproc.Artifact(metaPath, "exit.json")
+		if current.ExitPath != nil && *current.ExitPath != "" {
+			exitPath = *current.ExitPath
+		}
+		if _, err := os.Stat(exitPath); err != nil {
+			_ = cliproc.WriteJSON(exitPath, map[string]any{
+				"run_id": current.ID, "status": "terminated", "exit_code": nil,
+				"error": reason, "signal": "interrupt", "duration_ms": 0,
+				"finished_at": float64(time.Now().UnixMilli()) / 1000,
+			})
+		}
+		if current.ExitPath == nil || *current.ExitPath == "" {
+			_ = e.database.SetRunPaths(current.ID, strOrEmpty(current.LogPath), exitPath)
+		}
+		logf("run#%d app-server turn 已中断并收尾（terminated）", current.ID)
+		finish, _ := e.database.FinishRun(current.ID, "terminated", nil, &reason, 0, current.Output)
+		return finish
+	}
+
 	if identities == nil {
 		logf("run#%d 无法核验旧进程身份，等待人工确认", current.ID)
 		return false
 	}
 	gracefulPid := 0
-	if current.AgentName == "opcnode" && len(identities) > 1 {
+	if config.IsACPAgent(current.AgentName) && len(identities) > 1 {
 		gracefulPid = identities[len(identities)-1].PID
 	}
 	dead := cliproc.TerminateGroups(

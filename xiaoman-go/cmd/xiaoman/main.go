@@ -63,6 +63,21 @@ func main() {
 func runServer() {
 	cfg := config.Load()
 
+	// 开关语义（E）：默认 appserver；非法值必须在启动日志明确告警并说明回退 exec，不允许静默。
+	if cfg.CodexModeInvalid != "" {
+		log.Printf("[codex][WARN] AGENT_HUB_CODEX_MODE=%q 为非法值（仅支持 appserver|exec），已回退到 exec 一次性子进程模式", cfg.CodexModeInvalid)
+	} else {
+		log.Printf("[codex] AGENT_HUB_CODEX_MODE=%s（appserver=常驻 app-server JSON-RPC；exec=一次性子进程；appserver 初始化失败自动回退 exec）", cfg.CodexMode)
+	}
+
+	// 默认 ACP agent 开关（E）：默认 omp；非法值必须启动 WARN 并说明回退，不静默。
+	if cfg.ACPDefaultAgentInvalid != "" {
+		log.Printf("[acp][WARN] ACP_DEFAULT_AGENT=%q 为非法值（仅支持 omp|opencode），已回退默认 omp", cfg.ACPDefaultAgentInvalid)
+	} else {
+		log.Printf("[acp] 默认 ACP agent=%s（对外默认工具 %s；opcnode 仍可用 run_opcnode 点名；由 ACP_DEFAULT_AGENT=omp|opencode 控制）",
+			cfg.ACPDefaultAgent, cfg.DefaultACPToolName())
+	}
+
 	database, err := db.Open(cfg.DBPath)
 	if err != nil {
 		log.Fatalf("打开数据库失败: %v", err)

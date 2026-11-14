@@ -9,11 +9,14 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"xiaoman/internal/agentprofiles"
 	"xiaoman/internal/agentsessions"
 	"xiaoman/internal/breaker"
 	"xiaoman/internal/cliproc"
+	"xiaoman/internal/codexapp"
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
 	"xiaoman/internal/events"
@@ -42,9 +45,19 @@ func isWritableDir(p string) bool {
 // ResolveCwd 智能挑选 CLI 执行工作目录（绝不默认 /tmp）：
 // ① 任务显式指定的目录（override/任务文本中的绝对路径）→ ② 关键词命中已知项目根 →
 // ③ 会话专属可写目录 agent_workspace/<session_id> → ④ agent scratch 兜底。
+// 返回值保证是绝对路径：相对的 WorkspaceDir 先按 BaseDir 展开，避免相对 cwd
+// 进入派发 argv 后被子进程按自身工作目录二次解析（cwd 重复拼接）。
 func (e *Engine) ResolveCwd(agentName, task, sessionID, explicit string) string {
-	fallback := filepath.Join(e.cfg.WorkspaceDir, agentName, "scratch")
+	workspaceDir := e.cfg.WorkspaceDir
+	if workspaceDir != "" && !filepath.IsAbs(workspaceDir) {
+		workspaceDir = filepath.Join(e.cfg.BaseDir, workspaceDir)
+	}
+	fallback := filepath.Join(workspaceDir, agentName, "scratch")
 	take := func(p, why string) string {
+		// 兜底保证：无论 cfg 形态如何，对外只返回绝对路径。
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
 		logf("cwd 解析 agent=%s -> %s（%s）", agentName, p, why)
 		return p
 	}
@@ -96,7 +109,7 @@ func (e *Engine) ResolveCwd(agentName, task, sessionID, explicit string) string 
 		}
 	}
 	// ③ 会话专属目录（默认）；不可写 → ④ agent scratch 兜底
-	sessionDir := filepath.Join(e.cfg.WorkspaceDir, sessionID)
+	sessionDir := filepath.Join(workspaceDir, sessionID)
 	_ = os.MkdirAll(sessionDir, 0o755)
 	if isWritableDir(sessionDir) {
 		return take(sessionDir, "会话工作目录（默认）")
@@ -211,7 +224,23 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 	if !reused && resolved.CanResume && spec.Session != nil && len(spec.Session.ForceIDArgv) > 0 {
 		cliSessionID = agentsessions.GenerateCLISessionID()
 	}
+	// Codex App Server 模式：默认走常驻 app-server（单例连接）；
+	// 初始化/握手失败 → 自动回退 exec 路径并记录原因。
+	useAppServer := agentName == "codex" && cfg.CodexMode == "appserver"
+	if useAppServer {
+		mgr := e.CodexManager()
+		if mgr == nil {
+			useAppServer = false
+		} else if perr := mgr.Prepare(); perr != nil {
+			logf("app-server 预连接失败（%v），本次派发回退 exec 路径", perr)
+			useAppServer = false
+		}
+	}
 	argv := e.runArgv(spec, agentName, workdir, cliSessionID, reused, model)
+	if useAppServer {
+		argv = appServerDisplayArgv(cliSessionID, workdir)
+	}
+	execMode := map[bool]string{true: "appserver", false: "exec"}[useAppServer]
 	// session 行派发即落库（不只执行结束才写）：并发派发才能在此刻查到可复用 session
 	if cliSessionID != "" {
 		agentsessions.RecordUsage(e.database, resolved, cliSessionID, taskID, messageID)
@@ -267,6 +296,7 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 	meta := map[string]any{
 		"run_id":            runID,
 		"managed_processes": true,
+		"exec_mode":         execMode,
 		"session_id":        sessionID,
 		"argv":              argv,
 		"cwd":               workdir,
@@ -287,7 +317,7 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 		},
 		"env": map[string]any{"npm_config_prefix": npmPrefix},
 	}
-	if model != "" && agentName == "opcnode" {
+	if model != "" && config.IsACPAgent(agentName) {
 		meta["payload"].(map[string]any)["requested_model"] = model
 	}
 	if err := cliproc.WriteJSON(metaPath, meta); err != nil {
@@ -296,14 +326,22 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 
 	var pid *int
 	if !queued {
-		p, serr := e.submitDetached(runID, metaPath)
-		if serr != nil {
-			if row, gerr := e.database.GetRun(runID); gerr == nil && row != nil {
-				e.stopRun(row, "启动失败，已关闭运行入口")
+		if useAppServer {
+			// app-server 路径：交给常驻管理器异步执行（流式写日志 + 完成回报 hook）
+			e.CodexManager().Submit(e.appServerJob(runID, sessionID, spec.Label, prompt,
+				workdir, cliSessionID, logPath, exitPath, metaPath, meta))
+			logf("run#%d 已提交至 codex app-server（thread=%s，transport 见管理器日志）",
+				runID, map[bool]string{true: cliSessionID, false: "新建"}[cliSessionID != ""])
+		} else {
+			p, serr := e.submitDetached(runID, metaPath)
+			if serr != nil {
+				if row, gerr := e.database.GetRun(runID); gerr == nil && row != nil {
+					e.stopRun(row, "启动失败，已关闭运行入口")
+				}
+				return nil, serr
 			}
-			return nil, serr
+			pid = &p
 		}
-		pid = &p
 	} else if len(active) == 0 {
 		e.promoteNextQueued(queueKey)
 		if row, gerr := e.database.GetRun(runID); gerr == nil && row != nil {
@@ -328,10 +366,85 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 
 func (e *Engine) runArgv(spec *config.AgentSpec, agentName, workdir, cliSessionID string, reused bool, model string) []string {
 	argv := injectPermissionArgs(e.cfg, agentName, buildArgv(spec, workdir, cliSessionID, reused))
-	if agentName == "opcnode" && model != "" {
-		argv = append(argv, "--model", model) // xiaoman acp 的参数，不转发给 opencode acp
+	if config.IsACPAgent(agentName) && model != "" {
+		argv = append(argv, "--model", model) // xiaoman acp 的参数，不转发给底层 agent 进程
 	}
 	return argv
+}
+
+// appServerDisplayArgv app-server 模式的展示命令（不真正 exec，仅入台账 command 字段）。
+func appServerDisplayArgv(cliSessionID, workdir string) []string {
+	argv := []string{"codex", "app-server", "turn/start",
+		"cwd=" + workdir, "mode=appserver"}
+	if cliSessionID != "" {
+		argv = append(argv, "thread/resume="+cliSessionID)
+	} else {
+		argv = append(argv, "thread/start")
+	}
+	return argv
+}
+
+// appServerJob 由派发参数构造 codexapp.Job（Submit 与排队拉起共用）。
+func (e *Engine) appServerJob(runID int64, sessionID, label, prompt, workdir,
+	cliSessionID, logPath, exitPath, metaPath string, meta map[string]any) codexapp.Job {
+	var payload map[string]any
+	if meta != nil {
+		payload, _ = meta["payload"].(map[string]any)
+	}
+	return codexapp.Job{
+		RunID:         runID,
+		SessionID:     sessionID,
+		Label:         label,
+		Prompt:        prompt,
+		Cwd:           workdir,
+		CLISessionID:  cliSessionID,
+		LogPath:       logPath,
+		ExitPath:      exitPath,
+		MetaPath:      metaPath,
+		Timeout:       time.Duration(e.cfg.CLITimeoutSeconds) * time.Second,
+		HookURL:       e.cfg.HookURL,
+		RetryTimes:    e.cfg.HookRetryTimes,
+		RetryInterval: e.cfg.HookRetryIntervalSec,
+		Payload:       payload,
+	}
+}
+
+// submitAppServerOrFallback 排队项拉起：优先 app-server；连接不可用时回退 exec
+// （重写 meta.argv 为 exec 形态，走 hook-runner 路径）。
+func (e *Engine) submitAppServerOrFallback(row *db.Run, meta map[string]any, metaPath string) error {
+	mgr := e.CodexManager()
+	if mgr != nil {
+		if err := mgr.Prepare(); err == nil {
+			payload, _ := meta["payload"].(map[string]any)
+			label, _ := payload["label"].(string)
+			task, _ := payload["task"].(string)
+			cwd, _ := meta["cwd"].(string)
+			sessID, _ := meta["session_id"].(string)
+			cliSessionID := strOrEmpty(row.CLISessionID)
+			mgr.Submit(e.appServerJob(row.ID, sessID, label, ComposePrompt(task), cwd,
+				cliSessionID, strOrEmpty(row.LogPath), exitPathOf(row, metaPath), metaPath, meta))
+			return nil
+		} else {
+			logf("run#%d app-server 不可用（%v），排队项回退 exec 路径", row.ID, err)
+		}
+	}
+	// 回退 exec：重写 argv/meta 后走 hook-runner
+	spec := e.cfg.AgentSpecs()[row.AgentName]
+	cliSessionID := strOrEmpty(row.CLISessionID)
+	argv := injectPermissionArgs(e.cfg, row.AgentName,
+		buildArgv(spec, row.Cwd, cliSessionID, cliSessionID != ""))
+	meta["argv"] = argv
+	meta["exec_mode"] = "exec"
+	_ = cliproc.WriteJSON(metaPath, meta)
+	_, err := e.submitDetached(row.ID, metaPath)
+	return err
+}
+
+func exitPathOf(row *db.Run, metaPath string) string {
+	if row.ExitPath != nil && *row.ExitPath != "" {
+		return *row.ExitPath
+	}
+	return cliproc.Artifact(metaPath, "exit.json")
 }
 
 func queueKeyOf(sessionID, cliSessionID string) string {
@@ -405,6 +518,17 @@ func (e *Engine) promoteNextQueued(queueKey string) *int64 {
 			meta["managed_processes"] = true
 			_ = cliproc.WriteJSON(metaPath, meta)
 		}
+		if execMode, _ := meta["exec_mode"].(string); execMode == "appserver" && row.AgentName == "codex" {
+			if serr := e.submitAppServerOrFallback(row, meta, metaPath); serr != nil {
+				if r, gerr := e.database.GetRun(row.ID); gerr == nil && r != nil {
+					e.stopRun(r, fmt.Sprintf("排队启动失败：%v", serr))
+				}
+				return nil
+			}
+			logf("queue：run#%d 开始执行（app-server，%s）", row.ID, queueKey)
+			id := row.ID
+			return &id
+		}
 		pid, serr := e.submitDetached(row.ID, metaPath)
 		if serr != nil {
 			if r, gerr := e.database.GetRun(row.ID); gerr == nil && r != nil {
@@ -471,9 +595,15 @@ func (e *Engine) finalizeRun(runID int64, status string, exitCode *int64,
 	}
 	queueKey := db.RunQueueKey(row)
 	cliSessionID := strOrEmpty(row.CLISessionID)
-	parsed := agentsessions.ParseCLISessionID(output)
+	// session id 来源优先级（源头回报优先，免回查会话文件）：
+	// ① 事件 payload 自带的 cli_session_id（codex thread id / ACP session id）；
+	// ② 兼容旧行为：从 CLI 输出文本解析。
+	parsed := cliSessionIDFromPayload(payload)
+	if parsed == "" {
+		parsed = agentsessions.ParseCLISessionID(output)
+	}
 	if cliSessionID == "" {
-		// session id 收尾：codex / opcnode（ACP）等 id 从输出解析（补写一次）
+		// session id 收尾：codex / opcnode（ACP）等 id 从事件/输出解析（补写一次）
 		if parsed != "" {
 			_ = e.database.SetRunSession(runID, parsed, false)
 			cliSessionID = parsed
@@ -493,11 +623,73 @@ func (e *Engine) finalizeRun(runID int64, status string, exitCode *int64,
 			agentsessions.RecordUsage(e.database, resolved, parsed, "", nil)
 		}
 	}
+	// 兼容兜底：payload 与输出都拿不到 session id（如 agent 未暴露、旧版 hook 脚本）
+	// 才回落 profile_scan 文件扫描反查；主路径始终是事件源头携带。
+	if cliSessionID == "" {
+		if sid := e.fallbackSessionID(row); sid != "" {
+			_ = e.database.SetRunSession(runID, sid, false)
+			cliSessionID = sid
+			if resolved := e.resolveSessionForRun(row, payload); resolved != nil {
+				agentsessions.RecordUsage(e.database, resolved, sid, "", nil)
+			}
+		}
+	}
 	if row.SessionReused && status == "failed" && cliSessionID != "" &&
 		agentsessions.LooksLikeResumeFailure(output) {
 		_ = e.database.CloseCLISession(row.AgentName, cliSessionID)
 	}
 	e.promoteNextQueued(queueKey)
+}
+
+// cliSessionIDFromPayload 取事件 payload 里的 agent 会话 id（已由源头归一化，
+// 兼容 thread_id 等别名在 server 入口统一映射为 cli_session_id）。
+// session_id 作为最低优先级别名：兼容直接转发 codex hooks stdin 载荷的事件源
+// （其会话 id 在 payload.session_id）。
+func cliSessionIDFromPayload(payload map[string]any) string {
+	if payload == nil {
+		return ""
+	}
+	for _, key := range []string{"cli_session_id", "thread_id", "thread-id", "agent_session_id", "session_id"} {
+		s, _ := payload[key].(string)
+		if s = strings.TrimSpace(s); s != "" && s != "default" {
+			return s
+		}
+	}
+	return ""
+}
+
+// profileScanFallback 兜底扫描实现（测试可替换）。
+var profileScanFallback = agentprofiles.FallbackScanSessionID
+
+// fallbackScanInterval 兜底扫描最小间隔：兜底不应成为常规路径，限流防频繁扫盘。
+var fallbackScanInterval = 30 * time.Second
+
+var (
+	fallbackScanMu   sync.Mutex
+	fallbackScanLast time.Time
+)
+
+// fallbackSessionID 兼容兜底：仅在完成事件 payload 与 CLI 输出均无 session id 时
+// 触发 profile_scan 文件扫描反查，并打日志标明走了兜底。
+func (e *Engine) fallbackSessionID(row *db.Run) string {
+	fallbackScanMu.Lock()
+	skip := fallbackScanInterval > 0 && time.Since(fallbackScanLast) < fallbackScanInterval
+	fallbackScanLast = time.Now()
+	fallbackScanMu.Unlock()
+	if skip {
+		logf("run#%d 无 session id，但 profile_scan 兜底扫描距上次不足 %s，跳过",
+			row.ID, fallbackScanInterval)
+		return ""
+	}
+	logf("run#%d payload 与输出均无 session id，走 profile_scan 兜底扫描（agent=%s cwd=%s）",
+		row.ID, row.AgentName, row.Cwd)
+	sid := profileScanFallback(row.AgentName, row.Cwd)
+	if sid == "" {
+		logf("run#%d profile_scan 兜底扫描未命中（agent=%s）", row.ID, row.AgentName)
+	} else {
+		logf("run#%d profile_scan 兜底扫描命中 session id: %s", row.ID, sid)
+	}
+	return sid
 }
 
 // diagnoseFastFailure 0 秒退出 / exit=None 时的失败诊断：log 尾部 + 启动参数。
@@ -699,11 +891,14 @@ func (e *Engine) ScheduleCLIAgent(agentName, task, sessionID string, messageID *
 }
 
 func (e *Engine) dispatchModel(agentName, requested string) string {
-	if agentName != "opcnode" {
+	if !config.IsACPAgent(agentName) {
 		return ""
 	}
 	if model := strings.TrimSpace(requested); model != "" {
 		return model
+	}
+	if agentName == "omp" {
+		return e.cfg.OmpModel
 	}
 	return e.cfg.OpenCodeModel
 }

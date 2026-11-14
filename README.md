@@ -115,6 +115,42 @@ Go 版用 `xiaoman acp`（Python 回滚版用 `app/acp_runner.py`）充当 ACP c
 - **前置条件**：模型凭据沿用 opencode 自身配置，未登录先 `opencode auth login`；
   opencode 不在 PATH 时设 `OPENCODE_BIN` 绝对路径。
 
+### codex（App Server 常驻接入，Go 版）
+
+Go 版调度器（`xiaoman-go`）对 codex 的接入默认走 **App Server 常驻进程**（`internal/codexapp`，
+基于 codex `app-server` 的 stdio JSON-RPC 2.0 协议），而非每次任务拉起一次性 `codex exec` 子进程：
+
+- **协议流程**：`initialize` 握手 → `thread/start`（新建）或 `thread/resume`（按外部 rollout
+  uuid 续接历史会话）→ `turn/start` → 流式接收通知 → `turn/completed` 收尾。
+- **流式落日志**：助手文本增量（`item/agentMessage/delta`）、计划（`item/plan/delta`）、
+  命令输出（`item/commandExecution/outputDelta`）等通知实时写入 run 日志；完成时以与
+  hook-runner 相同形状的 `agent_completed` 事件回报，任务台账链路零改动。
+- **会话复用**：任务登记的 session id 即 codex 的 thread id（外部 rollout uuid）；同一线程
+  串行执行，不同线程并行（默认上限 4）。
+- **审批处理**：无人值守时对 server→client 审批请求自动决策——默认 `whitelist` 策略放行
+  只读命令（`ls`/`cat`/`grep`/`git` 只读子命令等）与显式配置的额外前缀，其余（含 `node`/`python -c`
+  等任意代码执行、`curl`/`wget` 等网络命令）拒绝并写入任务日志上报。
+- **生命周期**：app-server 单实例复用（惰性连接 + 握手）；空闲超时回收（默认 1800s）；
+  连接崩溃后按需自动重启；子进程独立进程组 + `Pdeathsig` + `Wait` 收尸，不留僵尸。
+
+配置（`.env`，Go 版）：
+
+| 变量 | 说明 |
+|---|---|
+| `AGENT_HUB_CODEX_MODE` | `exec`（默认，旧一次性子进程）/ `appserver`（常驻 app-server JSON-RPC，需显式开启）；appserver 握手失败时自动回退 exec 并记录原因 |
+| `AGENT_HUB_CODEX_APPSERVER_ADDR` | 连接目标：空=自起 `codex app-server --stdio` 独占单例；`daemon`/`proxy`=经 `codex app-server proxy` 桥接本机常驻共享 daemon；`unix://PATH`=直连 Unix socket；`ws://HOST:PORT`=连已启动的 `--listen ws://` 实例 |
+| `AGENT_HUB_CODEX_APPROVAL` | 审批策略：`whitelist`（默认）/ `allow_all` / `deny_all` |
+| `AGENT_HUB_CODEX_APPROVAL_WHITELIST` | 额外放行的命令前缀，逗号分隔（如 `make,cmake,pytest`） |
+| `AGENT_HUB_CODEX_SANDBOX` | thread 沙箱：`read-only` / `workspace-write`（默认）/ `danger-full-access` |
+| `AGENT_HUB_CODEX_ASK_FOR_APPROVAL` | thread 审批策略：`untrusted` / `on-request`（默认）/ `never` |
+| `AGENT_HUB_CODEX_IDLE_TIMEOUT` | app-server 空闲回收秒数（默认 1800） |
+| `AGENT_HUB_CODEX_MAX_CONCURRENT` | 不同 thread 的 turn 并行上限（默认 4） |
+
+**与用户 TUI 共享会话的限制**：要让小满与用户自己开着的 codex TUI 操作**同一个会话**
+（消除 rollout 写锁/占用冲突），必须让两者连到同一个 app-server 实例——即把
+`AGENT_HUB_CODEX_APPSERVER_ADDR` 配成 `daemon`/`proxy`/`unix://…`/`ws://…` 之一接入共享实例；
+默认的自起单例是独立进程，与 TUI 各自持有会话，消除不了占用冲突。
+
 ## 配置说明（.env）
 
 | 变量 | 说明 |

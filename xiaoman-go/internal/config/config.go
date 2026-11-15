@@ -221,14 +221,35 @@ func resolveBasePath(base, p string) string {
 	return filepath.Join(base, p)
 }
 
+// executableDir 返回当前进程可执行文件所在目录；测试可注入。失败时返回空串。
+var executableDir = func() string {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return ""
+	}
+	return filepath.Dir(exe)
+}
+
 // resolveStaticDir 解析静态资源目录。显式配置仍按 BaseDir 解析相对值；
-// 默认值则向上查找仓库根的 static/，避免清理 Python 版后因进程 cwd 不同
-// （例如误从 xiaoman-go/ 启动）把 admin.html 解析到不存在的子目录。
+// 默认值依次从进程 cwd、可执行文件所在目录向上查找仓库根的 static/：
+// 前者覆盖从 xiaoman-go/ 等仓库子目录启动，后者覆盖 systemd、cd /tmp、
+// 相对路径启动的游离进程等 cwd 完全不在仓库内的场景。都未命中时回退
+// <BaseDir>/static，保持既有行为。
 func resolveStaticDir(baseDir, configured string) string {
 	if configured != "" {
 		return resolveBasePath(baseDir, configured)
 	}
-	dir := filepath.Clean(baseDir)
+	for _, start := range []string{baseDir, executableDir()} {
+		if dir := findStaticDir(start); dir != "" {
+			return dir
+		}
+	}
+	return filepath.Join(baseDir, "static")
+}
+
+// findStaticDir 从 dir 逐级向上查找含 static/admin.html 的目录；未命中返回空串。
+func findStaticDir(dir string) string {
+	dir = filepath.Clean(dir)
 	for {
 		candidate := filepath.Join(dir, "static")
 		if info, err := os.Stat(filepath.Join(candidate, "admin.html")); err == nil && !info.IsDir() {
@@ -236,11 +257,10 @@ func resolveStaticDir(baseDir, configured string) string {
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			break
+			return ""
 		}
 		dir = parent
 	}
-	return filepath.Join(baseDir, "static")
 }
 
 // normalizeCodexMode 归一化并校验 AGENT_HUB_CODEX_MODE（默认 appserver）：

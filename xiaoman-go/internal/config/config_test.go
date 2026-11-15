@@ -178,6 +178,52 @@ func TestStaticDirResolution(t *testing.T) {
 	}
 }
 
+// TestStaticDirResolutionOutsideRepo 模拟游离进程：cwd 完全在仓库之外
+// （systemd / cd /tmp / 相对路径启动），可执行文件仍位于仓库 xiaoman-go/bin。
+// 默认 static 应改从可执行文件位置向上定位仓库根，/admin 不随 cwd 漂移；
+// 两个起点都未命中时回退 <cwd>/static，不猜测其它位置。
+func TestStaticDirResolutionOutsideRepo(t *testing.T) {
+	t.Setenv("AGENT_HUB_ENV_FILE", t.TempDir()+"/missing.env")
+	t.Setenv("AGENT_HUB_STATIC_DIR", "")
+
+	repoStatic, err := filepath.Abs(filepath.Join("..", "..", "..", "static"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exeDir, err := filepath.Abs(filepath.Join("..", "..", "..", "xiaoman-go", "bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outside := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(outside); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(oldWD) }()
+
+	origExecutableDir := executableDir
+	defer func() { executableDir = origExecutableDir }()
+
+	executableDir = func() string { return exeDir }
+	cfg := Load()
+	if cfg.StaticDir != repoStatic {
+		t.Fatalf("cwd 在仓库外时应经可执行文件定位到 %q，实际 %q", repoStatic, cfg.StaticDir)
+	}
+
+	executableDir = func() string { return filepath.Join(t.TempDir(), "bin") }
+	cfg = Load()
+	if want := filepath.Join(outside, "static"); cfg.StaticDir != want {
+		t.Fatalf("均未命中时应回退 %q，实际 %q", want, cfg.StaticDir)
+	}
+}
+
 // TestWorkspaceDirAbsolute cwd 重复拼接回归（run#242）：workspace 会作为 --cwd 进入
 // 派发 argv，而 CLI 子进程的工作目录是 workspace 本身，相对值会被二次解析成
 // <root>/agent_workspace/default/agent_workspace/default。因此 AGENT_HUB_WORKSPACE

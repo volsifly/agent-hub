@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -149,10 +150,41 @@ func runServer() {
 		log.Printf("[scheduler] 调度器启动失败（忽略）: %v", err)
 	}
 
+	handler := srv.Handler()
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr(),
-		Handler:           srv.Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+	listeners := []net.Listener{mustListen(cfg.Addr())}
+	// .env 里常配置内网 IP 供 agent hook 回调；Web 浏览器也可能使用 127.0.0.1。
+	// 显式绑定内网地址时补一个 loopback 监听，避免本机访问 /admin 落不到服务上。
+	if needsLoopbackListener(cfg.Host) {
+		loopAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
+		loopLn, err := net.Listen("tcp", loopAddr)
+		if err != nil {
+			log.Fatalf("HTTP 回环监听失败 %s: %v", loopAddr, err)
+		}
+		listeners = append(listeners, loopLn)
+	}
+	servers := make([]*http.Server, 0, len(listeners))
+	for i, ln := range listeners {
+		httpServer := httpSrv
+		if i > 0 {
+			httpServer = &http.Server{
+				Addr:              ln.Addr().String(),
+				Handler:           handler,
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+		}
+		servers = append(servers, httpServer)
+		addr := ln.Addr().String()
+		go func(server *http.Server, listener net.Listener, listenAddr string) {
+			log.Printf("[server] 监听 %s", listenAddr)
+			if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("HTTP 服务异常退出: %v", err)
+			}
+		}(httpServer, ln, addr)
 	}
 
 	llmState := "未配置（用 @前缀直连）"
@@ -222,13 +254,6 @@ func runServer() {
 		}
 	}()
 
-	go func() {
-		log.Printf("[server] 监听 %s", cfg.Addr())
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("HTTP 服务异常退出: %v", err)
-		}
-	}()
-
 	// 优雅退出：Ctrl+C / SIGTERM → 停 HTTP → 停通道/调度器/队列/总线
 	sig := make(chan os.Signal, 1)
 	signalNotify(sig)
@@ -243,7 +268,9 @@ func runServer() {
 	}()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = httpSrv.Shutdown(shutdownCtx)
+	for _, httpServer := range servers {
+		_ = httpServer.Shutdown(shutdownCtx)
+	}
 	// 优雅关闭（C）：终止所有 app-server 子进程（Manager.Close → SIGTERM→超时 SIGKILL），
 	// 保证退出后不残留常驻子进程；exec 模式下 CodexManager() 返回 nil，无操作。
 	if mgr := engine.CodexManager(); mgr != nil {
@@ -457,6 +484,24 @@ func filepathDir(p string) string {
 		return p[:idx]
 	}
 	return "."
+}
+
+func mustListen(addr string) net.Listener {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("HTTP 监听失败 %s: %v", addr, err)
+	}
+	return listener
+}
+
+// needsLoopbackListener 判断显式地址是否已经包含本机回环访问。
+func needsLoopbackListener(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "", "0.0.0.0", "::", "[::]", "localhost", "127.0.0.1", "::1":
+		return false
+	default:
+		return true
+	}
 }
 
 var (

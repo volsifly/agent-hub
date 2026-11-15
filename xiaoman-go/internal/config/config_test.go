@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -141,6 +142,39 @@ func TestOmpSpecAndDefaultModel(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(spec.Session.ResumeArgv, " "), "--agent omp") {
 		t.Fatalf("omp resume argv 未带 --agent omp: %v", spec.Session.ResumeArgv)
+	}
+}
+
+// TestStaticDirResolution 回归 /admin 404：默认 static 必须定位到仓库根 static，
+// 即使服务从 Go 模块子目录启动；显式相对值仍基于调度员 cwd 解析。
+func TestStaticDirResolution(t *testing.T) {
+	t.Setenv("AGENT_HUB_ENV_FILE", t.TempDir()+"/missing.env")
+
+	t.Setenv("AGENT_HUB_STATIC_DIR", "")
+	cfg := Load()
+	want, err := filepath.Abs(filepath.Join("..", "..", "..", "static"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StaticDir != want {
+		t.Fatalf("默认 StaticDir=%q，期望仓库根 %q", cfg.StaticDir, want)
+	}
+	if info, err := os.Stat(filepath.Join(cfg.StaticDir, "admin.html")); err != nil || info.IsDir() {
+		t.Fatalf("默认 StaticDir 下应存在 admin.html：%v", err)
+	}
+
+	custom := filepath.Join(t.TempDir(), "custom-static")
+	t.Setenv("AGENT_HUB_STATIC_DIR", custom)
+	cfg = Load()
+	if cfg.StaticDir != custom {
+		t.Fatalf("绝对 AGENT_HUB_STATIC_DIR 应原样保留，实际 %q", cfg.StaticDir)
+	}
+
+	t.Setenv("AGENT_HUB_STATIC_DIR", "custom-static")
+	cfg = Load()
+	want = filepath.Join(cfg.BaseDir, "custom-static")
+	if cfg.StaticDir != want {
+		t.Fatalf("相对 AGENT_HUB_STATIC_DIR 应解析为 %q，实际 %q", want, cfg.StaticDir)
 	}
 }
 

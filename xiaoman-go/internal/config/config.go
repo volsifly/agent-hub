@@ -221,6 +221,28 @@ func resolveBasePath(base, p string) string {
 	return filepath.Join(base, p)
 }
 
+// resolveStaticDir 解析静态资源目录。显式配置仍按 BaseDir 解析相对值；
+// 默认值则向上查找仓库根的 static/，避免清理 Python 版后因进程 cwd 不同
+// （例如误从 xiaoman-go/ 启动）把 admin.html 解析到不存在的子目录。
+func resolveStaticDir(baseDir, configured string) string {
+	if configured != "" {
+		return resolveBasePath(baseDir, configured)
+	}
+	dir := filepath.Clean(baseDir)
+	for {
+		candidate := filepath.Join(dir, "static")
+		if info, err := os.Stat(filepath.Join(candidate, "admin.html")); err == nil && !info.IsDir() {
+			return candidate
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return filepath.Join(baseDir, "static")
+}
+
 // normalizeCodexMode 归一化并校验 AGENT_HUB_CODEX_MODE（默认 appserver）：
 //   - 空 / appserver → appserver（常驻 app-server，默认）；
 //   - exec → exec（一次性子进程回退路径，始终可用）；
@@ -338,7 +360,7 @@ func Load() *Config {
 		AgentsMdPath:    getenv("AGENT_HUB_AGENTS_MD", dataDir+"/AGENTS.md"),
 		CustomSkillsDir: getenv("AGENT_HUB_CUSTOM_SKILLS", dataDir+"/skills"),
 		SettingsPath:    getenv("AGENT_HUB_SETTINGS", dataDir+"/settings.json"),
-		StaticDir:       getenv("AGENT_HUB_STATIC_DIR", "static"),
+		StaticDir:       resolveStaticDir(baseDir, getenv("AGENT_HUB_STATIC_DIR", "")),
 
 		UploadDir:         getenv("AGENT_HUB_UPLOAD_DIR", dataDir+"/uploads"),
 		MediaDir:          getenv("AGENT_HUB_MEDIA_DIR", dataDir+"/media"),

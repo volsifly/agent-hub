@@ -17,6 +17,7 @@ import (
 	"xiaoman/internal/cliproc"
 	"xiaoman/internal/db"
 	"xiaoman/internal/iolayers"
+	"xiaoman/internal/notebook"
 	"xiaoman/internal/scheduler"
 )
 
@@ -827,72 +828,41 @@ func (d *Dispatcher) dispatchCLI(req HandleRequest, agentName string, args dispa
 		"完成后系统会以任务完成事件通知你汇报）。现在请给用户简短回执，不要编造执行结果。", agentName)), nil
 }
 
-// ---------- 小满记事本（主题聚合的事项档案） ----------
+// ---------- 小满记事本（纯 markdown 文件档案，data/notebook/<topic_key>.md） ----------
 
 type notebookWriteArgs struct {
-	TopicKey string `json:"topic_key" jsonschema:"主题稳定标识（slug），同一件事从头到尾必须用同一个 key（如 agent-hub-ui-redesign），禁止同一事项换 key 重复建档"`
-	Title    string `json:"title" jsonschema:"主题标题（新事项建档时提供；已有主题追加条目时留空保留原值）"`
-	Kind     string `json:"kind" jsonschema:"本次条目类型：需求（用户交代/追加要求）、派发（已派发任务）、进展（阶段性进展）、结果（最终结果，成功或失败）、中断（被打断/叫停）、恢复（继续推进）、备注（其它记录）；英文别名 request/dispatch/progress/result/interrupt/resume/note 亦可"`
-	Content  string `json:"content" jsonschema:"条目内容：这次发生了什么，简洁但信息完整（结果类要写明成功/失败与关键产出）"`
-	TaskID   string `json:"task_id" jsonschema:"可选，关联的任务 id（派发/结果类条目建议带上）"`
-	Agent    string `json:"agent" jsonschema:"可选，执行该任务的 agent 名（如 codex/claude/opcnode/omp）"`
-	Status   string `json:"status" jsonschema:"可选，同步更新主题状态：进行中/已完成/已中断/已搁置（英文别名 active/done/interrupted/paused 亦可；留空不改）"`
+	TopicKey string `json:"topic_key" jsonschema:"主题稳定标识（slug），同一件事从头到尾必须用同一个 key（如 codexapp-password-fix），禁止同一事项换 key 重复建档"`
+	Title    string `json:"title" jsonschema:"主题标题（新事项建档时提供；已有主题追加时留空保留原值）"`
+	Summary  string `json:"summary" jsonschema:"结果总结：这次推进后现在是什么状态/结论/最终改法，写结论不写过程流水账"`
 }
 
-// notebookWrite 按 topic_key upsert 主题并追加一条条目（调度员视角 actor=xiaoman）。
-// 同一事项的全部过程（需求/派发/进展/结果/中断/恢复）都落同一主题下，
-// 事后可在网页「记事本」页签回溯完整时间线。
+// notebookWrite 向 data/notebook/<topic_key>.md 追加一条带时间戳的结果总结
+//（文件不存在则自动建档，首行 # 标题）。只记结论，不记过程字段。
 func (d *Dispatcher) notebookWrite(_ context.Context, args notebookWriteArgs) (string, error) {
 	key := strings.TrimSpace(args.TopicKey)
 	if key == "" {
 		return "写入失败：topic_key 不能为空（同一事项必须始终用同一个 key）。", nil
 	}
-	kind, ok := db.NormalizeNotebookKind(args.Kind)
-	if !ok {
-		return fmt.Sprintf("写入失败：kind 不合法：%s（可选 需求/派发/进展/结果/中断/恢复/备注）。", args.Kind), nil
+	summary := strings.TrimSpace(args.Summary)
+	if summary == "" {
+		return "写入失败：summary 不能为空（写结果总结：结论/状态/最终改法，不要流水账）。", nil
 	}
-	content := strings.TrimSpace(args.Content)
-	if content == "" {
-		return "写入失败：content 不能为空（写清楚这次发生了什么）。", nil
-	}
-	status := ""
-	if strings.TrimSpace(args.Status) != "" {
-		st, ok := db.NormalizeNotebookStatus(args.Status)
-		if !ok {
-			return fmt.Sprintf("写入失败：status 不合法：%s（可选 进行中/已完成/已中断/已搁置）。", args.Status), nil
-		}
-		status = st
-	}
-	topic, err := d.database.UpsertNotebookTopicByKey(key, db.NotebookTopicUpdate{
-		Title: strPtr(args.Title), Status: strPtr(status),
-	})
+	store := notebook.NewStore(d.cfg.NotebookDir)
+	tp, err := store.Append(key, args.Title, summary)
 	if err != nil {
 		return "记事本写入失败：" + err.Error(), nil
 	}
-	entry, err := d.database.InsertNotebookEntry(topic.ID, kind, content, args.TaskID, args.Agent, "xiaoman")
-	if err != nil {
-		return "记事本写入失败：" + err.Error(), nil
-	}
-	return fmt.Sprintf("已记入记事本：主题「%s」(#%d, topic_key=%s, status=%s) 追加[%s]条目 #%d（%s）。同一事项请继续使用同一 topic_key。",
-		topic.Title, topic.ID, topic.TopicKey, topic.Status, kind, entry.ID, entry.Ts), nil
+	return fmt.Sprintf("已记入记事本：主题「%s」（topic_key=%s，更新 %s）新增一条结果总结。文件：%s。同一事项请继续使用同一 topic_key。",
+		tp.Title, tp.Key, tp.UpdatedAt, tp.Path), nil
 }
 
 type notebookListArgs struct {
-	Status  string `json:"status" jsonschema:"可选，按状态过滤：进行中/已完成/已中断/已搁置（英文别名 active/done/interrupted/paused 亦可），留空返回全部"`
-	Keyword string `json:"keyword" jsonschema:"可选，关键词，模糊匹配主题标题与 topic_key"`
+	Keyword string `json:"keyword" jsonschema:"可选，关键词，模糊匹配主题标题、topic_key 与最新结论"`
 	Limit   int    `json:"limit" jsonschema:"可选，最多返回多少个主题（按更新时间倒序），默认 10，最大 50"`
 }
 
-// notebookList 按更新时间倒序列出记事本主题（含状态、条目数与最新条目摘要）。
+// notebookList 读 md 目录列出记事本主题：标题、更新时间、最新一句结论、文件路径。
 func (d *Dispatcher) notebookList(_ context.Context, args notebookListArgs) (string, error) {
-	status := ""
-	if strings.TrimSpace(args.Status) != "" {
-		st, ok := db.NormalizeNotebookStatus(args.Status)
-		if !ok {
-			return fmt.Sprintf("查询失败：status 不合法：%s（可选 进行中/已完成/已中断/已搁置）。", args.Status), nil
-		}
-		status = st
-	}
 	limit := args.Limit
 	if limit <= 0 {
 		limit = 10
@@ -900,21 +870,20 @@ func (d *Dispatcher) notebookList(_ context.Context, args notebookListArgs) (str
 	if limit > 50 {
 		limit = 50
 	}
-	topics, err := d.database.ListNotebookTopics(status, args.Keyword, limit)
+	store := notebook.NewStore(d.cfg.NotebookDir)
+	topics, err := store.List(args.Keyword, limit)
 	if err != nil {
 		return "", err
 	}
 	if len(topics) == 0 {
-		return "（记事本还没有匹配的主题。用户交代新事项时用 notebook_write 建档并记一条「需求」条目。）", nil
+		return "（记事本还没有匹配的主题。用户交代新事项时用 notebook_write 建档并写一条结果总结。）", nil
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "记事本 %d 个主题（按更新时间倒序）：\n", len(topics))
 	for _, t := range topics {
-		fmt.Fprintf(&b, "\n- #%d [%s] %s\n  topic_key=%s ｜ %d 条记录 ｜ 建档 %s ｜ 更新 %s\n",
-			t.ID, t.Status, t.Title, t.TopicKey, t.EntryCount, t.CreatedAt, t.UpdatedAt)
-		if t.LastEntryContent != "" {
-			fmt.Fprintf(&b, "  最新[%s@%s]：%s\n", t.LastEntryKind, t.LastEntryAt,
-				truncateRunes(t.LastEntryContent, 160))
+		fmt.Fprintf(&b, "\n- %s\n  topic_key=%s ｜ 更新 %s\n  文件：%s\n", t.Title, t.Key, t.UpdatedAt, t.Path)
+		if t.Latest != "" {
+			fmt.Fprintf(&b, "  最新结论：%s\n", t.Latest)
 		}
 	}
 	return strings.TrimRight(b.String(), "\n"), nil

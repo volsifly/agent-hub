@@ -19,6 +19,7 @@ import (
 	"xiaoman/internal/dispatcher"
 	"xiaoman/internal/events"
 	"xiaoman/internal/iolayers"
+	"xiaoman/internal/notebook"
 	"xiaoman/internal/pipeline"
 	"xiaoman/internal/quota"
 	"xiaoman/internal/scheduler"
@@ -39,6 +40,7 @@ type Server struct {
 	dingtalkCh *dingtalk.Channel
 	wechatCh   *wechat.Channel
 	pl         *pipeline.Pipeline
+	notebook   *notebook.Store
 	startedAt  time.Time
 }
 
@@ -49,6 +51,7 @@ func New(cfg *config.Config, database *db.DB, bus *events.Bus, disp *dispatcher.
 	return &Server{
 		cfg: cfg, database: database, bus: bus, disp: disp, engine: engine,
 		queue: queue, sched: sched, dingtalkCh: dingtalkCh, wechatCh: wechatCh, pl: pl,
+		notebook:  notebook.NewStore(cfg.NotebookDir),
 		startedAt: time.Now(),
 	}
 }

@@ -44,6 +44,7 @@ type Config struct {
 	CustomSkillsDir string
 	SettingsPath    string
 	StaticDir       string
+	NotebookDir     string
 
 	UploadDir         string
 	MediaDir          string
@@ -381,6 +382,7 @@ func Load() *Config {
 		CustomSkillsDir: getenv("AGENT_HUB_CUSTOM_SKILLS", dataDir+"/skills"),
 		SettingsPath:    getenv("AGENT_HUB_SETTINGS", dataDir+"/settings.json"),
 		StaticDir:       resolveStaticDir(baseDir, getenv("AGENT_HUB_STATIC_DIR", "")),
+		NotebookDir:     resolveBasePath(baseDir, getenv("AGENT_HUB_NOTEBOOK_DIR", filepath.Join(dataDir, "notebook"))),
 
 		UploadDir:         getenv("AGENT_HUB_UPLOAD_DIR", dataDir+"/uploads"),
 		MediaDir:          getenv("AGENT_HUB_MEDIA_DIR", dataDir+"/media"),

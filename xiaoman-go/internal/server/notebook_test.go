@@ -1,5 +1,6 @@
-// notebook_test.go 小满记事本 API 测试：5 个接口走完整路由，
-// 覆盖 建档+追加→列表/搜索→时间线→更新状态→删除，以及入参校验与 404 兜底。
+// notebook_test.go 小满记事本 API v2 测试（纯 markdown 存储）：
+// 覆盖 建档+追加→列表/搜索→markdown 读取→改标题→删除，以及
+// 旧字段（kind/status/agent/task_id）兼容接受不报错、入参校验与 404 兜底。
 package server
 
 import (
@@ -7,24 +8,22 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"xiaoman/internal/config"
-	"xiaoman/internal/db"
 )
 
 func newNotebookTestServer(t *testing.T) http.Handler {
 	t.Helper()
-	database, err := db.Open(filepath.Join(t.TempDir(), "notebook.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { database.Close() })
-	if err := database.InitSchema(); err != nil {
-		t.Fatal(err)
-	}
-	s := &Server{cfg: &config.Config{SharedSessionID: "default", StaticDir: t.TempDir()}, database: database}
+	// 不再依赖 DB：只注入配置（md 目录指向临时路径）
+	s := &Server{cfg: &config.Config{
+		SharedSessionID: "default",
+		StaticDir:       t.TempDir(),
+		NotebookDir:     filepath.Join(t.TempDir(), "notebook"),
+	}}
 	return s.Handler()
 }
 
@@ -56,49 +55,50 @@ func notebookDo(t *testing.T, h http.Handler, method, path string, body any) (in
 func TestNotebookAPIFullFlow(t *testing.T) {
 	h := newNotebookTestServer(t)
 
-	// 1. 追加首条条目：topic_key 不存在 → 自动建档（title 缺省用 key）
+	// 1. 追加首条总结：只带 topic_key/summary（不带 kind/status）→ 必须成功
 	code, resp := notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{
 		"topic_key": "agent-hub-ui-redesign", "title": "agent-hub UI 改版",
-		"kind": "需求", "content": "用户要求把问答页改成浅色卡片风格", "actor": "user",
+		"summary": "用户要求把问答页改成浅色卡片风格，已派发诊断。",
 	})
 	if code != http.StatusOK || resp["ok"] != true {
 		t.Fatalf("first entry: code=%d resp=%v", code, resp)
 	}
 	topic := resp["topic"].(map[string]any)
-	if topic["topic_key"] != "agent-hub-ui-redesign" || topic["status"] != "进行中" {
+	if topic["topic_key"] != "agent-hub-ui-redesign" || topic["title"] != "agent-hub UI 改版" {
 		t.Fatalf("topic fields wrong: %v", topic)
 	}
-	if topic["title"] != "agent-hub UI 改版" {
-		t.Fatalf("title should be persisted: %v", topic)
-	}
-	entry := resp["entry"].(map[string]any)
-	if entry["kind"] != "需求" || entry["actor"] != "user" {
-		t.Fatalf("entry fields wrong: %v", entry)
+	firstPath := topic["path"].(string)
+	if filepath.Base(firstPath) != "agent-hub-ui-redesign.md" {
+		t.Fatalf("unexpected md path: %s", firstPath)
 	}
 
-	// 2. 同 key 继续追加（自动复用同一主题），覆盖英文别名 kind / 关联字段 / 状态推进
-	more := []map[string]any{
-		{"topic_key": "agent-hub-ui-redesign", "kind": "dispatch",
-			"content": "派发给 codex 实施改造", "task_id": "task-abc", "agent": "codex", "actor": "xiaoman"},
-		{"topic_key": "agent-hub-ui-redesign", "kind": "interrupt",
-			"content": "用户临时叫停，先改回车发送问题", "actor": "user", "status": "已中断"},
-		{"topic_key": "agent-hub-ui-redesign", "kind": "resume", "content": "恢复开发", "actor": "xiaoman"},
-		{"topic_key": "agent-hub-ui-redesign", "kind": "result",
-			"content": "改版完成并上线，验收通过", "actor": "xiaoman", "status": "done"},
-	}
-	for i, e := range more {
-		code, resp = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", e)
-		if code != http.StatusOK || resp["ok"] != true {
-			t.Fatalf("append entry %d: code=%d resp=%v", i, code, resp)
-		}
-	}
-	// 状态随最后一条推进为 已完成（英文别名 done 归一）
-	final := resp["topic"].(map[string]any)
-	if final["status"] != "已完成" {
-		t.Fatalf("status should normalize to 已完成: %v", final)
+	// 2. 带旧字段（kind/status/agent/task_id/actor）+ content 别名 → 必须接受且不报参数错误
+	code, resp = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{
+		"topic_key": "agent-hub-ui-redesign", "kind": "result", "status": "done",
+		"agent": "codex", "task_id": "task-abc", "actor": "xiaoman",
+		"content": "改版完成并上线，验收通过。",
+	})
+	if code != http.StatusOK || resp["ok"] != true {
+		t.Fatalf("legacy-field entry should be accepted: code=%d resp=%v", code, resp)
 	}
 
-	// 3. 列表：条目数与最新条目摘要正确
+	// 3. 落盘断言：md 文件结构 = 首行 # 标题 + 每条 ## 时间戳 + 正文
+	mdBytes, err := os.ReadFile(firstPath)
+	if err != nil {
+		t.Fatalf("md file should exist: %v", err)
+	}
+	md := string(mdBytes)
+	if !strings.HasPrefix(md, "# agent-hub UI 改版\n") {
+		t.Fatalf("md should start with title line, got:\n%s", md)
+	}
+	if strings.Count(md, "## ") != 2 {
+		t.Fatalf("expected 2 timestamp sections, md:\n%s", md)
+	}
+	if !strings.Contains(md, "验收通过") || !strings.Contains(md, "浅色卡片") {
+		t.Fatalf("md should contain both summaries, md:\n%s", md)
+	}
+
+	// 4. 列表：最新一句结论 + 更新时间
 	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topics?limit=50", nil)
 	if code != http.StatusOK {
 		t.Fatalf("list topics: code=%d resp=%v", code, resp)
@@ -108,26 +108,17 @@ func TestNotebookAPIFullFlow(t *testing.T) {
 		t.Fatalf("expected 1 topic in list, got %d", len(list))
 	}
 	view := list[0].(map[string]any)
-	if view["entry_count"].(float64) != float64(len(more)+1) {
-		t.Fatalf("entry_count=%v, want %d", view["entry_count"], len(more)+1)
+	if view["entry_count"] != nil || view["status"] != nil || view["last_entry"] != nil {
+		t.Fatalf("v2 view should not expose structured fields: %v", view)
 	}
-	last := view["last_entry"].(map[string]any)
-	if last["kind"] != "结果" {
-		t.Fatalf("last_entry kind should be 结果: %v", last)
+	if !strings.Contains(view["latest"].(string), "验收通过") {
+		t.Fatalf("latest should be newest summary line: %v", view["latest"])
 	}
-	if view["updated_at"] != last["ts"] {
-		t.Fatalf("updated_at(%v) should track last entry(%v)", view["updated_at"], last["ts"])
+	if view["updated_at"] == "" || view["path"] == "" {
+		t.Fatalf("updated_at/path required: %v", view)
 	}
 
-	// 3b. 状态过滤（中文与英文别名）与关键词搜索
-	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topics?status=已完成", nil)
-	if code != http.StatusOK || len(resp["topics"].([]any)) != 1 {
-		t.Fatalf("filter status=已完成: code=%d resp=%v", code, resp)
-	}
-	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topics?status=active", nil)
-	if code != http.StatusOK || len(resp["topics"].([]any)) != 0 {
-		t.Fatalf("filter status=active should be empty: code=%d resp=%v", code, resp)
-	}
+	// 4b. keyword 命中与未命中
 	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topics?keyword=UI", nil)
 	if code != http.StatusOK || len(resp["topics"].([]any)) != 1 {
 		t.Fatalf("search keyword=UI: code=%d resp=%v", code, resp)
@@ -137,30 +128,16 @@ func TestNotebookAPIFullFlow(t *testing.T) {
 		t.Fatalf("search q=none: code=%d resp=%v", code, resp)
 	}
 
-	// 4. 单主题全量时间线（旧→新）
+	// 5. 单主题 markdown 原文
 	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topic?key=agent-hub-ui-redesign", nil)
 	if code != http.StatusOK {
 		t.Fatalf("topic detail: code=%d resp=%v", code, resp)
 	}
-	timeline := resp["entries"].([]any)
-	if len(timeline) != len(more)+1 {
-		t.Fatalf("timeline length=%d, want %d", len(timeline), len(more)+1)
-	}
-	wantKinds := []any{"需求", "派发", "中断", "恢复", "结果"}
-	for i, raw := range timeline {
-		e := raw.(map[string]any)
-		if e["kind"] != wantKinds[i] {
-			t.Fatalf("timeline order broken at %d: %v", i, e)
-		}
-	}
-	if timeline[1].(map[string]any)["task_id"] != "task-abc" {
-		t.Fatal("task_id should be stored")
-	}
-	if timeline[1].(map[string]any)["agent"] != "codex" {
-		t.Fatal("agent should be stored")
+	if resp["markdown"].(string) != md {
+		t.Fatal("detail markdown should match file content")
 	}
 
-	// 5. 更新主题标题/状态（POST /api/notebook/topic）
+	// 6. 更新标题；仅带 status（旧字段）不再报错
 	code, resp = notebookDo(t, h, http.MethodPost, "/api/notebook/topic", map[string]any{
 		"topic_key": "agent-hub-ui-redesign", "title": "agent-hub UI 改版（已上线）", "status": "已完成",
 	})
@@ -170,11 +147,20 @@ func TestNotebookAPIFullFlow(t *testing.T) {
 	if resp["topic"].(map[string]any)["title"] != "agent-hub UI 改版（已上线）" {
 		t.Fatalf("title not updated: %v", resp)
 	}
+	code, resp = notebookDo(t, h, http.MethodPost, "/api/notebook/topic", map[string]any{
+		"topic_key": "agent-hub-ui-redesign", "status": "已完成",
+	})
+	if code != http.StatusOK || resp["ok"] != true {
+		t.Fatalf("status-only update should be accepted(no-op): code=%d resp=%v", code, resp)
+	}
 
-	// 6. 删除主题（连同条目）
+	// 7. 删除主题
 	code, resp = notebookDo(t, h, http.MethodDelete, "/api/notebook/topic?key=agent-hub-ui-redesign", nil)
 	if code != http.StatusOK || resp["deleted"] != true {
 		t.Fatalf("delete topic: code=%d resp=%v", code, resp)
+	}
+	if _, err := os.Stat(firstPath); !os.IsNotExist(err) {
+		t.Fatalf("md file should be removed, err=%v", err)
 	}
 	code, _ = notebookDo(t, h, http.MethodGet, "/api/notebook/topic?key=agent-hub-ui-redesign", nil)
 	if code != http.StatusNotFound {
@@ -185,26 +171,18 @@ func TestNotebookAPIFullFlow(t *testing.T) {
 		t.Fatalf("delete missing topic should 404, got %d", code)
 	}
 
-	// 7. 入参校验 / 404 兜底
-	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{"topic_key": " ", "kind": "备注", "content": "x"})
+	// 8. 入参校验 / 404 兜底
+	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{"topic_key": " ", "summary": "x"})
 	if code != http.StatusBadRequest {
 		t.Fatalf("empty topic_key should 400, got %d", code)
 	}
-	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{"topic_key": "k", "kind": "bogus", "content": "x"})
+	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{"topic_key": "k"})
 	if code != http.StatusBadRequest {
-		t.Fatalf("invalid kind should 400, got %d", code)
+		t.Fatalf("missing summary/content should 400, got %d", code)
 	}
-	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{"topic_key": "k", "kind": "备注", "content": "  "})
+	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{"topic_key": "k", "summary": "  "})
 	if code != http.StatusBadRequest {
-		t.Fatalf("empty content should 400, got %d", code)
-	}
-	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{"topic_key": "k", "kind": "备注", "content": "x", "actor": "robot"})
-	if code != http.StatusBadRequest {
-		t.Fatalf("invalid actor should 400, got %d", code)
-	}
-	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{"topic_key": "k", "kind": "备注", "content": "x", "status": "bogus"})
-	if code != http.StatusBadRequest {
-		t.Fatalf("invalid status should 400, got %d", code)
+		t.Fatalf("blank summary should 400, got %d", code)
 	}
 	code, _ = notebookDo(t, h, http.MethodGet, "/api/notebook/topic", nil)
 	if code != http.StatusBadRequest {
@@ -218,12 +196,8 @@ func TestNotebookAPIFullFlow(t *testing.T) {
 	if code != http.StatusNotFound {
 		t.Fatalf("update missing topic should 404, got %d", code)
 	}
-	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/topic", map[string]any{"topic_key": "x"})
-	if code != http.StatusBadRequest {
-		t.Fatalf("update without title/status should 400, got %d", code)
-	}
-	code, _ = notebookDo(t, h, http.MethodGet, "/api/notebook/topics?status=bogus", nil)
-	if code != http.StatusBadRequest {
-		t.Fatalf("invalid status filter should 400, got %d", code)
+	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/topic", map[string]any{"topic_key": "no-such", "title": "x"})
+	if code != http.StatusNotFound {
+		t.Fatalf("rename missing topic should 404, got %d", code)
 	}
 }

@@ -9,58 +9,91 @@
 <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
-:root { --bg:#0f1420; --card:#1a2130; --line:#2a3346; --fg:#dde4f0; --dim:#8a94a8;
-        --acc:#4f8cff; --ok:#3fbf6f; --err:#e06456; --warn:#e0a83f; }
+:root { --bg:#F5F7FB; --card:#FFFFFF; --line:#E2E8F0; --fg:#1E293B; --dim:#64748B;
+        --muted:#94A3B8; --acc:#3B82F6; --acc-deep:#2563EB; --acc-soft:#EFF6FF;
+        --violet:#7C6CEF;
+        --ok:#16A34A; --ok-bg:#DCFCE7; --err:#DC2626; --err-bg:#FEE2E2;
+        --warn:#D97706; --warn-bg:#FEF3C7; --code:#F1F5F9;
+        --shadow:0 1px 2px rgba(15,23,42,.05); }
 * { box-sizing:border-box; }
 body { margin:0; background:var(--bg); color:var(--fg);
-       font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
-header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex;
-         gap:18px; align-items:center; flex-wrap:wrap; }
-h1 { font-size:18px; margin:0; display:flex; align-items:center; gap:8px; }
-h1 img { width:28px; height:28px; border-radius:50%; }
-nav button { background:var(--card); color:var(--fg); border:1px solid var(--line);
-             border-radius:6px; padding:6px 14px; cursor:pointer; margin-right:6px; }
-nav button.active { background:var(--acc); border-color:var(--acc); color:#fff; }
-main { padding:16px 20px; max-width:1200px; margin:0 auto; }
-.card { background:var(--card); border:1px solid var(--line); border-radius:8px;
-        padding:14px 16px; margin-bottom:14px; }
-.card h2 { font-size:15px; margin:0 0 10px; color:var(--acc); }
+       font:14px/1.6 system-ui,-apple-system,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif; }
+/* 顶栏（照设计图 admin appbar：65px 高、白底；导航独占第二条 54px 标签栏） */
+header { min-height:65px; padding:0 24px; display:flex;
+         gap:18px; align-items:center; flex-wrap:wrap;
+         background:var(--card); }
+h1 { font-size:17px; font-weight:700; margin:0; display:flex; align-items:center; gap:10px; }
+h1 img { width:32px; height:32px; border-radius:10px; box-shadow:0 4px 10px #3B82F625; }
+#clock { margin-left:auto; }
+/* 标签栏（照设计图 tabs：54px 高、透明底标签 12px/500、激活态主色填充 + 投影） */
+nav { order:9; flex-basis:100%; display:flex; align-items:center; gap:7px;
+      height:54px; margin:0 -24px; padding:0 24px;
+      border-bottom:1px solid var(--line); background:var(--card); }
+nav button { background:transparent; color:var(--fg); border:1px solid transparent;
+             border-radius:7px; padding:6px 13px; cursor:pointer;
+             font-size:12px; font-weight:500; }
+nav button:hover { color:var(--acc); }
+nav button.active { background:var(--acc); border-color:var(--acc); color:#fff;
+                    box-shadow:0 3px 6px #3B82F620; }
+/* 内容区（照设计图 admin-content：#F8FAFD 底、24px 留白、通栏） */
+main { padding:24px; background:#F8FAFD; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px;
+        padding:16px; margin-bottom:16px; box-shadow:var(--shadow); }
+.card h2 { font-size:13px; font-weight:600; margin:0 0 10px; color:var(--fg); }
+.row b { font-size:13px; }
 .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
         gap:10px; }
 .kv { font-size:13px; } .kv b { color:var(--dim); font-weight:normal;
         margin-right:6px; }
-table { width:100%; border-collapse:collapse; font-size:13px; }
-th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line);
-        vertical-align:top; }
-th { color:var(--dim); font-weight:normal; white-space:nowrap; }
-.badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; }
-.badge.done,.badge.ok { background:#173426; color:var(--ok); }
-.badge.failed,.badge.interrupted,.badge.timeout { background:#39201d; color:var(--err); }
-.badge.running,.badge.pending,.badge.queued { background:#1d2c47; color:var(--acc); }
-.badge.cancelled,.badge.retrying { background:#39331d; color:var(--warn); }
-button.act { background:transparent; color:var(--acc); border:1px solid var(--line);
-             border-radius:5px; padding:2px 10px; cursor:pointer; font-size:12px; }
-button.act:hover { border-color:var(--acc); }
-button.act:disabled { opacity:.35; cursor:default; }
-button.act.danger { color:var(--err); }
-pre { background:#0b1018; border:1px solid var(--line); border-radius:6px;
-      padding:10px; overflow:auto; max-height:420px; white-space:pre-wrap;
+table { width:100%; border-collapse:collapse; font-size:12px; }
+th,td { text-align:left; border-bottom:1px solid #EDF1F6; vertical-align:top; }
+th { color:var(--dim); font-weight:550; font-size:11px; background:#F8FAFC;
+     padding:12px 14px; border-bottom:1px solid var(--line); white-space:nowrap; }
+td { padding:14px; line-height:1.7; }
+.badge { display:inline-flex; align-items:center; gap:5px; padding:3px 9px;
+         border-radius:999px; font-size:11px; font-weight:600; white-space:nowrap; }
+.badge::before { content:""; width:6px; height:6px; border-radius:100%;
+                 background:currentColor; flex-shrink:0; }
+.badge.done,.badge.ok { background:var(--ok-bg); color:var(--ok); }
+.badge.failed,.badge.interrupted,.badge.timeout { background:var(--err-bg); color:var(--err); }
+.badge.running,.badge.pending,.badge.queued { background:#DBEAFE; color:var(--acc-deep); }
+.badge.retrying { background:var(--warn-bg); color:var(--warn); }
+.badge.cancelled,.badge.canceled { background:#F1F5F9; color:#64748B; }
+/* 按钮（照设计图：白底描边圆角 7px/字重 550；表格行内操作 10px 小号；
+   「＋ 新增工作区」为图中的 primary 实心主色按钮；「更新摘要」用图中的
+   summary-btn 配色 acc-deep + #BFDBFE 描边） */
+button.act { background:#FFFFFF; color:var(--fg); border:1px solid var(--line);
+             border-radius:7px; padding:5px 11px; cursor:pointer; font-size:12px;
+             font-weight:550; }
+button.act:hover { border-color:var(--acc); color:var(--acc-deep); }
+button.act:disabled { opacity:.45; cursor:default; }
+td button.act { font-size:10px; padding:3px 7px; border-radius:5px; color:var(--dim); }
+td button.act:first-child { color:var(--acc-deep); border-color:#BFDBFE; }
+button.act[data-ws-refresh] { color:var(--acc-deep); border-color:#BFDBFE; }
+button.act.danger { color:var(--err); border-color:#FECACA; }
+button.act.danger:hover { background:var(--err-bg); border-color:var(--err); color:var(--err); }
+button.act[onclick="wsOpenCreate()"] { color:#fff; background:var(--acc); border-color:var(--acc); }
+button.act[onclick="wsOpenCreate()"]:hover { background:var(--acc-deep); color:#fff; }
+pre { background:var(--code); color:#475569; border:1px solid var(--line);
+      border-radius:7px; padding:10px 12px; overflow:auto; max-height:420px; white-space:pre-wrap;
       word-break:break-all; font-size:12px; }
-textarea { width:100%; min-height:320px; background:#0b1018; color:var(--fg);
-           border:1px solid var(--line); border-radius:6px; padding:10px;
+textarea { width:100%; min-height:320px; background:#FAFBFD; color:var(--fg);
+           border:1px solid var(--line); border-radius:7px; padding:10px 12px;
            font:12px/1.6 ui-monospace,monospace; }
-select,input { background:var(--card); color:var(--fg); border:1px solid var(--line);
-               border-radius:5px; padding:4px 8px; }
+select,input { background:#FFFFFF; color:var(--fg); border:1px solid var(--line);
+               border-radius:6px; padding:4px 9px; font-size:12px; }
+select:focus,input:focus,textarea:focus { border-color:var(--acc); outline:none; }
 .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
 .field { display:flex; flex-direction:column; gap:4px; margin-bottom:10px; flex:1; min-width:180px; }
-.field label { font-size:12px; color:var(--dim); }
+.field label { font-size:11px; color:var(--dim); }
 .field input, .field select { width:100%; }
 .dim { color:var(--dim); font-size:12px; }
 .toast { position:fixed; right:20px; bottom:20px; background:var(--card);
-         border:1px solid var(--acc); padding:10px 16px; border-radius:8px;
+         border:1px solid var(--acc); color:var(--fg); padding:10px 16px;
+         border-radius:10px; box-shadow:0 4px 16px rgba(15,23,42,.12);
          display:none; max-width:420px; z-index:99; }
 .hidden { display:none; }
-.modal { position:fixed; inset:0; background:rgba(6,10,18,.62); display:flex;
+.modal { position:fixed; inset:0; background:rgba(15,23,42,.45); display:flex;
          align-items:flex-start; justify-content:center; z-index:50;
          overflow:auto; padding:44px 12px; }
 /* 修复：.modal 的 display:flex 与 .hidden 的 display:none 同优先级且声明在后，
@@ -68,15 +101,16 @@ select,input { background:var(--card); color:var(--fg); border:1px solid var(--l
    提高选择器优先级，确保 hidden 初始态与关闭逻辑生效 */
 .modal.hidden { display:none; }
 .modal-box { background:var(--card); border:1px solid var(--line);
-             border-radius:10px; padding:16px 18px; width:min(880px,100%); }
-.ws-warn { background:#39331d; border:1px solid var(--warn); color:var(--warn);
-           border-radius:6px; padding:8px 10px; font-size:12px; margin-bottom:10px;
+             border-radius:12px; padding:16px 18px; width:min(880px,100%);
+             box-shadow:0 8px 32px rgba(15,23,42,.18); }
+.ws-warn { background:#FFFBEB; border:1px solid #FDE68A; color:#A16207;
+           border-radius:7px; padding:9px 11px; font-size:12px; margin-bottom:10px;
            word-break:break-all; }
 td.ws-path { max-width:300px; word-break:break-all; }
 .ws-miss { color:var(--warn); cursor:help; }
 /* 新增工作区：目录浏览选择器（沿用页面变量与既有配色） */
 .ws-dirs { border:1px solid var(--line); border-radius:6px; padding:8px 10px;
-           margin:0 0 10px; background:#0b1018; }
+           margin:0 0 10px; background:#F8FAFC; }
 .ws-dirs-list { max-height:260px; overflow:auto; }
 .ws-dirs-item { display:flex; align-items:center; gap:8px; padding:3px 4px;
                 border-bottom:1px solid var(--line); font-size:13px; }
@@ -315,7 +349,7 @@ td.ws-path { max-width:300px; word-break:break-all; }
       <div class="grid" id="wx-info"></div>
       <div style="display:flex;gap:18px;margin-top:12px;flex-wrap:wrap">
         <div style="text-align:center">
-          <div id="wx-qr" style="width:180px;height:180px;background:#0b1018;
+          <div id="wx-qr" style="width:180px;height:180px;background:#F8FAFC;
                border:1px dashed var(--line);border-radius:8px;display:flex;
                align-items:center;justify-content:center;color:var(--dim);
                font-size:12px;padding:12px;text-align:center"></div>
@@ -1025,7 +1059,7 @@ function openModal(title, html) {
   let m = $("modal");
   if (!m) {
     m = document.createElement("div"); m.id = "modal";
-    m.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.6);" +
+    m.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);" +
       "display:flex;align-items:center;justify-content:center;z-index:9";
     m.innerHTML = `<div class="card" style="width:min(860px,92vw);max-height:86vh;overflow:auto">
       <div class="row"><b id="m-title"></b>

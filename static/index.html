@@ -482,6 +482,7 @@ $("#file-input").onchange = e => {
 
 async function send() {
   if (!historyReady) return;  // 等首屏水位就绪，避免乐观气泡与刚加载的历史重复
+  if (composing) return;      // IME 合成态防御：无论从哪条路径触发，合成中不发送
   const input = $("#input");
   const content = input.value.trim();
   if (!content && !pendingFiles.length) return;
@@ -550,7 +551,15 @@ async function restoreTasks() {
 }
 
 $("#send").onclick = send;
+
+// IME 合成态防误发：拼音候选确认的 Enter 不应发送。
+// 三重判定：e.isComposing（标准）|| keyCode 229（合成期 keydown 的兼容码）||
+// composing 标志（compositionstart/end 维护，兜 Safari 的 isComposing 时序问题）。
+let composing = false;
+$("#input").addEventListener("compositionstart", () => { composing = true; });
+$("#input").addEventListener("compositionend", () => { composing = false; });
 $("#input").addEventListener("keydown", e => {
+  if (e.isComposing || e.keyCode === 229 || composing) return;  // 合成中：Enter 是候选确认，不发送
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
 const INPUT_MAX_H = 160;  // 输入框高度上限：未触顶 overflow 隐藏（无框内滚动条），触顶后高度锁定并放开滚动

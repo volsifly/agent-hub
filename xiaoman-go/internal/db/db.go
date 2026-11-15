@@ -197,6 +197,29 @@ CREATE TABLE IF NOT EXISTS scheduled_job_runs (
     finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_job ON scheduled_job_runs(job_id, id);
+CREATE TABLE IF NOT EXISTS notebook_topics (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    key        TEXT NOT NULL UNIQUE,
+    title      TEXT NOT NULL DEFAULT '',
+    status     TEXT NOT NULL DEFAULT 'active'
+               CHECK(status IN ('active', 'done', 'paused', 'dropped')),
+    tags       TEXT NOT NULL DEFAULT '',
+    summary    TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notebook_topics_updated ON notebook_topics(status, updated_at);
+CREATE TABLE IF NOT EXISTS notebook_entries (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id   INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    channel    TEXT NOT NULL DEFAULT 'web',
+    entry_type TEXT NOT NULL DEFAULT 'note'
+               CHECK(entry_type IN ('request', 'decision', 'dispatch', 'progress', 'result', 'interrupt', 'note')),
+    content    TEXT NOT NULL,
+    refs       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_notebook_entries_topic ON notebook_entries(topic_id, id);
 `
 	for _, stmt := range strings.Split(script, ";") {
 		if s := strings.TrimSpace(stmt); s != "" {

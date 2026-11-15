@@ -96,6 +96,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tasks/{task_id}", s.handleTaskCancel)
 	mux.HandleFunc("GET /api/tasks", s.handleTaskList)
 
+	// 小满记事本（以主题为单位聚合事项全过程）
+	mux.HandleFunc("GET /api/notebook/topics", s.handleNotebookTopicList)
+	mux.HandleFunc("POST /api/notebook/topics", s.handleNotebookTopicCreate)
+	mux.HandleFunc("GET /api/notebook/topics/{id}", s.handleNotebookTopicDetail)
+	mux.HandleFunc("PATCH /api/notebook/topics/{id}", s.handleNotebookTopicPatch)
+	mux.HandleFunc("POST /api/notebook/topics/{id}/entries", s.handleNotebookEntryCreate)
+
 	// Agent session 管理
 	mux.HandleFunc("GET /api/agent_sessions", s.handleAgentSessionsList)
 	mux.HandleFunc("POST /api/agent_sessions/stop", s.handleAgentSessionStop)

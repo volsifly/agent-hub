@@ -133,11 +133,15 @@
   .att-link { font-size: 12px; margin-top: 4px; }
   .att-link a { color: var(--accent-deep); text-decoration: none; margin-right: 8px; }
 
-  /* 管理视图切换时隐藏问答界面元素（admin iframe 全屏覆盖） */
+  /* 管理/记事本视图切换时隐藏问答界面元素（对应 iframe 全屏覆盖） */
   body.admin-mode #chat, body.admin-mode #input-dock, body.admin-mode #file-chips,
   body.admin-mode #appbar { display: none; }
   #admin-view { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: none; }
   #admin-view iframe { width: 100%; height: 100%; border: none; }
+  body.notebook-mode #chat, body.notebook-mode #input-dock, body.notebook-mode #file-chips,
+  body.notebook-mode #appbar { display: none; }
+  #notebook-view { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: none; }
+  #notebook-view iframe { width: 100%; height: 100%; border: none; }
   /* 窄屏（≤720px）：状态组放不下时在 header 内整行折行（左对齐），不遮挡输入区、无横向滚动 */
   @media (max-width: 720px) {
     #appbar { padding: 8px 14px; row-gap: 4px; }
@@ -153,6 +157,7 @@
     <span class="brand-name">小满</span>
     <div id="view-tabs">
       <button id="tab-qa" class="active" onclick="switchView('qa')">问答</button>
+      <button id="tab-notebook" onclick="switchView('notebook')">记事本</button>
       <button id="tab-admin" onclick="switchView('admin')">管理</button>
     </div>
   </div>
@@ -171,6 +176,9 @@
 
 <!-- 管理视图：内嵌 /admin 管理页面（概览/任务/日志/Skills/记忆/渠道），首次切入才加载 -->
 <div id="admin-view"><iframe id="admin-frame" src="about:blank" title="小满管理页面"></iframe></div>
+
+<!-- 记事本视图：内嵌 /notebook.html（主题时间线），首次切入才加载 -->
+<div id="notebook-view"><iframe id="notebook-frame" src="about:blank" title="小满记事本"></iframe></div>
 
 <div id="input-dock">
   <input type="file" id="file-input" multiple style="display:none" />
@@ -581,19 +589,26 @@ loadAgents();
 // （事件产出：钩子汇报/邮件回复等增量进入线程）
 loadHistory();
 
-// ---------- 视图切换：问答 / 管理（同页切换，管理内嵌 /admin，首次切入才加载） ----------
+// ---------- 视图切换：问答 / 记事本 / 管理（同页切换，对应视图内嵌 iframe，首次切入才加载） ----------
 let adminLoaded = false;
+let notebookLoaded = false;
 function switchView(v) {
-  const admin = v === "admin";
-  document.body.classList.toggle("admin-mode", admin);
-  $("#tab-qa").classList.toggle("active", !admin);
-  $("#tab-admin").classList.toggle("active", admin);
-  $("#admin-view").style.display = admin ? "block" : "none";
-  if (admin && !adminLoaded) {
+  document.body.classList.toggle("admin-mode", v === "admin");
+  document.body.classList.toggle("notebook-mode", v === "notebook");
+  $("#tab-qa").classList.toggle("active", v === "qa");
+  $("#tab-notebook").classList.toggle("active", v === "notebook");
+  $("#tab-admin").classList.toggle("active", v === "admin");
+  $("#admin-view").style.display = v === "admin" ? "block" : "none";
+  $("#notebook-view").style.display = v === "notebook" ? "block" : "none";
+  if (v === "admin" && !adminLoaded) {
     $("#admin-frame").src = "/admin";  // 懒加载：不动问答页首屏速度
     adminLoaded = true;
   }
-  if (!admin) { loadAgents(); $("#input").focus(); }
+  if (v === "notebook" && !notebookLoaded) {
+    $("#notebook-frame").src = "/notebook.html";  // 懒加载
+    notebookLoaded = true;
+  }
+  if (v === "qa") { loadAgents(); $("#input").focus(); }
 }
 </script>
 </body>

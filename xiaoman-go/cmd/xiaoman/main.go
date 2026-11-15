@@ -360,21 +360,11 @@ func restartCheckMain(argv []string) int {
 	// （见 logs/restart_check.log 2026-11-15 07:59 段）。
 	probeTransport := http.DefaultTransport.(*http.Transport).Clone()
 	probeTransport.Proxy = nil
-	httpOK := func(base string) (bool, string) {
-		client := &http.Client{Timeout: 5 * time.Second, Transport: probeTransport}
-		resp, err := client.Get(strings.TrimRight(base, "/") + "/")
-		if err != nil {
-			return false, err.Error()
-		}
-		defer resp.Body.Close()
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return resp.StatusCode < 400, fmt.Sprintf("HTTP %d", resp.StatusCode)
-	}
-
-	base := *baseURL
-	if base == "" {
-		base = fmt.Sprintf("http://%s:%d", cfg.Host, cfg.Port)
-	}
+	probeClient := &http.Client{Timeout: 5 * time.Second, Transport: probeTransport}
+	// 探测候选地址：未显式指定 --base-url 时取配置监听地址（通配/回环写法
+	// 归一化为 127.0.0.1），并附加 127.0.0.1 兜底——LAN IP 漂移或配置过期时，
+	// 只要本机回环仍在监听（fe88980 起服务会补绑回环）就不会误报失败。
+	probeBases := probeCandidates(*baseURL, cfg.Host, cfg.Port)
 	started := *startEpoch
 	if started == 0 {
 		started = float64(time.Now().Unix())
@@ -398,11 +388,11 @@ func restartCheckMain(argv []string) int {
 		}
 	}
 	attempt := inherited + 1
-	logLine("=== 自检开始 attempt=%d/%d session=%s base=%s delay=%.0fs dry_run=%v pid=%d",
-		attempt, *attempts, *session, base, *delay, *dryRun, os.Getpid())
+	logLine("=== 自检开始 attempt=%d/%d session=%s candidates=%v delay=%.0fs dry_run=%v pid=%d",
+		attempt, *attempts, *session, probeBases, *delay, *dryRun, os.Getpid())
 	for attempt <= *attempts {
 		time.Sleep(time.Duration(*delay * float64(time.Second)))
-		ok, info := httpOK(base)
+		ok, info := probeAny(probeClient, probeBases)
 		elapsed := float64(time.Now().Unix()) - started
 		if ok {
 			logLine("探测成功（耗时 %.1fs）%s", elapsed, info)
@@ -434,6 +424,56 @@ func restartCheckMain(argv []string) int {
 			"诊断信息见 restart_check.log，可尝试人工重启恢复。", *attempts))
 	}
 	return 1
+}
+
+// probeCandidates 构造重启自检的探测地址候选列表。
+// 显式传入 baseURL（--base-url）时以其为唯一候选（指向外部实例时不宜引入
+// 本机地址造成误报）；否则取配置监听地址：通配/回环写法归一化为 127.0.0.1，
+// 具体 IP/主机名原样保留，并始终附加 127.0.0.1 兜底候选（去重）。
+func probeCandidates(baseURL, host string, port int) []string {
+	if strings.TrimSpace(baseURL) != "" {
+		return []string{strings.TrimRight(baseURL, "/")}
+	}
+	primary := host
+	switch {
+	case !needsLoopbackListener(host):
+		// 空值/0.0.0.0/::/localhost/127.0.0.1 等：探测本机回环即可
+		primary = "127.0.0.1"
+	case strings.Contains(primary, ":") && !strings.HasPrefix(primary, "["):
+		// 裸 IPv6 字面量需加方括号才能构成合法 URL
+		primary = "[" + primary + "]"
+	}
+	bases := []string{fmt.Sprintf("http://%s:%d", primary, port)}
+	if fallback := fmt.Sprintf("http://127.0.0.1:%d", port); bases[0] != fallback {
+		bases = append(bases, fallback)
+	}
+	return bases
+}
+
+// probeAny 依次探测候选地址：任一返回 2xx/3xx 即成功；全部失败时把每个
+// 候选的失败原因拼接返回，随「探测失败」写入 restart_check.log 便于诊断。
+func probeAny(client *http.Client, bases []string) (bool, string) {
+	reasons := make([]string, 0, len(bases))
+	for _, base := range bases {
+		ok, info := probeHTTP(client, base)
+		if ok {
+			return true, fmt.Sprintf("%s -> %s", base, info)
+		}
+		reasons = append(reasons, fmt.Sprintf("%s -> %s", base, info))
+	}
+	return false, strings.Join(reasons, "; ")
+}
+
+// probeHTTP 单地址探测：GET <base>/ ，2xx/3xx 视为存活。
+func probeHTTP(client *http.Client, base string) (bool, string) {
+	resp, err := client.Get(strings.TrimRight(base, "/") + "/")
+	if err != nil {
+		return false, err.Error()
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	// 2xx/3xx 均视为服务就绪（与旧 httpOK 判定一致）
+	return resp.StatusCode < 400, fmt.Sprintf("HTTP %d", resp.StatusCode)
 }
 
 // acpMain ACP 子命令（opcnode / omp 的 argv 模板入口；对应 acp_runner.main）。

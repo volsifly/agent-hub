@@ -354,8 +354,14 @@ func restartCheckMain(argv []string) int {
 		}
 		logLine("通知已写入 messages 表 session=%s channel=system（广播至已接入渠道）", *session)
 	}
+	// 自检探测的是本机/内网服务地址，必须绕过代理直连：生产进程环境曾带
+	// HTTP_PROXY=http://127.0.0.1:10808 且 NO_PROXY 未含内网 IP，Go 默认
+	// transport 会把探测请求交给本地代理黑洞，服务就绪后仍 5s 超时假失败
+	// （见 logs/restart_check.log 2026-11-15 07:59 段）。
+	probeTransport := http.DefaultTransport.(*http.Transport).Clone()
+	probeTransport.Proxy = nil
 	httpOK := func(base string) (bool, string) {
-		client := &http.Client{Timeout: 5 * time.Second}
+		client := &http.Client{Timeout: 5 * time.Second, Transport: probeTransport}
 		resp, err := client.Get(strings.TrimRight(base, "/") + "/")
 		if err != nil {
 			return false, err.Error()

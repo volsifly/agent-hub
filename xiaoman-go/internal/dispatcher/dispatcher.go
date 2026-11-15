@@ -420,18 +420,17 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 
 	t, err = utils.InferTool("notebook_write",
 		"小满记事本写入：以 topic_key 为单位，把一个事项的全过程归档到同一主题下。"+
-			"使用时机——①用户提出新事项/新需求：立即建档（新 topic_key + title，entry_type=request 记录用户交代要点）；"+
-			"②每次派发任务后：entry_type=dispatch（写明派给哪个 agent、任务是什么，refs 带 task_id）；"+
-			"③有阶段性进展：progress；④任务完成或失败：result（写明结果与关键产出，事项收尾时同时把 status 置为 done；失败可置 paused）；"+
-			"⑤执行被打断/用户叫停：interrupt；⑥用户追加修改、补充要求：request，做出关键决定：decision；"+
-			"⑦用户明确放弃：status=dropped。同一件事从头到尾必须用同一个 topic_key，"+
-			"保证同一事项落在同一主题下，可在网页「记事本」页签回溯。",
+			"应在以下时机自动调用，不要等用户要求——①用户提出新事项/新需求时：立即建档（新 topic_key + title，kind=需求 记录用户交代要点）；"+
+			"②每次派发任务后：kind=派发（写明派给哪个 agent、任务是什么，带 task_id）；"+
+			"③拿到阶段性进展时：kind=进展；④任务完成或失败时：kind=结果（写明结果与关键产出，事项收尾同时把 status 置为 已完成；被中止置 已中断；用户暂缓置 已搁置）；"+
+			"⑤执行被打断/用户叫停时：kind=中断；⑥恢复推进时：kind=恢复；⑦用户追加修改、补充要求时：kind=需求。"+
+			"同一件事从头到尾必须用同一个 topic_key，保证同一事项落在同一主题下，可在网页「记事本」页签回溯。",
 		d.notebookWrite)
 	add1(t, err, "notebook_write")
 	t, err = utils.InferTool("notebook_list",
 		"小满记事本查询：按更新时间倒序列出记事本主题（含状态、条目数、最新一条进展摘要）。"+
 			"当用户问「我一共交代过哪些事」「某件事进展到哪了」「之前那个任务结果如何」时调用；"+
-			"可按 status 过滤。需要某主题完整时间线时，提示用户在网页「记事本」页签查看。",
+			"可按 status（进行中/已完成/已中断/已搁置）与关键词过滤。需要某主题完整时间线时，提示用户在网页「记事本」页签查看。",
 		d.notebookList)
 	add1(t, err, "notebook_list")
 

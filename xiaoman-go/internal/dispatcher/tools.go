@@ -830,41 +830,38 @@ func (d *Dispatcher) dispatchCLI(req HandleRequest, agentName string, args dispa
 // ---------- 小满记事本（主题聚合的事项档案） ----------
 
 type notebookWriteArgs struct {
-	TopicKey  string `json:"topic_key" jsonschema:"主题稳定标识，同一事项从头到尾必须用同一个 key（如 agent-hub-ui-redesign），禁止同一事项换 key 重复建档"`
-	Title     string `json:"title" jsonschema:"主题标题（新事项建档时提供；已有主题追加条目时留空保留原值）"`
-	Status    string `json:"status" jsonschema:"可选，同步更新主题状态：active 进行中 / done 已完成 / paused 暂停 / dropped 放弃（留空不改）"`
-	EntryType string `json:"entry_type" jsonschema:"本次条目类型：request 用户交代/追加要求 / decision 关键决定 / dispatch 已派发任务 / progress 阶段性进展 / result 最终结果（成功或失败）/ interrupt 被打断或中止 / note 其它备注"`
-	Content   string `json:"content" jsonschema:"条目内容：这次发生了什么，简洁但信息完整（结果类要写明成功/失败与关键产出）"`
-	Refs      string `json:"refs" jsonschema:"可选，关联信息：task_id、commit sha、文件路径、agent 名等（文本或 JSON 字符串，原样存档）"`
-	Channel   string `json:"channel" jsonschema:"可选，来源渠道：web/dingtalk/wechat/email/scheduled/agent_hook，默认 web"`
+	TopicKey string `json:"topic_key" jsonschema:"主题稳定标识（slug），同一件事从头到尾必须用同一个 key（如 agent-hub-ui-redesign），禁止同一事项换 key 重复建档"`
+	Title    string `json:"title" jsonschema:"主题标题（新事项建档时提供；已有主题追加条目时留空保留原值）"`
+	Kind     string `json:"kind" jsonschema:"本次条目类型：需求（用户交代/追加要求）、派发（已派发任务）、进展（阶段性进展）、结果（最终结果，成功或失败）、中断（被打断/叫停）、恢复（继续推进）、备注（其它记录）；英文别名 request/dispatch/progress/result/interrupt/resume/note 亦可"`
+	Content  string `json:"content" jsonschema:"条目内容：这次发生了什么，简洁但信息完整（结果类要写明成功/失败与关键产出）"`
+	TaskID   string `json:"task_id" jsonschema:"可选，关联的任务 id（派发/结果类条目建议带上）"`
+	Agent    string `json:"agent" jsonschema:"可选，执行该任务的 agent 名（如 codex/claude/opcnode/omp）"`
+	Status   string `json:"status" jsonschema:"可选，同步更新主题状态：进行中/已完成/已中断/已搁置（英文别名 active/done/interrupted/paused 亦可；留空不改）"`
 }
 
-// notebookWrite 按 topic_key upsert 主题并追加一条条目。
-// 同一事项的全部过程（交代/决定/派发/进展/结果/中断）都落同一主题下，
+// notebookWrite 按 topic_key upsert 主题并追加一条条目（调度员视角 actor=xiaoman）。
+// 同一事项的全部过程（需求/派发/进展/结果/中断/恢复）都落同一主题下，
 // 事后可在网页「记事本」页签回溯完整时间线。
 func (d *Dispatcher) notebookWrite(_ context.Context, args notebookWriteArgs) (string, error) {
 	key := strings.TrimSpace(args.TopicKey)
 	if key == "" {
 		return "写入失败：topic_key 不能为空（同一事项必须始终用同一个 key）。", nil
 	}
-	entryType := strings.TrimSpace(args.EntryType)
-	if entryType == "" {
-		entryType = "note"
-	}
-	if !db.NotebookEntryTypes[entryType] {
-		return fmt.Sprintf("写入失败：entry_type 不合法：%s（可选 request/decision/dispatch/progress/result/interrupt/note）。", entryType), nil
+	kind, ok := db.NormalizeNotebookKind(args.Kind)
+	if !ok {
+		return fmt.Sprintf("写入失败：kind 不合法：%s（可选 需求/派发/进展/结果/中断/恢复/备注）。", args.Kind), nil
 	}
 	content := strings.TrimSpace(args.Content)
 	if content == "" {
 		return "写入失败：content 不能为空（写清楚这次发生了什么）。", nil
 	}
-	status := strings.TrimSpace(args.Status)
-	if status != "" && !db.NotebookStatuses[status] {
-		return fmt.Sprintf("写入失败：status 不合法：%s（可选 active/done/paused/dropped）。", status), nil
-	}
-	channel := strings.TrimSpace(args.Channel)
-	if channel == "" {
-		channel = "web"
+	status := ""
+	if strings.TrimSpace(args.Status) != "" {
+		st, ok := db.NormalizeNotebookStatus(args.Status)
+		if !ok {
+			return fmt.Sprintf("写入失败：status 不合法：%s（可选 进行中/已完成/已中断/已搁置）。", args.Status), nil
+		}
+		status = st
 	}
 	topic, err := d.database.UpsertNotebookTopicByKey(key, db.NotebookTopicUpdate{
 		Title: strPtr(args.Title), Status: strPtr(status),
@@ -872,24 +869,29 @@ func (d *Dispatcher) notebookWrite(_ context.Context, args notebookWriteArgs) (s
 	if err != nil {
 		return "记事本写入失败：" + err.Error(), nil
 	}
-	entry, err := d.database.InsertNotebookEntry(topic.ID, channel, entryType, content, args.Refs)
+	entry, err := d.database.InsertNotebookEntry(topic.ID, kind, content, args.TaskID, args.Agent, "xiaoman")
 	if err != nil {
 		return "记事本写入失败：" + err.Error(), nil
 	}
-	return fmt.Sprintf("已记入记事本：主题「%s」(#%d, key=%s, status=%s) 追加 %s 条目 #%d（%s）。同一事项请继续使用同一 topic_key。",
-		topic.Title, topic.ID, topic.Key, topic.Status, entryType, entry.ID, entry.CreatedAt), nil
+	return fmt.Sprintf("已记入记事本：主题「%s」(#%d, topic_key=%s, status=%s) 追加[%s]条目 #%d（%s）。同一事项请继续使用同一 topic_key。",
+		topic.Title, topic.ID, topic.TopicKey, topic.Status, kind, entry.ID, entry.Ts), nil
 }
 
 type notebookListArgs struct {
-	Status string `json:"status" jsonschema:"可选，按状态过滤：active 进行中 / done 已完成 / paused 暂停 / dropped 放弃，留空返回全部"`
-	Limit  int    `json:"limit" jsonschema:"可选，最多返回多少个主题（按更新时间倒序），默认 10，最大 50"`
+	Status  string `json:"status" jsonschema:"可选，按状态过滤：进行中/已完成/已中断/已搁置（英文别名 active/done/interrupted/paused 亦可），留空返回全部"`
+	Keyword string `json:"keyword" jsonschema:"可选，关键词，模糊匹配主题标题与 topic_key"`
+	Limit   int    `json:"limit" jsonschema:"可选，最多返回多少个主题（按更新时间倒序），默认 10，最大 50"`
 }
 
-// notebookList 按更新时间倒序列出记事本主题（含条目数与最新进展摘要）。
+// notebookList 按更新时间倒序列出记事本主题（含状态、条目数与最新条目摘要）。
 func (d *Dispatcher) notebookList(_ context.Context, args notebookListArgs) (string, error) {
-	status := strings.TrimSpace(args.Status)
-	if status != "" && !db.NotebookStatuses[status] {
-		return fmt.Sprintf("查询失败：status 不合法：%s（可选 active/done/paused/dropped）。", status), nil
+	status := ""
+	if strings.TrimSpace(args.Status) != "" {
+		st, ok := db.NormalizeNotebookStatus(args.Status)
+		if !ok {
+			return fmt.Sprintf("查询失败：status 不合法：%s（可选 进行中/已完成/已中断/已搁置）。", args.Status), nil
+		}
+		status = st
 	}
 	limit := args.Limit
 	if limit <= 0 {
@@ -898,23 +900,20 @@ func (d *Dispatcher) notebookList(_ context.Context, args notebookListArgs) (str
 	if limit > 50 {
 		limit = 50
 	}
-	topics, err := d.database.ListNotebookTopics(status, "", limit)
+	topics, err := d.database.ListNotebookTopics(status, args.Keyword, limit)
 	if err != nil {
 		return "", err
 	}
 	if len(topics) == 0 {
-		return "（记事本还没有主题。用户交代新事项时用 notebook_write 建档并记 request 条目。）", nil
+		return "（记事本还没有匹配的主题。用户交代新事项时用 notebook_write 建档并记一条「需求」条目。）", nil
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "记事本 %d 个主题（按更新时间倒序）：\n", len(topics))
 	for _, t := range topics {
-		fmt.Fprintf(&b, "\n- #%d [%s] %s\n  key=%s ｜ %d 条记录 ｜ 建档 %s ｜ 更新 %s\n",
-			t.ID, t.Status, t.Title, t.Key, t.EntryCount, t.CreatedAt, t.UpdatedAt)
-		if strings.TrimSpace(t.Summary) != "" {
-			fmt.Fprintf(&b, "  摘要：%s\n", truncateRunes(t.Summary, 160))
-		}
+		fmt.Fprintf(&b, "\n- #%d [%s] %s\n  topic_key=%s ｜ %d 条记录 ｜ 建档 %s ｜ 更新 %s\n",
+			t.ID, t.Status, t.Title, t.TopicKey, t.EntryCount, t.CreatedAt, t.UpdatedAt)
 		if t.LastEntryContent != "" {
-			fmt.Fprintf(&b, "  最新[%s@%s]：%s\n", t.LastEntryType, t.LastEntryAt,
+			fmt.Fprintf(&b, "  最新[%s@%s]：%s\n", t.LastEntryKind, t.LastEntryAt,
 				truncateRunes(t.LastEntryContent, 160))
 		}
 	}

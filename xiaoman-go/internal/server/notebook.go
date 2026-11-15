@@ -1,16 +1,15 @@
-// notebook.go 小满记事本 API（挂在既有 HTTP 服务上）：
+// notebook.go 小满记事本 API（挂在既有 HTTP 服务上，沿用现有 JSON 风格）：
 //
-//	GET   /api/notebook/topics            主题列表（status/q/limit 过滤，updated_at 倒序）
-//	POST  /api/notebook/topics            建主题（按 key upsert，同 key 不重复建档）
-//	GET   /api/notebook/topics/{id}       主题详情 + 完整时间线
-//	PATCH /api/notebook/topics/{id}       改标题/状态/标签/摘要
-//	POST  /api/notebook/topics/{id}/entries  追加条目
+//	POST   /api/notebook/entry        追加一条时间线条目（topic_key 不存在则自动建档）
+//	GET    /api/notebook/topics       主题列表（status 过滤 + keyword 搜索，updated_at 倒序）
+//	GET    /api/notebook/topic?key=   单主题全量时间线
+//	POST   /api/notebook/topic        更新主题标题/状态（按 topic_key）
+//	DELETE /api/notebook/topic?key=   删除主题（连同全部条目）
 package server
 
 import (
 	"encoding/json"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"xiaoman/internal/db"
@@ -28,36 +27,109 @@ func nbStrPtr(s string) *string {
 // notebookTopicView 主题出参（含条目数与最新条目摘要）。
 func notebookTopicView(t db.NotebookTopic) map[string]any {
 	return map[string]any{
-		"id": t.ID, "key": t.Key, "title": t.Title, "status": t.Status,
-		"tags": t.Tags, "summary": t.Summary,
-		"created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
+		"id": t.ID, "topic_key": t.TopicKey, "title": t.Title,
+		"status": t.Status, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
 		"entry_count": t.EntryCount,
 		"last_entry": map[string]any{
-			"created_at": t.LastEntryAt, "entry_type": t.LastEntryType,
-			"content": t.LastEntryContent,
+			"ts": t.LastEntryAt, "kind": t.LastEntryKind, "content": t.LastEntryContent,
 		},
 	}
 }
 
-// notebookPathID 解析路径里的主题 id。
-func notebookPathID(r *http.Request) (int64, bool) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id <= 0 {
-		return 0, false
+// normalizeActor actor 归一：只允许 user / xiaoman（空缺省 user）。
+func normalizeActor(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "user", true
 	}
-	return id, true
+	if s == "user" || s == "xiaoman" {
+		return s, true
+	}
+	return s, false
 }
 
-// handleNotebookTopicList GET /api/notebook/topics?status=&q=&limit=
-func (s *Server) handleNotebookTopicList(w http.ResponseWriter, r *http.Request) {
-	status := strings.TrimSpace(r.URL.Query().Get("status"))
-	if status != "" && !db.NotebookStatuses[status] {
-		errJSON(w, 400, "status 不合法（可选 active/done/paused/dropped）")
+// handleNotebookEntryCreate POST /api/notebook/entry
+// 追加一条时间线条目；topic_key 不存在时自动建档（title 可选，缺省用 key）。
+// 可选 status 同步更新主题状态（如事项收尾置「已完成」）。
+func (s *Server) handleNotebookEntryCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TopicKey string `json:"topic_key"`
+		Title    string `json:"title"`
+		Kind     string `json:"kind"`
+		Content  string `json:"content"`
+		TaskID   string `json:"task_id"`
+		Agent    string `json:"agent"`
+		Actor    string `json:"actor"`
+		Status   string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
 		return
 	}
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	req.TopicKey = strings.TrimSpace(req.TopicKey)
+	if req.TopicKey == "" {
+		errJSON(w, 400, "topic_key 不能为空（同一事项用同一 topic_key 归档）")
+		return
+	}
+	kind, ok := db.NormalizeNotebookKind(req.Kind)
+	if !ok {
+		errJSON(w, 400, "kind 不合法（可选 需求/派发/进展/结果/中断/恢复/备注，英文别名亦可）")
+		return
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		errJSON(w, 400, "content 不能为空")
+		return
+	}
+	actor, ok := normalizeActor(req.Actor)
+	if !ok {
+		errJSON(w, 400, "actor 不合法（可选 user/xiaoman）")
+		return
+	}
+	status := ""
+	if req.Status != "" {
+		st, ok := db.NormalizeNotebookStatus(req.Status)
+		if !ok {
+			errJSON(w, 400, "status 不合法（可选 进行中/已完成/已中断/已搁置，英文别名亦可）")
+			return
+		}
+		status = st
+	}
+	// 自动建档：同 key upsert；title/status 仅在提供时覆盖
+	topic, err := s.database.UpsertNotebookTopicByKey(req.TopicKey, db.NotebookTopicUpdate{
+		Title: nbStrPtr(req.Title), Status: nbStrPtr(status),
+	})
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	entry, err := s.database.InsertNotebookEntry(topic.ID, kind, req.Content, req.TaskID, req.Agent, actor)
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "topic": notebookTopicView(*topic), "entry": entry,
+	})
+}
+
+// handleNotebookTopicList GET /api/notebook/topics?status=&keyword=&limit=
+// （keyword 兼容别名 q；支持状态过滤与标题/key 关键词搜索）
+func (s *Server) handleNotebookTopicList(w http.ResponseWriter, r *http.Request) {
+	status := ""
+	if raw := strings.TrimSpace(r.URL.Query().Get("status")); raw != "" {
+		st, ok := db.NormalizeNotebookStatus(raw)
+		if !ok {
+			errJSON(w, 400, "status 不合法（可选 进行中/已完成/已中断/已搁置，英文别名亦可）")
+			return
+		}
+		status = st
+	}
+	keyword := strings.TrimSpace(r.URL.Query().Get("keyword"))
+	if keyword == "" {
+		keyword = strings.TrimSpace(r.URL.Query().Get("q"))
+	}
 	limit := clampInt(queryInt(r, "limit", 50), 1, 200)
-	topics, err := s.database.ListNotebookTopics(status, q, limit)
+	topics, err := s.database.ListNotebookTopics(status, keyword, limit)
 	if err != nil {
 		errJSON(w, 500, err.Error())
 		return
@@ -68,62 +140,27 @@ func (s *Server) handleNotebookTopicList(w http.ResponseWriter, r *http.Request)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"total_shown": len(views), "limit": limit,
-		"status": status, "q": q, "topics": views,
+		"status": status, "keyword": keyword, "topics": views,
 	})
 }
 
-// handleNotebookTopicCreate POST /api/notebook/topics（按 key upsert）
-func (s *Server) handleNotebookTopicCreate(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Key     string `json:"key"`
-		Title   string `json:"title"`
-		Status  string `json:"status"`
-		Tags    string `json:"tags"`
-		Summary string `json:"summary"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		errJSON(w, 400, "请求体必须是 JSON")
-		return
-	}
-	req.Key = strings.TrimSpace(req.Key)
-	if req.Key == "" {
-		errJSON(w, 400, "key 不能为空（同一事项用同一 key upsert，不重复建档）")
-		return
-	}
-	if req.Status != "" && !db.NotebookStatuses[req.Status] {
-		errJSON(w, 400, "status 不合法（可选 active/done/paused/dropped）")
-		return
-	}
-	topic, err := s.database.UpsertNotebookTopicByKey(req.Key, db.NotebookTopicUpdate{
-		Title:   nbStrPtr(req.Title),
-		Status:  nbStrPtr(req.Status),
-		Tags:    nbStrPtr(req.Tags),
-		Summary: nbStrPtr(req.Summary),
-	})
-	if err != nil {
-		errJSON(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "topic": notebookTopicView(*topic)})
-}
-
-// handleNotebookTopicDetail GET /api/notebook/topics/{id}（详情 + 时间线）
+// handleNotebookTopicDetail GET /api/notebook/topic?key=xxx（单主题全量时间线，旧→新）
 func (s *Server) handleNotebookTopicDetail(w http.ResponseWriter, r *http.Request) {
-	id, ok := notebookPathID(r)
-	if !ok {
-		errJSON(w, 400, "topic id 不合法")
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	if key == "" {
+		errJSON(w, 400, "key 不能为空（用法：/api/notebook/topic?key=xxx）")
 		return
 	}
-	topic, err := s.database.GetNotebookTopicByID(id)
+	topic, err := s.database.GetNotebookTopicByKey(key)
 	if err != nil {
 		errJSON(w, 500, err.Error())
 		return
 	}
 	if topic == nil {
-		errJSON(w, 404, "主题不存在")
+		errJSON(w, 404, "主题不存在："+key)
 		return
 	}
-	entries, err := s.database.ListNotebookEntries(id, 1000)
+	entries, err := s.database.ListNotebookEntries(topic.ID, 1000)
 	if err != nil {
 		errJSON(w, 500, err.Error())
 		return
@@ -132,89 +169,80 @@ func (s *Server) handleNotebookTopicDetail(w http.ResponseWriter, r *http.Reques
 		entries = []db.NotebookEntry{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"topic": notebookTopicView(*topic), "entries": entries,
+		"ok": true, "topic": notebookTopicView(*topic), "entries": entries,
 	})
 }
 
-// handleNotebookTopicPatch PATCH /api/notebook/topics/{id}（改标题/状态/标签/摘要）
-func (s *Server) handleNotebookTopicPatch(w http.ResponseWriter, r *http.Request) {
-	id, ok := notebookPathID(r)
-	if !ok {
-		errJSON(w, 400, "topic id 不合法")
-		return
-	}
+// handleNotebookTopicUpdate POST /api/notebook/topic（更新主题标题/状态，PATCH 语义）
+func (s *Server) handleNotebookTopicUpdate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Title   *string `json:"title"`
-		Status  *string `json:"status"`
-		Tags    *string `json:"tags"`
-		Summary *string `json:"summary"`
+		TopicKey string  `json:"topic_key"`
+		Key      string  `json:"key"` // 兼容别名
+		Title    *string `json:"title"`
+		Status   *string `json:"status"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		errJSON(w, 400, "请求体必须是 JSON")
 		return
 	}
+	key := strings.TrimSpace(req.TopicKey)
+	if key == "" {
+		key = strings.TrimSpace(req.Key)
+	}
+	if key == "" {
+		errJSON(w, 400, "topic_key 不能为空")
+		return
+	}
+	status := ""
 	if req.Status != nil {
-		st := strings.TrimSpace(*req.Status)
-		if st != "" && !db.NotebookStatuses[st] {
-			errJSON(w, 400, "status 不合法（可选 active/done/paused/dropped）")
+		st, ok := db.NormalizeNotebookStatus(*req.Status)
+		if !ok {
+			errJSON(w, 400, "status 不合法（可选 进行中/已完成/已中断/已搁置，英文别名亦可）")
 			return
 		}
+		status = st
 	}
-	topic, err := s.database.UpdateNotebookTopicByID(id, db.NotebookTopicUpdate{
-		Title: req.Title, Status: req.Status, Tags: req.Tags, Summary: req.Summary,
+	if req.Title == nil && req.Status == nil {
+		errJSON(w, 400, "title / status 至少提供一项")
+		return
+	}
+	topic, err := s.database.UpdateNotebookTopicByKey(key, db.NotebookTopicUpdate{
+		Title: nbStrPtr(derefStr(req.Title)), Status: nbStrPtr(status),
 	})
 	if err != nil {
 		errJSON(w, 500, err.Error())
 		return
 	}
 	if topic == nil {
-		errJSON(w, 404, "主题不存在")
+		errJSON(w, 404, "主题不存在："+key)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "topic": notebookTopicView(*topic)})
 }
 
-// handleNotebookEntryCreate POST /api/notebook/topics/{id}/entries（追加条目）
-func (s *Server) handleNotebookEntryCreate(w http.ResponseWriter, r *http.Request) {
-	id, ok := notebookPathID(r)
-	if !ok {
-		errJSON(w, 400, "topic id 不合法")
+// handleNotebookTopicDelete DELETE /api/notebook/topic?key=xxx（删除主题连同条目）
+func (s *Server) handleNotebookTopicDelete(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	if key == "" {
+		errJSON(w, 400, "key 不能为空（用法：/api/notebook/topic?key=xxx）")
 		return
 	}
-	var req struct {
-		Channel   string `json:"channel"`
-		EntryType string `json:"entry_type"`
-		Content   string `json:"content"`
-		Refs      string `json:"refs"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		errJSON(w, 400, "请求体必须是 JSON")
-		return
-	}
-	if strings.TrimSpace(req.Content) == "" {
-		errJSON(w, 400, "content 不能为空")
-		return
-	}
-	if req.EntryType == "" {
-		req.EntryType = "note"
-	}
-	if !db.NotebookEntryTypes[req.EntryType] {
-		errJSON(w, 400, "entry_type 不合法（可选 request/decision/dispatch/progress/result/interrupt/note）")
-		return
-	}
-	topic, err := s.database.GetNotebookTopicByID(id)
+	deleted, err := s.database.DeleteNotebookTopic(key)
 	if err != nil {
 		errJSON(w, 500, err.Error())
 		return
 	}
-	if topic == nil {
-		errJSON(w, 404, "主题不存在")
+	if !deleted {
+		errJSON(w, 404, "主题不存在："+key)
 		return
 	}
-	entry, err := s.database.InsertNotebookEntry(id, req.Channel, req.EntryType, req.Content, req.Refs)
-	if err != nil {
-		errJSON(w, 500, err.Error())
-		return
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": true, "topic_key": key})
+}
+
+// derefStr 指针字符串解引用（nil → 空串）。
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "entry": entry})
+	return *p
 }

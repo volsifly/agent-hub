@@ -177,7 +177,7 @@
 <!-- 管理视图：内嵌 /admin 管理页面（概览/任务/日志/Skills/记忆/渠道），首次切入才加载 -->
 <div id="admin-view"><iframe id="admin-frame" src="about:blank" title="小满管理页面"></iframe></div>
 
-<!-- 记事本视图：内嵌 /notebook.html（主题时间线），首次切入才加载 -->
+<!-- 记事本视图：内嵌 /notebook（主题时间线），首次切入才加载 -->
 <div id="notebook-view"><iframe id="notebook-frame" src="about:blank" title="小满记事本"></iframe></div>
 
 <div id="input-dock">
@@ -605,7 +605,7 @@ function switchView(v) {
     adminLoaded = true;
   }
   if (v === "notebook" && !notebookLoaded) {
-    $("#notebook-frame").src = "/notebook.html";  // 懒加载
+    $("#notebook-frame").src = "/notebook";  // 懒加载
     notebookLoaded = true;
   }
   if (v === "qa") { loadAgents(); $("#input").focus(); }

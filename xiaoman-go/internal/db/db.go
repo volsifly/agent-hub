@@ -198,26 +198,25 @@ CREATE TABLE IF NOT EXISTS scheduled_job_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_job ON scheduled_job_runs(job_id, id);
 CREATE TABLE IF NOT EXISTS notebook_topics (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    key        TEXT NOT NULL UNIQUE,
-    title      TEXT NOT NULL DEFAULT '',
-    status     TEXT NOT NULL DEFAULT 'active'
-               CHECK(status IN ('active', 'done', 'paused', 'dropped')),
-    tags       TEXT NOT NULL DEFAULT '',
-    summary    TEXT NOT NULL DEFAULT '',
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_key TEXT NOT NULL UNIQUE,
+    title     TEXT NOT NULL DEFAULT '',
+    status    TEXT NOT NULL DEFAULT '进行中'
+              CHECK(status IN ('进行中', '已完成', '已中断', '已搁置')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_notebook_topics_updated ON notebook_topics(status, updated_at);
 CREATE TABLE IF NOT EXISTS notebook_entries (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    topic_id   INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
-    channel    TEXT NOT NULL DEFAULT 'web',
-    entry_type TEXT NOT NULL DEFAULT 'note'
-               CHECK(entry_type IN ('request', 'decision', 'dispatch', 'progress', 'result', 'interrupt', 'note')),
-    content    TEXT NOT NULL,
-    refs       TEXT NOT NULL DEFAULT ''
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id INTEGER NOT NULL,
+    ts       TEXT NOT NULL,
+    kind     TEXT NOT NULL DEFAULT '备注'
+             CHECK(kind IN ('需求', '派发', '进展', '结果', '中断', '恢复', '备注')),
+    content  TEXT NOT NULL,
+    task_id  TEXT NOT NULL DEFAULT '',
+    agent    TEXT NOT NULL DEFAULT '',
+    actor    TEXT NOT NULL DEFAULT 'user'
 );
 CREATE INDEX IF NOT EXISTS idx_notebook_entries_topic ON notebook_entries(topic_id, id);
 `

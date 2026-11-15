@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -66,6 +67,9 @@ func (s *Server) adminHandler() http.Handler {
 	// 管理页 HTML（单文件原生 HTML/JS/CSS，已迁入 Go 版 static 目录）
 	adminHTML := filepath.Join(s.cfg.StaticDir, "admin.html")
 	page := func(w http.ResponseWriter, r *http.Request) {
+		if _, err := os.Stat(adminHTML); err != nil {
+			log.Printf("[admin] admin.html 缺失: %s（%v）", adminHTML, err)
+		}
 		http.ServeFile(w, r, adminHTML)
 	}
 	mux.HandleFunc("GET /admin", guard(page))

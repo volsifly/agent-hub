@@ -4,6 +4,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -140,6 +141,9 @@ func (s *Server) serveStatic(fs http.Handler) http.Handler {
 		}
 		full := filepath.Join(s.cfg.StaticDir, filepath.Clean("/"+r.URL.Path))
 		if st, err := os.Stat(full); err != nil || st.IsDir() {
+			// 保留 index.html 兜底（前端单页刷新场景），但留下明确告警，
+			// 避免静态资源缺失被 200 回退掩盖成难排查的"页面内容不对"。
+			log.Printf("[static] 静态资源缺失 path=%s static_dir=%s，已回退 index.html", r.URL.Path, s.cfg.StaticDir)
 			w.Header().Set("Cache-Control", "no-store")
 			http.ServeFile(w, r, filepath.Join(s.cfg.StaticDir, "index.html"))
 			return

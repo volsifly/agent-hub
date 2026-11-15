@@ -3,152 +3,45 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>小满（Xiaoman）— 事件接口说明</title>
+<title>小满（Xiaoman）— 事件接口说明（已并入管理页）</title>
+<meta http-equiv="refresh" content="3;url=/admin#events">
 <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
 <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 64x64">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
   :root {
-    --bg: #F5F7FB; --panel: #FFFFFF; --panel2: #F1F5F9; --border: #E2E8F0;
-    --text: #1E293B; --muted: #64748B; --accent: #3B82F6; --accent2: #7C6CEF;
-    --ok: #16A34A; --bad: #DC2626;
-    --accent-deep: #2563EB;
-    --shadow: 0 1px 2px rgba(15,23,42,.05);
-    --mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+    --bg: #F5F7FB; --panel: #FFFFFF; --border: #E2E8F0;
+    --text: #1E293B; --muted: #64748B; --accent: #3B82F6; --accent-deep: #2563EB;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--text); font: 14px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; padding: 24px 16px 60px; }
-  .wrap { max-width: 860px; margin: 0 auto; }
-  h1 { font-size: 20px; margin-bottom: 4px; }
-  h2 { font-size: 15px; margin-bottom: 10px; }
-  .sub { color: var(--muted); font-size: 12.5px; margin-bottom: 20px; }
-  .sub a { color: var(--accent-deep, var(--accent)); text-decoration: none; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 18px; box-shadow: var(--shadow, 0 1px 2px rgba(15,23,42,.05)); overflow: hidden; }
-  .card .desc { color: var(--muted); font-size: 12.5px; margin-bottom: 12px; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 8px; }
-  th, td { text-align: left; vertical-align: top; border-bottom: 1px solid #EDF1F6; padding: 12px 14px; }
-  th { background: #F8FAFC; color: var(--muted); font-weight: 550; font-size: 11px; white-space: nowrap; border-bottom: 1px solid var(--border); }
-  tr:last-child td { border-bottom: none; }
-  code { font-family: var(--mono); font-size: 12px; background: var(--panel2); border-radius: 4px; padding: 2px 6px; }
-  pre { font-family: var(--mono); font-size: 12px; background: var(--panel2); color: #475569; border: 1px solid var(--border);
-        border-radius: 7px; padding: 12px 14px; overflow-x: auto; white-space: pre; margin-bottom: 10px; }
-  pre code { background: none; color: inherit; padding: 0; }
-  .req { color: var(--bad); font-weight: 600; }
-  .opt { color: var(--muted); }
-  .ok-text { color: var(--ok); }
-  .bad-text { color: var(--bad); }
+  body { background: var(--bg); color: var(--text);
+         font: 14px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .wrap { max-width: 640px; margin: 18vh auto 0; background: var(--panel);
+          border: 1px solid var(--border); border-radius: 12px; padding: 26px 28px;
+          box-shadow: 0 1px 2px rgba(15,23,42,.05); text-align: center; }
+  h1 { font-size: 17px; margin-bottom: 8px; }
+  p { color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+  a { color: var(--accent-deep); text-decoration: none; font-weight: 550; }
+  a:hover { color: var(--accent); }
+  .count { font-size: 11px; color: var(--muted); margin-top: 10px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>事件接口说明</h1>
-  <div class="sub">向小满（Xiaoman）推送外部事件的通用 HTTP 接口；事件会进入既有事件总线由调度员处理。 <a href="/">← 返回对话页</a> · <a href="/admin#settings">管理与设置</a></div>
-
-  <div class="card">
-    <h2>接口概览</h2>
-    <div class="desc">接收即落库（<code>event_logs</code> 表，可在 <code>GET /api/events</code> 查询），随后投入内部事件总线走与 <code>system</code> 事件一致的处理链路（配置了调度 LLM 时由调度员判断是否向用户转达）。</div>
-    <table>
-      <tr><th>项目</th><th>值</th></tr>
-      <tr><td>接口地址</td><td><code>POST /api/events</code></td></tr>
-      <tr><td>请求头</td><td><code>Content-Type: application/json</code></td></tr>
-      <tr><td>查询记录</td><td><code>GET /api/events?limit=50&amp;event_name=xxx</code>（新→旧）</td></tr>
-    </table>
-  </div>
-
-  <div class="card">
-    <h2>请求体字段</h2>
-    <table>
-      <tr><th>字段名</th><th>类型</th><th>必填</th><th>含义</th><th>示例</th></tr>
-      <tr><td><code>event_name</code></td><td>string</td><td class="req">必填</td><td>事件名字，≤100 字符</td><td><code>"部署完成"</code></td></tr>
-      <tr><td><code>content</code></td><td>string</td><td class="req">必填</td><td>事件内容正文，≤20000 字符</td><td><code>"v1.2.3 已发布到生产环境"</code></td></tr>
-      <tr><td><code>channel</code></td><td>string</td><td class="opt">可选</td><td>推送来源渠道（web / dingtalk / email / api 等），缺省 <code>api</code>，≤40 字符</td><td><code>"ci"</code></td></tr>
-      <tr><td><code>type</code></td><td>string</td><td class="opt">可选</td><td>内部事件类型：user_message / task_completed / email / system，缺省 <code>system</code></td><td><code>"system"</code></td></tr>
-      <tr><td><code>source</code></td><td>string</td><td class="opt">可选</td><td>更细的来源标识，≤120 字符</td><td><code>"github-actions"</code></td></tr>
-      <tr><td><code>timestamp</code></td><td>number|string</td><td class="opt">可选</td><td>事件时间：epoch 秒或 ISO 字符串；缺省用服务端当前时间</td><td><code>1762750000</code> 或 <code>"2026-11-10T10:00:00"</code></td></tr>
-      <tr><td><code>session_id</code></td><td>string</td><td class="opt">可选</td><td>归属会话（事件处理与回执落库位置），缺省 <code>default</code></td><td><code>"default"</code></td></tr>
-      <tr><td><code>payload</code></td><td>object</td><td class="opt">可选</td><td>可扩展的原始负载（dict），随事件透传给调度员</td><td><code>{"build_id": "b-42"}</code></td></tr>
-      <tr><td><code>metadata</code></td><td>object</td><td class="opt">可选</td><td>可扩展元数据（dict），与 payload 一并存入 event_logs.metadata</td><td><code>{"env": "prod"}</code></td></tr>
-    </table>
-  </div>
-
-  <div class="card">
-    <h2>调用示例</h2>
-    <div class="desc">curl：</div>
-<pre>curl -s -X POST http://192.168.27.4:8058/api/events \
-  -H "Content-Type: application/json" \
-  -d '{
-    "event_name": "部署完成",
-    "content": "v1.2.3 已发布到生产环境",
-    "channel": "ci",
-    "source": "github-actions",
-    "payload": {"build_id": "b-42"}
-  }'</pre>
-    <div class="desc">Go（net/http）：</div>
-<pre>package main
-
-import (
-    "bytes"
-    "net/http"
-)
-
-func main() {
-    body := []byte(`{
-        "event_name": "部署完成",
-        "content": "v1.2.3 已发布到生产环境",
-        "channel": "ci",
-        "source": "github-actions"
-    }`)
-    req, _ := http.NewRequest(http.MethodPost,
-        "http://192.168.27.4:8058/api/events", bytes.NewReader(body))
-    req.Header.Set("Content-Type", "application/json")
-    resp, err := http.DefaultClient.Do(req)
-    if err != nil {
-        panic(err)
-    }
-    defer resp.Body.Close()
-}</pre>
-  </div>
-
-  <div class="card">
-    <h2>响应示例</h2>
-    <div class="desc"><span class="ok-text">成功（HTTP 200）</span>——返回事件 id 与接收状态：</div>
-<pre>{
-  "ok": true,
-  "event_id": 3,
-  "status": "accepted",
-  "type": "system",
-  "channel": "ci",
-  "session_id": "default",
-  "received_at": "2026-11-10T15:30:00"
-}</pre>
-    <div class="desc"><span class="bad-text">失败（HTTP 400）</span>——统一错误结构：</div>
-<pre>{
-  "ok": false,
-  "error": "content 不能为空"
-}</pre>
-    <table>
-      <tr><th>情况</th><th>说明</th></tr>
-      <tr><td><code>event_name</code> / <code>content</code> 为空</td><td>400，error 指明字段</td></tr>
-      <tr><td>字段超长</td><td>400（event_name≤100、content≤20000、channel/type≤40、source/session_id≤120）</td></tr>
-      <tr><td><code>type</code> 不在支持列表</td><td>400，error 列出可选值</td></tr>
-      <tr><td>请求体不是 JSON / 字段类型错误</td><td>400，error 指明原因</td></tr>
-      <tr><td>服务未启动</td><td>连接拒绝（curl 报 Connection refused）</td></tr>
-    </table>
-  </div>
-
-  <div class="card">
-    <h2>常见问题</h2>
-    <div class="desc">
-      ① 推送成功后事件去哪了？——先落 <code>event_logs</code> 表，再以完整事件对象进入事件总线（payload 扁平含 event_id / event_name / content / channel / source / timestamp / payload / metadata），由 <code>pipeline.handle_event</code> 与 system 事件同一入口消费。<br>
-      ② 谁决定要不要播报？——事件统一交调度员（LLM agent）判断是否播报及播报内容：回复 [静默] 则不打扰，否则经既有出站通道推送；LLM 不可用/调用失败时降级为简洁纯文本播报（「【事件】名称 · 渠道 · 内容摘要 · 来源」），不静默丢弃。<br>
-      ③ 相关开关（环境变量，重启生效，常量集中在 <code>xiaoman-go/internal/config/config.go</code> 的 <code>EXTERNAL_EVENT_*</code>）：<code>EXTERNAL_EVENT_AGENT_HANDLED=0</code> 关闭 agent 判断（回退纯文本播报）。程序层不做信息过滤与去重：所有事件全量透传给调度员，是否播报由调度员判断；仅当调度员自己回复「[静默]」时不推送。<br>
-      ④ agent 完成通知约定：event_name 为 task_completed / agent_completed / agent_done / agent_finish / agent_finished / agent_hook / hook_completed 且未显式指定 type 时，自动映射为 task_completed 走任务完成汇报链路。payload 建议字段：task_id（任务标识，便于台账关联）、agent、status（done/failed/timeout）、exit_code、duration_ms、output 或 output_tail（自动截尾 3000 字符）。小满默认不再自行监听 CLI 进程状态（AGENT_COMPLETION_EVENT_DRIVEN=1），本接口是完成通知唯一入口；hook 链路不可靠时可设 AGENT_COMPLETION_EVENT_DRIVEN=0 回退进程监听（不要两套同开，会重复汇报）。详见 docs/event-api.md。<br>
-      ⑥ 如何验证推送成功？——用 <code>GET /api/events</code> 查最近记录，确认 <code>event_name</code>、<code>content</code>、<code>channel</code>；或在对话页/历史接口看调度员转达。<br>
-      ⑦ timestamp 格式非法会怎样？——不报错，自动降级为服务端当前时间。<br>
-      ⑧ 接口监听内网地址 192.168.27.4（<code>AGENT_HUB_HOST</code> 可改），端口默认 8058（<code>AGENT_HUB_PORT</code>）。
-    </div>
-  </div>
+  <h1>事件接口说明已并入管理页</h1>
+  <p>页面即将跳转到 <a href="/admin#events">管理页 · 事件接口</a>（接口地址、字段、响应示例与可复制 curl 都在那里，内容按服务端实际路由核对过）。</p>
+  <div class="count" id="count">3 秒后自动跳转…</div>
 </div>
+<script>
+// 旧地址 /event-api.html → /admin#events（meta refresh 兜底，JS 立即跳转）
+try { setTimeout(() => location.replace("/admin#events"), 400); } catch (e) {}
+let left = 3;
+const el = document.getElementById("count");
+const timer = setInterval(() => {
+  left -= 1;
+  if (left <= 0) { clearInterval(timer); location.replace("/admin#events"); return; }
+  el.textContent = left + " 秒后自动跳转…";
+}, 1000);
+</script>
 </body>
 </html>

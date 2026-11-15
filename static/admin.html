@@ -136,6 +136,7 @@ td.ws-path { max-width:300px; word-break:break-all; }
     <button data-tab="skills">Skills</button>
     <button data-tab="memory">记忆</button>
     <button data-tab="channels">渠道</button>
+    <button data-tab="events">事件接口</button>
   </nav>
   <span class="dim" id="clock"></span>
 </header>
@@ -384,6 +385,121 @@ td.ws-path { max-width:300px; word-break:break-all; }
       </div>
     </div>
   </section>
+
+  <section id="tab-events" class="hidden">
+    <div class="card">
+      <div class="row"><b>事件接口（POST /api/events）</b>
+        <span class="dim">外部系统向小满推送事件的通用入口；接收即落 <code>event_logs</code> 表，随后进入事件总线由调度员处理。原独立页 /event-api.html 已重定向到本标签。内容已按服务端实际注册路由核对（见下方差异说明）。</span></div>
+      <table>
+        <tr><th>项目</th><th>值</th></tr>
+        <tr><td>推送事件</td><td><code>POST /api/events</code>（请求头 <code>Content-Type: application/json</code>）</td></tr>
+        <tr><td>查询记录</td><td><code>GET /api/events?limit=50&amp;event_name=xxx</code>（新→旧；limit 取 1–200，默认 50）</td></tr>
+        <tr><td>落库</td><td><code>event_logs</code> 表（可在上方「概览」的最近事件中查看）</td></tr>
+        <tr><td>处理链路</td><td>与 <code>system</code> 事件同一入口；配置调度 LLM 时由调度员判断是否向用户转达（回复「[静默]」则不打扰）</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <div class="row"><b>请求体字段</b></div>
+      <table>
+        <tr><th>字段名</th><th>类型</th><th>必填</th><th>含义</th><th>示例</th></tr>
+        <tr><td><code>event_name</code></td><td>string</td><td class="req">必填</td><td>事件名字，≤100 字符</td><td><code>"部署完成"</code></td></tr>
+        <tr><td><code>content</code></td><td>string</td><td class="req">必填</td><td>事件内容正文，≤20000 字符</td><td><code>"v1.2.3 已发布到生产环境"</code></td></tr>
+        <tr><td><code>channel</code></td><td>string</td><td class="opt">可选</td><td>推送来源渠道（web / dingtalk / email / api 等），缺省 <code>api</code>，≤40 字符</td><td><code>"ci"</code></td></tr>
+        <tr><td><code>type</code></td><td>string</td><td class="opt">可选</td><td>内部事件类型：user_message / task_completed / email / system，缺省 <code>system</code>；不在支持列表返回 400</td><td><code>"system"</code></td></tr>
+        <tr><td><code>source</code></td><td>string</td><td class="opt">可选</td><td>更细的来源标识，≤120 字符</td><td><code>"github-actions"</code></td></tr>
+        <tr><td><code>timestamp</code></td><td>number|string</td><td class="opt">可选</td><td>事件时间：epoch 秒，或 <code>2006-01-02T15:04:05</code> / RFC3339 字符串；缺省或非法时用服务端当前时间</td><td><code>1762750000</code></td></tr>
+        <tr><td><code>session_id</code></td><td>string</td><td class="opt">可选（兼容保留）</td><td>⚠️ 服务端当前会忽略该入参：事件统一归入共享会话（default）</td><td><code>"default"</code></td></tr>
+        <tr><td><code>payload</code></td><td>object</td><td class="opt">可选</td><td>可扩展的原始负载（dict），随事件透传给调度员；提供 agent 会话 id 时按 cli_session_id 落库</td><td><code>{"build_id": "b-42"}</code></td></tr>
+        <tr><td><code>metadata</code></td><td>object</td><td class="opt">可选</td><td>可扩展元数据（dict），与 payload 一并存入 event_logs.metadata</td><td><code>{"env": "prod"}</code></td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <div class="row"><b>调用示例</b>
+        <button class="act" onclick="copyPre(this)">复制 curl</button></div>
+      <pre>curl -s -X POST http://192.168.27.4:8058/api/events \
+  -H "Content-Type: application/json" \
+  -d '{
+    "event_name": "部署完成",
+    "content": "v1.2.3 已发布到生产环境",
+    "channel": "ci",
+    "source": "github-actions",
+    "payload": {"build_id": "b-42"}
+  }'</pre>
+      <div class="row"><b>Go（net/http）</b>
+        <button class="act" onclick="copyPre(this)">复制 Go</button></div>
+      <pre>package main
+
+import (
+    "bytes"
+    "net/http"
+)
+
+func main() {
+    body := []byte(`{
+        "event_name": "部署完成",
+        "content": "v1.2.3 已发布到生产环境",
+        "channel": "ci",
+        "source": "github-actions"
+    }`)
+    req, _ := http.NewRequest(http.MethodPost,
+        "http://192.168.27.4:8058/api/events", bytes.NewReader(body))
+    req.Header.Set("Content-Type", "application/json")
+    resp, err := http.DefaultClient.Do(req)
+    if err != nil {
+        panic(err)
+    }
+    defer resp.Body.Close()
+}</pre>
+    </div>
+    <div class="card">
+      <div class="row"><b>响应示例</b></div>
+      <div class="dim" style="margin-bottom:8px"><span style="color:var(--ok)">成功（HTTP 200）</span>——返回事件 id 与接收状态：</div>
+      <pre>{
+  "ok": true,
+  "event_id": 3,
+  "status": "accepted",
+  "type": "system",
+  "channel": "ci",
+  "session_id": "default",
+  "cli_session_id": "",
+  "received_at": "2026-11-10T15:30:00"
+}</pre>
+      <div class="dim" style="margin:8px 0"><span style="color:var(--err)">失败（HTTP 400）</span>——统一错误结构：</div>
+      <pre>{
+  "ok": false,
+  "error": "content 不能为空"
+}</pre>
+      <table>
+        <tr><th>情况</th><th>说明</th></tr>
+        <tr><td><code>event_name</code> / <code>content</code> 为空</td><td>400，error 指明字段</td></tr>
+        <tr><td>字段超长</td><td>400（event_name≤100、content≤20000、channel/type≤40、source/session_id≤120）</td></tr>
+        <tr><td><code>type</code> 不在支持列表</td><td>400，error 列出可选值</td></tr>
+        <tr><td>请求体不是 JSON / 字段类型错误</td><td>400，error 指明原因</td></tr>
+        <tr><td>服务未启动</td><td>连接拒绝（curl 报 Connection refused）</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <div class="row"><b>文档与实现差异（已核对 Go 路由注册与 pushEvent/listEvents 源码）</b></div>
+      <table>
+        <tr><th>项</th><th>旧文档说法</th><th>服务端实际行为</th></tr>
+        <tr><td><code>session_id</code></td><td>可选，缺省 <code>default</code>，决定落库会话</td><td>入参被忽略：事件强制归入共享会话 <code>SharedSessionID</code>（default）；字段保留仅为兼容（<code>pushEvent</code>）</td></tr>
+        <tr><td>成功响应</td><td>不含 <code>cli_session_id</code></td><td>payload 提供 agent 会话 id 时回显 <code>cli_session_id</code>（落 agent_sessions/cli_session_id 列）</td></tr>
+        <tr><td>完成通知路由</td><td>—</td><td><code>event_name</code> 命中 task_completed / agent_completed / agent_done / agent_finish / agent_finished / agent_hook / hook_completed 且未显式指定 type 时，自动映射为 task_completed 走完成汇报链路</td></tr>
+        <tr><td><code>timestamp</code></td><td>epoch 秒或 ISO 字符串</td><td>epoch 秒、<code>YYYY-MM-DDTHH:MM:SS</code> 或 RFC3339；非法/缺省降级为服务端当前时间</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <div class="row"><b>常见问题</b></div>
+      <div class="dim">
+        ① 推送成功后事件去哪了？——先落 <code>event_logs</code> 表，再以完整事件对象进入事件总线，由管线与 system 事件同一入口消费。<br>
+        ② 谁决定要不要播报？——事件统一交调度员（LLM）判断：回复 [静默] 则不打扰，否则经既有出站通道推送；LLM 不可用时降级为简洁纯文本播报，不静默丢弃（<code>EXTERNAL_EVENT_AGENT_HANDLED=0</code> 可关闭 agent 判断）。<br>
+        ③ agent 完成通知约定：命中完成通知类 event_name（见上表）自动走完成汇报链路。payload 建议字段：task_id、agent、status（done/failed/timeout）、exit_code、duration_ms、output 或 output_tail（自动截尾 3000 字符）。小满默认不自行监听 CLI 进程（AGENT_COMPLETION_EVENT_DRIVEN=1），本接口是完成通知唯一入口；详见仓库 docs/event-api.md。<br>
+        ④ 如何验证推送成功？——用 <code>GET /api/events</code> 查最近记录，确认 event_name / content / channel；或在问答页看调度员转达、本页「概览」看最近事件。<br>
+        ⑤ timestamp 非法会怎样？——不报错，自动降级为服务端当前时间。<br>
+        ⑥ 接口监听内网地址 192.168.27.4（<code>AGENT_HUB_HOST</code> 可改），端口默认 8058（<code>AGENT_HUB_PORT</code>）。
+      </div>
+    </div>
+  </section>
 </main>
 <div class="toast" id="toast"></div>
 <script>
@@ -401,6 +517,22 @@ async function api(path, opts) {
     throw new Error(e.detail || r.statusText); }
   return r.json();
 }
+
+// ---- 事件接口 tab：示例片段一键复制 ----
+function copyPre(btn) {
+  const pre = btn.closest(".card")?.querySelector("pre");
+  if (!pre) return;
+  const done = () => { toast("已复制到剪贴板");
+    const old = btn.textContent; btn.textContent = "已复制";
+    setTimeout(() => { btn.textContent = old; }, 1500); };
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(pre.textContent).then(done).catch(() => {});
+  } else {  // 非安全上下文（http 内网）兜底：选区 + execCommand
+    const r = document.createRange(); r.selectNodeContents(pre);
+    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    document.execCommand("copy"); sel.removeAllRanges(); done();
+  }
+}
 const badge = s => `<span class="badge ${esc(s)}">${esc(s)}</span>`;
 const fmt = s => esc(s || "-");
 
@@ -414,7 +546,8 @@ document.querySelectorAll("#nav button").forEach(b => b.onclick = () => {
     workspaces: loadWorkspaces,
     schedules: loadSchedules,
     logs: loadLogs, skills: loadSkills, memory: loadMemory,
-    channels: loadChannels, agents: loadAgents, settings: loadSettings})[b.dataset.tab]();
+    channels: loadChannels, agents: loadAgents, settings: loadSettings,
+    events: () => {}})[b.dataset.tab]();
 });
 
 // ---- 设置（原生表单，替代原 iframe 嵌入的旧设置页） ----
@@ -1073,7 +1206,10 @@ function openModal(title, html) {
 }
 
 $("clock").textContent = new Date().toLocaleString("zh-CN");
-if (location.hash === "#settings") document.querySelector('[data-tab="settings"]').click();
+// hash 直达：#settings / #events 等任意存在标签名均可（/event-api.html 重定向落 #events）
+const hashTab = location.hash.slice(1);
+const hashBtn = hashTab && document.querySelector('[data-tab="' + hashTab + '"]');
+if (hashBtn) hashBtn.click();
 else loadOverview();
 </script>
 </body>

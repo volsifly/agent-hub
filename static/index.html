@@ -552,15 +552,22 @@ async function restoreTasks() {
 
 $("#send").onclick = send;
 
-// IME 合成态防误发：拼音候选确认的 Enter 不应发送。
+// IME 合成态防误发（macOS 拼音/日文等）：候选确认的 Enter 不应发送。
 // 三重判定：e.isComposing（标准）|| keyCode 229（合成期 keydown 的兼容码）||
 // composing 标志（compositionstart/end 维护，兜 Safari 的 isComposing 时序问题）。
+// macOS/部分浏览器里确认候选时事件顺序是 compositionend → keydown（此刻
+// isComposing 已为 false），故 compositionend 后标志位延迟一拍再复位；
+// 延迟期间若又开了新合成（compositionSeq 递增），旧定时器不误清新标志。
 let composing = false;
-$("#input").addEventListener("compositionstart", () => { composing = true; });
-$("#input").addEventListener("compositionend", () => { composing = false; });
+let compositionSeq = 0;
+$("#input").addEventListener("compositionstart", () => { composing = true; compositionSeq++; });
+$("#input").addEventListener("compositionend", () => {
+  const seq = compositionSeq;
+  setTimeout(() => { if (seq === compositionSeq) composing = false; }, 0);
+});
 $("#input").addEventListener("keydown", e => {
   if (e.isComposing || e.keyCode === 229 || composing) return;  // 合成中：Enter 是候选确认，不发送
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }  // Shift+Enter 走浏览器默认换行；Ctrl/Cmd+Enter 无特殊处理，行为不变
 });
 const INPUT_MAX_H = 160;  // 输入框高度上限：未触顶 overflow 隐藏（无框内滚动条），触顶后高度锁定并放开滚动
 $("#input").addEventListener("input", function () {

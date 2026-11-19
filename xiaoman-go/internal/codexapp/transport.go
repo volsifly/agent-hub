@@ -8,6 +8,7 @@
 package codexapp
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -95,11 +96,17 @@ func dialTransport(cfg *config.Config) (*transport, error) {
 		if path == "" {
 			return nil, fmt.Errorf("AGENT_HUB_CODEX_APPSERVER_ADDR unix:// 缺少 socket 路径")
 		}
-		nc, err := net.DialTimeout("unix", path, 10*time.Second)
+		d := websocket.Dialer{HandshakeTimeout: 15 * time.Second, NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "unix", path)
+		}}
+		ws, resp, err := d.Dial("ws://localhost/rpc", nil)
+		if resp != nil && resp.Body != nil {
+			defer resp.Body.Close()
+		}
 		if err != nil {
 			return nil, fmt.Errorf("连接 app-server socket %s 失败: %w", path, err)
 		}
-		return &transport{rwc: nc, desc: "unix://" + path}, nil
+		return &transport{rwc: newWSRWC(ws), desc: "unix://" + path}, nil
 	case strings.HasPrefix(addr, "ws://"), strings.HasPrefix(addr, "wss://"):
 		return dialWS(addr)
 	case !strings.Contains(addr, "://") && strings.Contains(addr, ":"):

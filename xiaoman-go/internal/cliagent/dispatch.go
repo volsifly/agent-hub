@@ -232,6 +232,9 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 		if mgr == nil {
 			useAppServer = false
 		} else if perr := mgr.Prepare(); perr != nil {
+			if strings.TrimSpace(cfg.CodexAppServerAddr) != "" {
+				return nil, fmt.Errorf("连接指定的 Codex app-server 失败：%w", perr)
+			}
 			logf("app-server 预连接失败（%v），本次派发回退 exec 路径", perr)
 			useAppServer = false
 		}
@@ -425,6 +428,9 @@ func (e *Engine) submitAppServerOrFallback(row *db.Run, meta map[string]any, met
 				cliSessionID, strOrEmpty(row.LogPath), exitPathOf(row, metaPath), metaPath, meta))
 			return nil
 		} else {
+			if strings.TrimSpace(e.cfg.CodexAppServerAddr) != "" {
+				return fmt.Errorf("连接指定的 Codex app-server 失败：%w", err)
+			}
 			logf("run#%d app-server 不可用（%v），排队项回退 exec 路径", row.ID, err)
 		}
 	}

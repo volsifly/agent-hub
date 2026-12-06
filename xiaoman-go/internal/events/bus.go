@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"strings"
+
+	"xiaoman/internal/outputclean"
 )
 
 // 事件类型常量（对应 events.py 的 USER_MESSAGE / TASK_COMPLETED / EMAIL / SYSTEM）。
@@ -53,18 +55,48 @@ func (e Event) Describe() string {
 			"[输入事件: 任务完成钩子]\n任务 %s 已执行结束（agent=%s，状态=%s，退出码=%v，耗时 %.1fs%s）。\n"+
 				"原始任务：%s\n执行输出节选：\n%s",
 			strAny(p, "task_id"), strAny(p, "agent"), strAny(p, "status"),
-			p["exit_code"], durationMs/1000, sessionPart, strAny(p, "task"), strAny(p, "output_tail"))
+			p["exit_code"], durationMs/1000, sessionPart, strAny(p, "task"),
+			// 展示层清洗：调度员看到的是剔掉 [acp][tool] / [notify:] 等协议噪音后的
+			// 正文节选；完整原始 tail 仍在事件载荷 output/output_tail 里供落账与诊断。
+			outputclean.Clean(strAny(p, "agent"), strAny(p, "output_tail"),
+				outputclean.DefaultMaxChars))
 		if qd := strAny(p, "quota_delta"); qd != "" {
 			out += "\n本次用量增量：" + qd
 		}
 		return out
 	case TypeEmail:
-		return fmt.Sprintf("[输入事件: 邮件]\n发件人：%s\n主题：%s\n正文：%s",
-			strAny(p, "from"), strAny(p, "subject"), truncateRunes(strAny(p, "body"), 2000))
+		// 批次摘要事件（独立邮件程序 mailpoll 一轮多封聚合，经 /api/events
+		// 回调时 payload 嵌套在 payload.payload 下，两种位置都识别）：
+		// 批次文本已由投递方拼装完整，直接透传给调度员统一判断。
+		if isBatchEmailPayload(p) {
+			return e.Content
+		}
+		// 邮件事件（后台轮询/外部推送）：发件人、时间、主题、附件清单、正文摘要
+		// 一次带全，调度员据此判断是否回复/归档/转办。
+		out := fmt.Sprintf("[输入事件: 邮件]\n发件人：%s\n时间：%s\n主题：%s",
+			strAny(p, "from"), strAny(p, "date"), strAny(p, "subject"))
+		if uid := strAny(p, "uid"); uid != "" {
+			out += fmt.Sprintf("\nUID：%s（读完整正文用 mail_read，回复用 mail_send）", uid)
+		}
+		if mailbox := strAny(p, "mailbox"); mailbox != "" {
+			out += "\n文件夹：" + mailbox
+		}
+		if atts := strSliceAny(p, "attachments"); len(atts) > 0 {
+			out += "\n附件：" + strings.Join(atts, "、")
+		} else {
+			out += "\n附件：无"
+		}
+		out += "\n正文摘要：\n" + truncateRunes(strAny(p, "body"), 2000)
+		out += "\n（收到新邮件：可询问用户是否需要回复 / 归档 / 转办；无需打扰用户时可自行判断处理。）"
+		return out
 	default: // system
 		head := fmt.Sprintf("事件「%s」（渠道 %s", strAny(p, "event_name"), strAny(p, "channel"))
 		if src := strAny(p, "source"); src != "" {
 			head += "，来源 " + src
+		}
+		// 源头会话 id 随描述带出（codex hook 等事件）：调度员据此可续接该 CLI 会话
+		if sid := strAny(p, "cli_session_id"); sid != "" {
+			head += "，会话 [session: " + sid + "]"
 		}
 		content := truncateRunes(strAny(p, "content"), 4000)
 		return fmt.Sprintf("[输入事件: 系统事件]\n%s）\n内容：%s", head, content)
@@ -82,6 +114,41 @@ func strAny(p map[string]any, key string) string {
 		return ""
 	default:
 		return fmt.Sprintf("%v", v)
+	}
+}
+
+// isBatchEmailPayload 是否邮件批次事件：batch 标志在事件载荷顶层，或（经
+// /api/events 外部回调时）嵌套在 payload.payload 里。
+func isBatchEmailPayload(p map[string]any) bool {
+	if b, _ := p["batch"].(bool); b {
+		return true
+	}
+	inner, ok := p["payload"].(map[string]any)
+	if !ok {
+		return false
+	}
+	b, _ := inner["batch"].(bool)
+	return b
+}
+
+// strSliceAny 取字符串切片载荷（兼容 []string 与 []any 两种编码）。
+func strSliceAny(p map[string]any, key string) []string {
+	if p == nil {
+		return nil
+	}
+	switch v := p[key].(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
 	}
 }
 

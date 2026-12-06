@@ -152,7 +152,7 @@ func (s *Server) runSummaryRefresh(ws db.Workspace) {
 	// model 传空串 = 不指定模型参数（ACP 启动配置自带默认模型）；
 	// forceNewSession=true 每次用全新 CLI 会话；allowFallback=false 保证单次生命周期可追踪。
 	summary, err := s.engine.RunCLIAgent(summaryRefreshAgent, task, summarySessionID, nil,
-		ws.Path, "workspace-summary:"+name, "", "queue", true, false, "")
+		ws.Path, "workspace-summary:"+name, "", "", "queue", true, false, "")
 	if err != nil {
 		mutateSummaryState(name, func(st *summaryState) {
 			st.Status, st.Error, st.FinishedAt = "failed", "派发失败："+err.Error(), db.Now()

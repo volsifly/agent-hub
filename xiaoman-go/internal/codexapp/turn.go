@@ -112,7 +112,10 @@ func (m *Manager) execTurn(h *runHandle) {
 
 	// 1) thread 解析：resume（外部 rollout uuid）或 start（新建）
 	threadID := job.CLISessionID
+	h.requestedThreadID = threadID
 	if threadID != "" {
+		logf("run#%d thread/resume %s（cwd=%s，transport=%s）", job.RunID, threadID,
+			job.Cwd, m.transportDesc())
 		var rr struct {
 			Thread struct {
 				ID string `json:"id"`
@@ -120,6 +123,7 @@ func (m *Manager) execTurn(h *runHandle) {
 		}
 		rerr := c.call(ctx, "thread/resume", m.threadParams(job, threadID), &rr)
 		if rerr != nil {
+			h.resumeFallback = fmt.Sprintf("thread/resume %s 失败: %v", threadID, rerr)
 			fmt.Fprintf(logFile, "[codex-appserver] thread/resume %s 失败: %v，回退新建 thread\n",
 				threadID, rerr)
 			logf("run#%d thread/resume %s 失败: %v，回退新建", job.RunID, threadID, rerr)
@@ -408,11 +412,36 @@ func (m *Manager) finalize(h *runHandle, status string, exitCode *int64,
 		if job.CLISessionID != "" {
 			info["cli_session_id"] = job.CLISessionID
 		}
+		if h.resumeFallback != "" {
+			// thread/resume 失败回退新建：诊断字段随 exit.json 留档（完整原因），
+			// 输出尾部另有显著告警（不含原始错误文本，避免命中会话失效重试特征）。
+			info["resume_fallback"] = true
+			info["requested_cli_session_id"] = h.requestedThreadID
+			info["resume_fallback_reason"] = h.resumeFallback
+		}
 		if b, err := json.Marshal(info); err == nil {
 			_ = os.WriteFile(job.ExitPath, b, 0o644)
 		}
 	}
 	tail := readLogTail(job.LogPath, 4000)
+	if h.resumeFallback != "" {
+		// 显著告警追加到日志与输出尾部：调用方一眼可见"续接未生效、本次是新会话"，
+		// 台账也据 payload.resume_fallback 轮换到实际 thread id。
+		notice := fmt.Sprintf("\n[codex-appserver] ⚠️ session 续接未生效：session_id=%s 无法按该会话续接"+
+			"（thread/resume 被拒绝，详见 exit.json 的 resume_fallback 字段）；"+
+			"本次已回退新建 thread %s，原会话上下文未延续。需要延续时请传完整 thread id 重试。\n",
+			h.requestedThreadID, job.CLISessionID)
+		if f, err := os.OpenFile(job.LogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+			_, _ = fmt.Fprint(f, notice)
+			_ = f.Close()
+		}
+		tail = strings.TrimSpace(tail + "\n" + strings.TrimSpace(notice))
+		if job.Payload != nil {
+			job.Payload["resume_fallback"] = true
+			job.Payload["requested_cli_session_id"] = h.requestedThreadID
+			job.Payload["resume_fallback_reason"] = h.resumeFallback
+		}
+	}
 	meta := &hookrunner.Meta{
 		RunID: job.RunID, SessionID: job.SessionID, CLISessionID: job.CLISessionID,
 		LogPath:  job.LogPath,

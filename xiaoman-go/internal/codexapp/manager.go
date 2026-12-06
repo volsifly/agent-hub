@@ -62,6 +62,12 @@ type runHandle struct {
 	threadID   string        // 解析完成后回填（经 runMu 保护）
 	logFile    *os.File      // 经 runMu 保护
 	stopReason atomic.Value  // *string：stopNone | stopByUser | stopByTimer
+
+	// requestedThreadID / resumeFallback 仅在 execTurn→finalize 同一 goroutine
+	// 读写：记录调用方请求续接的原始 thread id，以及 thread/resume 失败回退
+	// 新建 thread 的原因（收尾时在输出尾部显著告警，避免"看似续接实则新建"）。
+	requestedThreadID string
+	resumeFallback    string
 }
 
 func (h *runHandle) finish() {

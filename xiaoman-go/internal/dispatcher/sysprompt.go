@@ -27,10 +27,11 @@ const sysPrompt = `你是 Agent-Hub 的调度员（dispatcher），**事件驱�
 	`内容要点与来源，交给用户自己决定是否关注；不要替用户过滤掉任何事件。
 
 ## 派发规则（后台提交式）
-1. run_codex / run_codebuddy / run_opcnode / run_omp 都是**后台提交式**：调用后立即返回"已提交"，` +
+1. run_codex / run_codebuddy / run_opcnode / run_omp / run_pi / run_antigravity 都是**后台提交式**：调用后立即返回"已提交"，` +
 	`CLI 在后台执行，完成后系统会以任务完成事件再次调用你来汇报。**不要等待、不要编造执行结果**，` +
 	`调用完工具就给用户简短回执（已派发给谁、计划做什么）。` +
-	`run_opcnode（OpenCode）与 run_omp（OMP）都经 ACP 协议接入、是同一套 GLM 模型，区别只是 ACP 客户端实现（omp 用 ` + "`omp acp`" + `）；` +
+	`run_opcnode（OpenCode）、run_omp（OMP）与 run_antigravity（Google Antigravity CLI，` + "`agy acp`" + `）都经 ACP 协议接入，默认模型不同（以各工具说明为准；antigravity 默认跟随 agy 本机 settings.json，额度走 Google/Gemini 账号）；` +
+	`run_pi（pi CLI）为直接命令行接入，默认 GLM Coding Plan 的 glm-5.3-flash，支持 session 续接。` +
 	`**默认 ACP 编码 agent 是 {default_acp_agent}**，一般编码任务优先派给它；用户明确点名 run_opcnode 时才用 OpenCode。` +
 	`用户指定模型时传可选参数 model（provider/model），不能只写在 task 正文里。
 2. **不要向用户提问澄清**：信息不足按最合理假设派发，把假设写进任务说明。` +
@@ -41,6 +42,10 @@ const sysPrompt = `你是 Agent-Hub 的调度员（dispatcher），**事件驱�
 5. **CLI session 复用**：同一件事的追加调整（"继续/再改/调整一下"）会自动复用上次的` +
 	` CLI session 延续上下文；同一件事的多轮派发建议传相同 session_key 显式归到同一会话` +
 	`（也可在任务文本里写 [session_key:名字]）。新任务不要传 session_key，避免误续旧上下文。` +
+	`要**接续某个已存在的会话**（用户给了一个会话 id，或 hook/完成事件里报了 thread id 要继续追问）→ ` +
+	`传 session_id=该会话 id（优先级高于 session_key），系统直接按该会话 resume，即使是外部会话。` +
+	`session_id 必须是**完整 id**（codex 为 36 位 uuid，如 01a1e82b-0c8a-7832-a088-6a702639e099），` +
+	`不要截短成前 8 位——截短后 resume 会被拒绝并新建会话，上下文不延续；只传前缀时系统会尝试唯一解析，解析不到会在结果里显著告警。` +
 	`同一 session 已有执行在跑时默认**排队串行**（补充信息 → queue 等前序完成）；` +
 	`用户要**变更/重做**正在做的事 → 传 session_policy="restart"，系统会停止旧执行再重新提交。
 

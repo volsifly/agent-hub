@@ -201,3 +201,103 @@ func TestNotebookAPIFullFlow(t *testing.T) {
 		t.Fatalf("rename missing topic should 404, got %d", code)
 	}
 }
+
+// TestNotebookArchiveAPIFlow 归档 API 闭环：建档 → 归档 → 默认列表隐藏 →
+// archived=true 可见 → 归档态追加（内容完整且仍归档）→ 恢复 → 默认列表重新可见。
+func TestNotebookArchiveAPIFlow(t *testing.T) {
+	h := newNotebookTestServer(t)
+
+	// 1. 建档
+	code, resp := notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{
+		"topic_key": "archive-flow-test", "title": "归档闭环测试", "summary": "第一版结论",
+	})
+	if code != http.StatusOK || resp["ok"] != true {
+		t.Fatalf("create topic: code=%d resp=%v", code, resp)
+	}
+
+	// 2. 归档
+	code, resp = notebookDo(t, h, http.MethodPost, "/api/notebook/topic/archive", map[string]any{"topic_key": "archive-flow-test"})
+	if code != http.StatusOK || resp["ok"] != true {
+		t.Fatalf("archive: code=%d resp=%v", code, resp)
+	}
+	if resp["topic"].(map[string]any)["archived"] != true {
+		t.Fatalf("archived flag should be true: %v", resp)
+	}
+
+	// 3. 默认列表看不到；计数正确
+	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topics", nil)
+	if code != http.StatusOK {
+		t.Fatalf("default list: code=%d resp=%v", code, resp)
+	}
+	if got := len(resp["topics"].([]any)); got != 0 {
+		t.Fatalf("default list should hide archived topic, got %d: %v", got, resp)
+	}
+	if resp["archived_count"].(float64) != 1 || resp["active_count"].(float64) != 0 {
+		t.Fatalf("counts wrong: %v", resp)
+	}
+
+	// 4. archived=true 能看到（按更新时间倒序的原样元信息）
+	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topics?archived=true&keyword=归档", nil)
+	if code != http.StatusOK {
+		t.Fatalf("archived list: code=%d resp=%v", code, resp)
+	}
+	list := resp["topics"].([]any)
+	if len(list) != 1 || list[0].(map[string]any)["topic_key"] != "archive-flow-test" {
+		t.Fatalf("archived list should contain topic: %v", resp)
+	}
+	if list[0].(map[string]any)["archived"] != true {
+		t.Fatalf("archived list item should be marked: %v", list[0])
+	}
+
+	// 5. 归档态追加：允许、内容完整、仍处归档态（不自动恢复）
+	code, resp = notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]any{
+		"topic_key": "archive-flow-test", "summary": "归档后追加的结论",
+	})
+	if code != http.StatusOK || resp["ok"] != true {
+		t.Fatalf("append to archived: code=%d resp=%v", code, resp)
+	}
+	if resp["topic"].(map[string]any)["archived"] != true {
+		t.Fatalf("append must keep archived state: %v", resp)
+	}
+	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topic?key=archive-flow-test", nil)
+	if code != http.StatusOK {
+		t.Fatalf("get archived detail: code=%d resp=%v", code, resp)
+	}
+	md := resp["markdown"].(string)
+	if !strings.Contains(md, "第一版结论") || !strings.Contains(md, "归档后追加的结论") {
+		t.Fatalf("content lost after archive+append:\n%s", md)
+	}
+	// 默认列表仍隐藏（追加不自动恢复）
+	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topics", nil)
+	if len(resp["topics"].([]any)) != 0 {
+		t.Fatalf("append must not unarchive: %v", resp)
+	}
+
+	// 6. 恢复：默认列表重新可见
+	code, resp = notebookDo(t, h, http.MethodPost, "/api/notebook/topic/restore", map[string]any{"topic_key": "archive-flow-test"})
+	if code != http.StatusOK || resp["ok"] != true {
+		t.Fatalf("restore: code=%d resp=%v", code, resp)
+	}
+	if resp["topic"].(map[string]any)["archived"] != false {
+		t.Fatalf("restored topic archived flag should be false: %v", resp)
+	}
+	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topics", nil)
+	list = resp["topics"].([]any)
+	if len(list) != 1 || list[0].(map[string]any)["topic_key"] != "archive-flow-test" {
+		t.Fatalf("default list should show restored topic: %v", resp)
+	}
+
+	// 7. 边界：归档/恢复不存在的主题 404；缺 topic_key 400
+	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/topic/archive", map[string]any{"topic_key": "no-such"})
+	if code != http.StatusNotFound {
+		t.Fatalf("archive missing should 404, got %d", code)
+	}
+	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/topic/restore", map[string]any{"topic_key": "no-such"})
+	if code != http.StatusNotFound {
+		t.Fatalf("restore missing should 404, got %d", code)
+	}
+	code, _ = notebookDo(t, h, http.MethodPost, "/api/notebook/topic/archive", map[string]any{})
+	if code != http.StatusBadRequest {
+		t.Fatalf("archive without key should 400, got %d", code)
+	}
+}

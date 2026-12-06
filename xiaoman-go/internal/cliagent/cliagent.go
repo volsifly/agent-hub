@@ -1,5 +1,5 @@
 // Package cliagent CLI agent 执行器（对应 app/cli_agents.py）：
-// 把任务派发给本机 codex / claude / codebuddy / opcnode / omp。
+// 把任务派发给本机 codex / claude / codebuddy / opcnode / omp / pi / antigravity。
 //
 // 派发解耦（hook 驱动回报，无监督进程）：
 //   - 每个 run 以独立会话（setsid）拉起 `xiaoman hook-runner <meta.json>`，
@@ -24,8 +24,8 @@ import (
 	"sync"
 	"time"
 
-	"xiaoman/internal/codexapp"
 	"xiaoman/internal/cliproc"
+	"xiaoman/internal/codexapp"
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
 	"xiaoman/internal/events"
@@ -58,8 +58,8 @@ type Engine struct {
 	mu     sync.Mutex
 	bgKeys map[string]struct{} // 尚未完成提交的后台派发
 
-	mgrOnce   sync.Once
-	codexMgr  *codexapp.Manager
+	mgrOnce  sync.Once
+	codexMgr *codexapp.Manager
 }
 
 // CodexManager codex app-server 单例管理器（mode=appserver 时启用）。

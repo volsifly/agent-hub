@@ -7,6 +7,10 @@
 //	## YYYY-MM-DD HH:MM
 //	...
 //
+// 归档：把 md 文件移入 <dir>/archive/ 子目录即归档，移回即恢复。
+// 文件内容一字不改；归档状态随文件位置持久化（重启仍有效）；
+// 归档主题继续 Append 时写回 archive/ 内原文件，不会自动取消归档。
+//
 // 旧 notebook_topics / notebook_entries 表仅作只读存档保留在库中，
 // 本包与页面、工具均不再读写它们。
 package notebook
@@ -36,6 +40,9 @@ var tsHeaderRe = regexp.MustCompile(`^##\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})`)
 // ErrNotFound 主题文件不存在。
 var ErrNotFound = errors.New("notebook topic not found")
 
+// archiveDirName 归档子目录名（相对存储根目录）。
+const archiveDirName = "archive"
+
 // Store md 文件存储。并发安全（进程内互斥；单进程服务足够）。
 type Store struct {
 	dir string
@@ -49,6 +56,9 @@ func NewStore(dir string) *Store {
 
 // Dir 返回存储目录。
 func (s *Store) Dir() string { return s.dir }
+
+// ArchiveDir 返回归档子目录路径（<dir>/archive/）。
+func (s *Store) ArchiveDir() string { return filepath.Join(s.dir, archiveDirName) }
 
 // SanitizeKey 把 topic_key 安全化为文件名主干（不含 .md 扩展名）：
 // 去掉路径分隔符与非法/控制字符（替换为 -），空白折叠为 -，
@@ -91,11 +101,31 @@ type Topic struct {
 	Path      string `json:"path"`
 	UpdatedAt string `json:"updated_at"`
 	Latest    string `json:"latest"`
+	Archived  bool   `json:"archived"` // true = 已归档（文件在 archive/ 子目录）
 }
 
-// pathFor 主题文件路径。
+// pathFor 主题文件路径（未归档位置）。
 func (s *Store) pathFor(topicKey string) string {
 	return filepath.Join(s.dir, SanitizeKey(topicKey)+".md")
+}
+
+// archivePathFor 主题归档文件路径（archive/ 子目录内同名文件）。
+func (s *Store) archivePathFor(topicKey string) string {
+	return filepath.Join(s.ArchiveDir(), SanitizeKey(topicKey)+".md")
+}
+
+// locate 返回主题 md 文件当前位置：先主目录（未归档），再 archive/ 子目录
+// （已归档）。两处都不存在时返回未归档路径（由调用方处理 ErrNotExist）。
+func (s *Store) locate(topicKey string) (path string, archived bool) {
+	p := s.pathFor(topicKey)
+	if _, err := os.Stat(p); err == nil {
+		return p, false
+	}
+	ap := s.archivePathFor(topicKey)
+	if _, err := os.Stat(ap); err == nil {
+		return ap, true
+	}
+	return p, false
 }
 
 // Append 追加一条带时间戳的结果总结；文件不存在则先建档（首行 # 标题，
@@ -115,7 +145,8 @@ func (s *Store) Append(topicKey, title, summary string) (*Topic, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	p := s.pathFor(key)
+	// 已归档主题也在原位（archive/ 内）追加，不移动、不取消归档
+	p, archived := s.locate(key)
 	var content string
 	if data, err := os.ReadFile(p); err == nil {
 		content = string(data)
@@ -139,13 +170,13 @@ func (s *Store) Append(topicKey, title, summary string) (*Topic, error) {
 		content += "\n"
 	}
 	content += "## " + time.Now().Format(timeLayout) + "\n" + summary + "\n\n"
-	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		return nil, err
 	}
-	tp, err := s.parse(key, p, content)
+	tp, err := s.parse(key, p, content, archived)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +195,7 @@ func (s *Store) SetTitle(topicKey, title string) (*Topic, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.pathFor(key)
+	p, archived := s.locate(key)
 	data, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -176,20 +207,20 @@ func (s *Store) SetTitle(topicKey, title string) (*Topic, error) {
 	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		return nil, err
 	}
-	tp, err := s.parse(key, p, content)
+	tp, err := s.parse(key, p, content, archived)
 	if err != nil {
 		return nil, err
 	}
 	return &tp, nil
 }
 
-// Get 读取主题元信息与完整 markdown 内容。
+// Get 读取主题元信息与完整 markdown 内容（归档主题同样可读，Archived=true）。
 func (s *Store) Get(topicKey string) (*Topic, string, error) {
 	key := strings.TrimSpace(topicKey)
 	if key == "" {
 		return nil, "", fmt.Errorf("topic_key 不能为空")
 	}
-	p := s.pathFor(key)
+	p, archived := s.locate(key)
 	data, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -197,14 +228,14 @@ func (s *Store) Get(topicKey string) (*Topic, string, error) {
 		}
 		return nil, "", err
 	}
-	t, err := s.parse(key, p, string(data))
+	t, err := s.parse(key, p, string(data), archived)
 	if err != nil {
 		return nil, "", err
 	}
 	return &t, string(data), nil
 }
 
-// Delete 删除主题文件。不存在返回 false。
+// Delete 删除主题文件（主目录与归档区都会尝试清理）。不存在返回 false。
 func (s *Store) Delete(topicKey string) (bool, error) {
 	key := strings.TrimSpace(topicKey)
 	if key == "" {
@@ -212,22 +243,138 @@ func (s *Store) Delete(topicKey string) (bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := os.Remove(s.pathFor(key)); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+	removed := false
+	for _, p := range []string{s.pathFor(key), s.archivePathFor(key)} {
+		if err := os.Remove(p); err == nil {
+			removed = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return removed, err
 		}
-		return false, err
 	}
-	return true, nil
+	return removed, nil
 }
 
-// List 扫描目录返回主题列表（按更新时间倒序），keyword 对 title/key/latest
-// 做不区分大小写的子串过滤，limit <=0 时默认 50。
+// Archive 归档主题：把 md 文件从 <dir>/ 移入 <dir>/archive/（移动即归档）。
+// 不删除、不改写文件内容；已归档时幂等返回当前状态。主题不存在返回 ErrNotFound。
+func (s *Store) Archive(topicKey string) (*Topic, error) {
+	key := strings.TrimSpace(topicKey)
+	if key == "" {
+		return nil, fmt.Errorf("topic_key 不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.pathFor(key)
+	ap := s.archivePathFor(key)
+	if _, err := os.Stat(p); err == nil {
+		if err := os.MkdirAll(s.ArchiveDir(), 0o755); err != nil {
+			return nil, err
+		}
+		// 同名归档文件理论上不存在（同一主题只会有一份）；覆盖以主目录为准
+		if err := os.Rename(p, ap); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	} else if _, err := os.Stat(ap); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return s.getLocked(key)
+}
+
+// Restore 恢复主题：把 md 文件从 <dir>/archive/ 移回 <dir>/。
+// 未归档但存在的主题幂等返回；主题不存在返回 ErrNotFound。
+func (s *Store) Restore(topicKey string) (*Topic, error) {
+	key := strings.TrimSpace(topicKey)
+	if key == "" {
+		return nil, fmt.Errorf("topic_key 不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ap := s.archivePathFor(key)
+	if _, err := os.Stat(ap); err == nil {
+		if err := os.MkdirAll(s.dir, 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(ap, s.pathFor(key)); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	} else if _, err := os.Stat(s.pathFor(key)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return s.getLocked(key)
+}
+
+// getLocked 读取主题元信息（调用方需已持有 mu；Archive/Restore 内部用）。
+func (s *Store) getLocked(topicKey string) (*Topic, error) {
+	p, archived := s.locate(topicKey)
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	t, err := s.parse(topicKey, p, string(data), archived)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// List 扫描主目录返回未归档主题列表（按更新时间倒序），keyword 对 title/key/latest
+// 做不区分大小写的子串过滤，limit <=0 时默认 50。archive/ 子目录不在结果内。
 func (s *Store) List(keyword string, limit int) ([]Topic, error) {
+	return s.listDir(s.dir, keyword, limit, false)
+}
+
+// ListArchived 扫描 archive/ 子目录返回已归档主题列表（同样按更新时间倒序）。
+func (s *Store) ListArchived(keyword string, limit int) ([]Topic, error) {
+	return s.listDir(s.ArchiveDir(), keyword, limit, true)
+}
+
+// Counts 返回（未归档主题数, 已归档主题数）。
+func (s *Store) Counts() (active, archived int, err error) {
+	if active, err = countMDFiles(s.dir); err != nil {
+		return 0, 0, err
+	}
+	if archived, err = countMDFiles(s.ArchiveDir()); err != nil {
+		return 0, 0, err
+	}
+	return active, archived, nil
+}
+
+// countMDFiles 统计目录下的 .md 文件数（目录不存在按 0）。
+func countMDFiles(dir string) (int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// listDir 扫描单个目录（主目录或 archive/）生成主题列表。
+func (s *Store) listDir(dir, keyword string, limit int, archived bool) ([]Topic, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	entries, err := os.ReadDir(s.dir)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return []Topic{}, nil
@@ -240,12 +387,12 @@ func (s *Store) List(keyword string, limit int) ([]Topic, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
 			continue
 		}
-		p := filepath.Join(s.dir, e.Name())
+		p := filepath.Join(dir, e.Name())
 		data, err := os.ReadFile(p)
 		if err != nil {
 			continue // 单文件读失败不阻塞列表
 		}
-		t, err := s.parse(strings.TrimSuffix(e.Name(), ".md"), p, string(data))
+		t, err := s.parse(strings.TrimSuffix(e.Name(), ".md"), p, string(data), archived)
 		if err != nil {
 			continue
 		}
@@ -266,14 +413,14 @@ func (s *Store) List(keyword string, limit int) ([]Topic, error) {
 
 // parse 从文件内容解析主题元信息。updated_at 取最后一段记录时间，
 // 无记录段时间戳时回退文件 mtime；latest 取最后一段正文的首个非空行
-//（去除 markdown 标记后截断为单行摘要）。
-func (s *Store) parse(key, path, content string) (Topic, error) {
+// （去除 markdown 标记后截断为单行摘要）。archived 标记文件所在区（主目录/归档区）。
+func (s *Store) parse(key, path, content string, archived bool) (Topic, error) {
 	st, err := os.Stat(path)
 	modTime := time.Now()
 	if err == nil {
 		modTime = st.ModTime()
 	}
-	t := Topic{Key: key, Title: key, Path: path, UpdatedAt: modTime.Format(timeLayout)}
+	t := Topic{Key: key, Title: key, Path: path, UpdatedAt: modTime.Format(timeLayout), Archived: archived}
 	for _, line := range strings.Split(content, "\n") {
 		if strings.HasPrefix(line, "# ") {
 			if title := strings.TrimSpace(strings.TrimPrefix(line, "#")); title != "" {

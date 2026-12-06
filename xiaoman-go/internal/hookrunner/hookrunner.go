@@ -63,6 +63,17 @@ type Meta struct {
 	// 随完成事件 payload 上报（服务端免回查会话文件）。
 	CLISessionID string `json:"cli_session_id,omitempty"`
 
+	// ReportMode 完成事件回报模式：
+	//   - ""（缺省）：runner 守进程收尾后代发 agent_completed（codex/omp/opcnode 等沿用）；
+	//   - "agent_self_report"：agent 侧（pi 扩展）在会话结束时主动 POST 完成事件，
+	//     runner 不再代发（仅在 agent 结果侧车缺失时才回退代发）。
+	ReportMode string `json:"report_mode,omitempty"`
+
+	// ResultPath agent 自报结果侧车文件路径（agent_self_report 模式使用）：
+	// pi 扩展在会话结束、进程退出前把真实结果（含模型失败/中断的 failed 状态）
+	// 同步写入该文件；runner 据此纠偏 exit.json 状态。
+	ResultPath string `json:"result_path,omitempty"`
+
 	// MetaPath meta.json 绝对路径（进程内传递，不落盘）
 	MetaPath string `json:"-"`
 }
@@ -413,7 +424,55 @@ func Main(metaPath string) int {
 	if _, err := os.Stat(stopPath); err == nil {
 		return 0
 	}
+
+	// agent 自报结果侧车（agent_self_report 模式）：pi 扩展在进程退出前已把真实
+	// 结果写入侧车文件（模型失败/中断按 failed，修正"退出码 0 但模型失败"的误报）。
+	// 侧车命中 → runner 只负责把纠偏后的状态落进 exit.json（兜底对账数据源），
+	// 完成事件由 agent 侧自行 POST，runner 不再代发、也不写 hook.json
+	// （对账靠心跳失联阈值兜底，避免抢在扩展事件之前按标记文件收尾）。
+	agentSelfReported := false
+	if meta.ReportMode == "agent_self_report" {
+		if res := waitForAgentResult(meta.ResultPath, agentResultGrace); res != nil {
+			agentSelfReported = true
+			if finishStatusValid(res.Status) {
+				status = res.Status
+			}
+			if status == "done" {
+				errMsg = ""
+			} else if res.Error != "" {
+				errMsg = res.Error
+			} else if errMsg == "" {
+				errMsg = "agent 上报失败（未提供错误详情）"
+			}
+			if res.ExitCode != nil {
+				exitCode = *res.ExitCode
+			}
+			if res.DurationMs > 0 {
+				durationMs = res.DurationMs
+			}
+			logf("run#%d 已读取 agent 自报结果侧车：status=%s exit_code=%d", meta.RunID, status, exitCode)
+		}
+	}
 	writeExit(&meta, status, &exitCode, errMsg, durationMs)
+
+	if meta.ReportMode == "agent_self_report" {
+		if agentSelfReported {
+			logf("run#%d agent 自回报模式：完成事件由 agent 侧（pi 扩展）POST，runner 跳过代发", meta.RunID)
+			return 0
+		}
+		if status != "timeout" {
+			// 设计铁律（2026-11-19 用户明确）：pi 的完成通知唯一来源是 agent 侧主动
+			// POST（pi 扩展 → /api/events），runner 不得读退出码拼完成事件兜底。
+			// 侧车缺失（扩展未装载 / 扩展 POST 重试耗尽）时到此为止：exit.json 里的
+			// 退出码仅作观察数据，完成事件等待 agent POST，收尾靠心跳失联对账。
+			logf("⚠️ run#%d 未发现 agent 自报结果侧车（%s），按 POST-only 设计不代发完成事件（exit_code=%d 仅作观察）",
+				meta.RunID, meta.ResultPath, exitCode)
+			return 0
+		}
+		// 执行超时是调度器主动终止（扩展进程被杀、无机会自报）：由 runner 通报
+		// timeout 事件。status 来自 deadline 判定而非退出码，不属于退出码判完成。
+		logf("⚠️ run#%d 执行超时被终止且无 agent 侧车，由 runner 通报 timeout 事件", meta.RunID)
+	}
 
 	tailLog := readLogTail(meta.LogPath, 4000)
 	// 源头带 session id：派发时未预生成（codex / opcnode 等 id 由 CLI 侧生成）→
@@ -478,4 +537,57 @@ func nilIfEmpty(s string) any {
 		return nil
 	}
 	return s
+}
+
+// ---------- agent 自报结果侧车（agent_self_report 模式，pi 扩展写入） ----------
+
+// agentResultGrace 结果侧车文件的等待宽限：pi 扩展在 session_shutdown（进程退出前）
+// 同步写文件，正常情况下 CLI 退出时文件已就绪（首读即中）；宽限只为兜住极端调度延迟。
+var agentResultGrace = 6 * time.Second
+
+// AgentResult pi 扩展写入的结果侧车：真实执行状态（含模型失败/中断），
+// 供 runner 纠偏 exit.json；POST 失败时调度侧对账据此拿到正确状态。
+type AgentResult struct {
+	RunID        int64   `json:"run_id"`
+	SessionID    string  `json:"session_id"`
+	CLISessionID string  `json:"cli_session_id"`
+	Status       string  `json:"status"`
+	ExitCode     *int64  `json:"exit_code"`
+	Error        string  `json:"error"`
+	DurationMs   int64   `json:"duration_ms"`
+	OutputTail   string  `json:"output_tail"`
+	DedupKey     string  `json:"dedup_key"`
+	FinishedAt   float64 `json:"finished_at"`
+}
+
+// waitForAgentResult 轮询读取 agent 自报结果侧车，grace 内未出现（或格式损坏）
+// 返回 nil，调用方回退 runner 代发。
+func waitForAgentResult(path string, grace time.Duration) *AgentResult {
+	if path == "" {
+		return nil
+	}
+	deadline := time.Now().Add(grace)
+	for {
+		if b, err := os.ReadFile(path); err == nil {
+			var res AgentResult
+			if json.Unmarshal(b, &res) == nil && res.Status != "" {
+				return &res
+			}
+			logf("解析 agent 自报结果侧车失败（按缺失处理）: %s", path)
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// finishStatusValid 侧车状态必须是台账认可的终态，防止扩展异常写脏对账数据。
+func finishStatusValid(s string) bool {
+	switch s {
+	case "done", "failed", "timeout", "interrupted", "terminated", "canceled":
+		return true
+	}
+	return false
 }

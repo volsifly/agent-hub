@@ -235,6 +235,10 @@ func (d *DB) migrate() error {
 	migrations := [][3]string{
 		{"agent_runs", "cli_session_id", "TEXT"},
 		{"agent_runs", "session_reused", "INTEGER NOT NULL DEFAULT 0"},
+		// session_retry/invalid_session_id：失效会话自动兜底台账——该 run 是否
+		// 属于"旧 session_id 失效 → 全新会话重试"链路，以及被丢弃的旧失效 id。
+		{"agent_runs", "session_retry", "INTEGER NOT NULL DEFAULT 0"},
+		{"agent_runs", "invalid_session_id", "TEXT"},
 		{"agent_runs", "pid", "INTEGER"},
 		{"agent_runs", "cli_pid", "INTEGER"},
 		{"agent_runs", "cli_pgid", "INTEGER"},

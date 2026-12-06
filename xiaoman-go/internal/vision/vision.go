@@ -1,13 +1,18 @@
 // Package vision 图片理解（对应 app/vision.py）：
-// 微信/钉钉入站图片 → 独立视觉模型 → 结构化中文描述 → 注入调度员上下文。
+// 微信/钉钉入站图片 → 结构化中文描述 → 注入调度员上下文。
 //
-// 约束（对应验收）：
-//   - 三项配置 VISION_BASE_URL / VISION_API_KEY / VISION_MODEL 齐全才启用；未配置
-//     自动禁用，不报错、不调用，仅注入「识别失败: 原因」占位文本继续处理事件。
-//   - 单图 > VISION_MAX_IMAGE_MB、格式不支持、识别超时或任何失败 → 逐张降级为
-//     占位文本，绝不抛异常、绝不阻塞事件流。
-//   - 只处理已落盘的本地图片路径，读文件后 base64 以 image_url 传给 OpenAI 兼容
-//     /chat/completions。
+// 两条路径：
+//   - 默认（主模型直读，InlineImages）：图片读盘后 base64 编码为
+//     data:image/...;base64,... 形式，内联进本轮 user 消息的 content 数组
+//     （[{type:text},{type:image_url,image_url:{url:data:...}}]），交由主模型
+//     （LLM_MODEL，如 deepseek-flash，本身支持视觉）直接识别；不依赖任何 VISION_* 配置。
+//   - 可选覆盖（DescribeAttachments）：VISION_BASE_URL / VISION_API_KEY / VISION_MODEL
+//     三项齐全时，仍可走独立视觉模型生成描述；未配置时不再注入「识别失败」占位。
+//
+// 约束：
+//   - 单图超过大小上限、格式不支持、识别超时或任何失败 → 逐张降级（跳过内联或占位文本），
+//     绝不抛异常、绝不阻塞事件流。
+//   - 只处理已落盘的本地图片路径。
 package vision
 
 import (
@@ -267,10 +272,12 @@ func DescribeAttachments(cfg *config.Config, atts []*iolayers.Attachment, channe
 		return
 	}
 	t0 := time.Now()
-	configured := cfg.VisionConfigured()
-	if !configured {
-		logf("未配置视觉模型（VISION_BASE_URL / VISION_API_KEY / VISION_MODEL 未配置齐全），"+
-			"功能已自动禁用；%d 张图片降级为占位文本，事件继续处理", len(images))
+	if !cfg.VisionConfigured() {
+		// VISION_* 未配置：不再注入「识别失败」占位。图片改由 pipeline 以 data URL
+		// 内联进主模型 user 消息（见 InlineImages），由主模型（deepseek-flash 等）直接识别。
+		logf("未配置独立视觉模型（VISION_BASE_URL / VISION_API_KEY / VISION_MODEL），"+
+			"%d 张图片将内联进主模型消息由主模型识别（不阻塞）", len(images))
+		return
 	}
 	for i, att := range images {
 		mimeType := mimes[i]
@@ -279,9 +286,7 @@ func DescribeAttachments(cfg *config.Config, atts []*iolayers.Attachment, channe
 			name = "（未命名图片）"
 		}
 		var desc string
-		if !configured {
-			desc = "识别失败: 未配置视觉模型（VISION_BASE_URL / VISION_API_KEY / VISION_MODEL 未配置齐全），功能已自动禁用"
-		} else if !supportedMimes[mimeType] {
+		if !supportedMimes[mimeType] {
 			logf("格式不支持 %s: %s（降级占位）", name, mimeType)
 			desc = "识别失败: 不支持的图片格式 " + mimeType
 		} else {
@@ -304,4 +309,74 @@ func orDefault(s, def string) string {
 		return def
 	}
 	return s
+}
+
+// InlineImage 可内联进主模型用户消息的图片（data URL 已就绪）。
+type InlineImage struct {
+	Token    string
+	OrigName string
+	DataURL  string // data:<mime>;base64,<...>
+}
+
+// InlineImages 主模型直读路径：挑出目标渠道（wechat/dingtalk）的图片附件，读盘后
+// base64 编码为 data:image/...;base64,... 形式，供 pipeline 塞进同一条 user 消息的
+// content 数组，交给主模型（LLM_MODEL，deepseek-flash 本身支持视觉）直接识别。
+// 不依赖任何 VISION_* 配置。
+//
+// 约束：
+//   - 受 chat_vision.max_images（默认 4）/ chat_vision.max_image_mb（默认 20MB）限制；
+//   - 单图超限 / 格式不支持 / 读取失败 → 跳过该张并记日志（附件绝对路径仍会写进任务
+//     说明，CLI agent 可自行读取），绝不阻塞事件流。
+//   - 未实现自动压缩：超上限的图片不内联（当前上限与上传上限一致，正常渠道图片均在内）。
+func InlineImages(cfg *config.Config, atts []*iolayers.Attachment, channel string) []*InlineImage {
+	capBytes := int64(maxFloat(0.001, cfg.ChatVisionMaxImageMB) * 1024 * 1024)
+	var out []*InlineImage
+	for _, att := range atts {
+		if len(out) >= cfg.ChatVisionMaxImages {
+			logf("内联图片数已达 chat_vision.max_images=%d，其余图片不内联（路径仍在任务说明中）",
+				cfg.ChatVisionMaxImages)
+			break
+		}
+		if !isTargetChannel(att.Channel, channel) {
+			continue
+		}
+		name := att.OrigName
+		if name == "" {
+			name = "（未命名图片）"
+		}
+		mimeType := imageMime(att)
+		if mimeType == "" || !supportedMimes[mimeType] {
+			logf("跳过内联 %s: 非图片或格式不支持（mime=%q）", name, mimeType)
+			continue
+		}
+		if att.LocalPath == "" {
+			logf("跳过内联 %s: 附件缺少本地路径", name)
+			continue
+		}
+		st, err := os.Stat(att.LocalPath)
+		if err != nil {
+			logf("跳过内联 %s: 读取失败 %v", name, err)
+			continue
+		}
+		if st.Size() <= 0 {
+			logf("跳过内联 %s: 图片为空文件（0 字节）", name)
+			continue
+		}
+		if st.Size() > capBytes {
+			logf("跳过内联 %s: 图片大小 %.2fMB 超过单图上限 %gMB（chat_vision.max_image_mb）",
+				name, float64(st.Size())/1048576, cfg.ChatVisionMaxImageMB)
+			continue
+		}
+		data, err := os.ReadFile(att.LocalPath)
+		if err != nil {
+			logf("跳过内联 %s: 读取失败 %v", name, err)
+			continue
+		}
+		out = append(out, &InlineImage{
+			Token:    att.Token,
+			OrigName: att.OrigName,
+			DataURL:  "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data),
+		})
+	}
+	return out
 }

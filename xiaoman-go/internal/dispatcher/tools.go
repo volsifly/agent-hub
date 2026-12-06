@@ -470,7 +470,7 @@ func (d *Dispatcher) makeSelfEvolve(req HandleRequest) func(context.Context, sel
 			"2. 在输出末尾列出修改的文件与改动要点；\n"+
 			"3. 不要重启服务（由调度员决定何时重启生效）。", selfEvolveBrief, args.Goal)
 		if _, err := d.engine.ScheduleCLIAgent(agent, task, req.SessionID, req.MessageID,
-			req.TaskID, d.cfg.BaseDir, "", "queue", ""); err != nil {
+			req.TaskID, d.cfg.BaseDir, "", "", "queue", ""); err != nil {
 			return "派发失败：" + err.Error(), nil
 		}
 		return ("已后台提交给 " + agent + " 执行程序进化（工作目录=项目根目录）。" +
@@ -764,6 +764,7 @@ func (d *Dispatcher) makeScheduleLogs() func(context.Context, scheduleLogsArgs) 
 type dispatchArgs struct {
 	Task          string `json:"task" jsonschema:"自包含的任务说明（背景、目标、验收标准、项目路径）。不粘贴聊天原文，CLI 只能看到这份说明。"`
 	SessionKey    string `json:"session_key" jsonschema:"可选。显式指定复用会话的命名 key，同一件事的追加调整传相同值。"`
+	SessionID     string `json:"session_id,omitempty" jsonschema:"可选。要续接的 CLI 会话/线程 id（codex thread id 等，来自完成事件或 hook 事件的 session 字段）。必须传完整 id（codex 为 36 位 uuid，如 01a1e82b-0c8a-7832-a088-6a702639e099）；只传前缀时系统会尝试唯一解析，解析不到会按新会话执行并在输出中显著告警。传了它就直接接该对话，即使是外部会话；与 session_key 同传时以 session_id 优先。"`
 	SessionPolicy string `json:"session_policy" jsonschema:"可选，默认 \"queue\"（排队串行）；传 \"restart\" 表示用户要变更/重做该 session 正在做的事。"`
 }
 
@@ -781,12 +782,36 @@ func (d *Dispatcher) makeOpenCodeDispatchTool(req HandleRequest) func(context.Co
 // ompDispatchArgs 与 run_opcnode 参数形态一致：task / session_key / session_policy / 可选 model。
 type ompDispatchArgs struct {
 	dispatchArgs
-	Model string `json:"model,omitempty" jsonschema:"omp 的可选模型全名（provider/model，如 zhipu-coding-plan/glm-5.3-flash）。留空时采用 AGENT_HUB_OMP_MODEL，默认 GLM-5.3-flash。"`
+	Model string `json:"model,omitempty" jsonschema:"omp 的可选模型全名（provider/model，如 deepseek/deepseek-flash）。留空时采用 AGENT_HUB_OMP_MODEL，默认 deepseek/deepseek-flash（不占 GLM Coding Plan 套餐）。"`
 }
 
 func (d *Dispatcher) makeOmpDispatchTool(req HandleRequest) func(context.Context, ompDispatchArgs) (string, error) {
 	return func(_ context.Context, args ompDispatchArgs) (string, error) {
 		return d.dispatchCLI(req, "omp", args.dispatchArgs, args.Model)
+	}
+}
+
+// piDispatchArgs 与 run_omp 参数形态一致：task / session_key / session_policy / 可选 model。
+type piDispatchArgs struct {
+	dispatchArgs
+	Model string `json:"model,omitempty" jsonschema:"pi 的可选模型全名（provider/id，如 zai-coding-cn/glm-5.3-flash）。留空时采用 AGENT_HUB_PI_MODEL，默认 GLM Coding Plan 的 glm-5.3-flash。"`
+}
+
+func (d *Dispatcher) makePiDispatchTool(req HandleRequest) func(context.Context, piDispatchArgs) (string, error) {
+	return func(_ context.Context, args piDispatchArgs) (string, error) {
+		return d.dispatchCLI(req, "pi", args.dispatchArgs, args.Model)
+	}
+}
+
+// antigravityDispatchArgs 与 run_omp 参数形态一致：task / session_key / session_policy / 可选 model。
+type antigravityDispatchArgs struct {
+	dispatchArgs
+	Model string `json:"model,omitempty" jsonschema:"antigravity 的可选模型（agy 侧模型 id，如 gemini-4-neon-low）。留空时沿用 agy 本机 settings.json 的默认模型（当前 Gemini 4 Neon (Low)），不占 GLM 套餐。"`
+}
+
+func (d *Dispatcher) makeAntigravityDispatchTool(req HandleRequest) func(context.Context, antigravityDispatchArgs) (string, error) {
+	return func(_ context.Context, args antigravityDispatchArgs) (string, error) {
+		return d.dispatchCLI(req, "antigravity", args.dispatchArgs, args.Model)
 	}
 }
 
@@ -821,7 +846,8 @@ func (d *Dispatcher) dispatchCLI(req HandleRequest, agentName string, args dispa
 		policy = "queue"
 	}
 	if _, err := d.engine.ScheduleCLIAgent(agentName, task, req.SessionID, req.MessageID,
-		req.TaskID, "", strings.TrimSpace(args.SessionKey), policy, model); err != nil {
+		req.TaskID, "", strings.TrimSpace(args.SessionKey), strings.TrimSpace(args.SessionID),
+		policy, model); err != nil {
 		return "派发失败：" + err.Error(), nil
 	}
 	return (fmt.Sprintf("已后台提交给 %s（提交即返回，CLI 正在后台执行，"+
@@ -837,7 +863,7 @@ type notebookWriteArgs struct {
 }
 
 // notebookWrite 向 data/notebook/<topic_key>.md 追加一条带时间戳的结果总结
-//（文件不存在则自动建档，首行 # 标题）。只记结论，不记过程字段。
+// （文件不存在则自动建档，首行 # 标题）。只记结论，不记过程字段。
 func (d *Dispatcher) notebookWrite(_ context.Context, args notebookWriteArgs) (string, error) {
 	key := strings.TrimSpace(args.TopicKey)
 	if key == "" {
@@ -857,11 +883,13 @@ func (d *Dispatcher) notebookWrite(_ context.Context, args notebookWriteArgs) (s
 }
 
 type notebookListArgs struct {
-	Keyword string `json:"keyword" jsonschema:"可选，关键词，模糊匹配主题标题、topic_key 与最新结论"`
-	Limit   int    `json:"limit" jsonschema:"可选，最多返回多少个主题（按更新时间倒序），默认 10，最大 50"`
+	Keyword  string `json:"keyword" jsonschema:"可选，关键词，模糊匹配主题标题、topic_key 与最新结论"`
+	Limit    int    `json:"limit" jsonschema:"可选，最多返回多少个主题（按更新时间倒序），默认 10，最大 50"`
+	Archived bool   `json:"archived" jsonschema:"可选，true 时列出归档区（已收起的老主题），默认 false 只列未归档主题"`
 }
 
 // notebookList 读 md 目录列出记事本主题：标题、更新时间、最新一句结论、文件路径。
+// archived=true 时列 archive/ 归档区。
 func (d *Dispatcher) notebookList(_ context.Context, args notebookListArgs) (string, error) {
 	limit := args.Limit
 	if limit <= 0 {
@@ -871,15 +899,28 @@ func (d *Dispatcher) notebookList(_ context.Context, args notebookListArgs) (str
 		limit = 50
 	}
 	store := notebook.NewStore(d.cfg.NotebookDir)
-	topics, err := store.List(args.Keyword, limit)
+	var topics []notebook.Topic
+	var err error
+	if args.Archived {
+		topics, err = store.ListArchived(args.Keyword, limit)
+	} else {
+		topics, err = store.List(args.Keyword, limit)
+	}
 	if err != nil {
 		return "", err
 	}
 	if len(topics) == 0 {
+		if args.Archived {
+			return "（归档区还没有主题。做完的老主题可用 notebook_archive 收进归档区，需要时再恢复。）", nil
+		}
 		return "（记事本还没有匹配的主题。用户交代新事项时用 notebook_write 建档并写一条结果总结。）", nil
 	}
+	area := "记事本"
+	if args.Archived {
+		area = "记事本归档区"
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "记事本 %d 个主题（按更新时间倒序）：\n", len(topics))
+	fmt.Fprintf(&b, "%s %d 个主题（按更新时间倒序）：\n", area, len(topics))
 	for _, t := range topics {
 		fmt.Fprintf(&b, "\n- %s\n  topic_key=%s ｜ 更新 %s\n  文件：%s\n", t.Title, t.Key, t.UpdatedAt, t.Path)
 		if t.Latest != "" {

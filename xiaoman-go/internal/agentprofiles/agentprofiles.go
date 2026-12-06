@@ -32,8 +32,13 @@ var surveyCommands = map[string][][2]string{
 	"codebuddy": {{"版本", "codebuddy --version"}, {"MCP 服务", "codebuddy mcp list"}},
 	// opcnode = OpenCode（经 ACP 接入）；models 列表截断由 runCmd 的 2000 字上限负责
 	"opcnode": {{"版本", "opencode --version"}, {"可用模型", "opencode models"}},
-	// omp = OMP（经 ACP 接入，默认 GLM-5.3-flash）
+	// omp = OMP（经 ACP 接入；默认模型见 acp.OmpDefaultModel，当前 deepseek/deepseek-flash，不占 GLM 套餐）
 	"omp": {{"版本", "omp --version"}, {"可用模型", "omp models"}},
+	// pi = pi coding agent（直接命令行接入，默认 GLM Coding Plan 的 glm-5.3-flash）
+	"pi": {{"版本", "pi --version"}},
+	// antigravity = Google Antigravity CLI（agy，经 ACP 接入；默认模型跟随 agy 本机
+	// settings.json，当前 Gemini 4 Neon (Low)，额度走 Google/Gemini 账号）
+	"antigravity": {{"版本", "agy --version"}, {"可用模型", "agy models"}},
 }
 
 // 会话存储目录（用于估算历史 session 数量）与 Skills 目录
@@ -41,6 +46,8 @@ var sessionDirs = map[string]string{
 	"codex": "~/.codex/sessions", "claude": "~/.claude/projects",
 	"codebuddy": "~/.codebuddy/projects",
 	"opcnode":   "~/.local/share/opencode/storage/session",
+	"pi":        "~/.pi/agent/sessions",
+	"antigravity": "~/.gemini/antigravity-cli/conversations",
 }
 var skillsDirs = map[string]string{
 	"claude": "~/.claude/skills", "codebuddy": "~/.codebuddy/skills",

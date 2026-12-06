@@ -157,6 +157,8 @@ func (s *Server) adminAgents(w http.ResponseWriter, _ *http.Request) {
 			executable = "opencode"
 		case "omp":
 			executable = "omp"
+		case "antigravity":
+			executable = "agy"
 		}
 		found := execLookPath(executable)
 		health := "未找到可执行命令"

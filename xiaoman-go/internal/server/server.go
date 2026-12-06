@@ -109,6 +109,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/notebook/topics", s.handleNotebookTopicList)
 	mux.HandleFunc("GET /api/notebook/topic", s.handleNotebookTopicDetail)
 	mux.HandleFunc("POST /api/notebook/topic", s.handleNotebookTopicUpdate)
+	mux.HandleFunc("POST /api/notebook/topic/archive", s.handleNotebookTopicArchive)
+	mux.HandleFunc("POST /api/notebook/topic/restore", s.handleNotebookTopicRestore)
 	mux.HandleFunc("DELETE /api/notebook/topic", s.handleNotebookTopicDelete)
 
 	// Agent session 管理
@@ -254,12 +256,16 @@ func (s *Server) handleQuotaCleanup(w http.ResponseWriter, r *http.Request) {
 // ---------- /api/events ----------
 
 type eventPushRequest struct {
-	Type      string         `json:"type"`
-	EventName string         `json:"event_name"`
-	Channel   string         `json:"channel"`
-	Source    string         `json:"source"`
-	Content   string         `json:"content"`
-	Timestamp any            `json:"timestamp"`
+	Type      string `json:"type"`
+	EventName string `json:"event_name"`
+	Channel   string `json:"channel"`
+	Source    string `json:"source"`
+	Content   string `json:"content"`
+	Timestamp any    `json:"timestamp"`
+	// 顶层会话/线程 id：hook 转发脚本（codex 官方 hooks stdin 载荷）把它同时写在
+	// payload.session_id 与请求体顶层；payload 解析不到时从顶层兜底补收。
+	SessionID string         `json:"session_id"`
+	ThreadID  string         `json:"thread_id"`
 	Payload   map[string]any `json:"payload"`
 	Metadata  map[string]any `json:"metadata"`
 }
@@ -319,6 +325,13 @@ func agentSessionIDOf(payload map[string]any) string {
 	return ""
 }
 
+// hookLikeEvent 是否 agent hook 类事件（完成回报 / 生命周期 hook）：
+// 顶层 session_id/thread_id 兜底仅对这类事件生效。
+func hookLikeEvent(channel, source string) bool {
+	return strings.Contains(source, "hook") || strings.Contains(channel, "hook") ||
+		channel == "codex" || channel == "zcode"
+}
+
 func (s *Server) pushEvent(w http.ResponseWriter, r *http.Request) {
 	var req eventPushRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -340,6 +353,16 @@ func (s *Server) pushEvent(w http.ResponseWriter, r *http.Request) {
 	sessionID := s.cfg.SharedSessionID
 	// agent 侧会话 id：直接从 payload 解析（源头回报），服务端不再回查会话文件
 	agentSessionID := agentSessionIDOf(orEmptyMap(req.Payload))
+	// 兜底：payload 解析不到时从请求体顶层补收（hook 转发脚本同时写在顶层），
+	// 避免会话标识丢失。仅对 agent hook 类事件生效，防止把渠道会话 id 误当 CLI 会话 id。
+	if agentSessionID == "" && hookLikeEvent(channel, source) {
+		for _, cand := range []string{req.ThreadID, req.SessionID} {
+			if s := strings.TrimSpace(cand); s != "" && s != "default" {
+				agentSessionID = s
+				break
+			}
+		}
+	}
 
 	if eventName == "" {
 		errJSON(w, 400, "event_name 不能为空")

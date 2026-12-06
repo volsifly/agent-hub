@@ -5,7 +5,7 @@
 //	xiaoman                服务主体（HTTP + 调度员 + 通道 + 定时任务）
 //	xiaoman hook-runner <meta.json>   任务完成 hook 执行器（detached 拉起）
 //	xiaoman restart-check --session …  重启后自检守护进程
-//	xiaoman acp --cwd … [--agent omp] [--resume …]   ACP 适配器（opcnode / omp 的 argv 模板）
+//	xiaoman acp --cwd … [--agent omp|antigravity] [--resume …]   ACP 适配器（opcnode / omp / antigravity 的 argv 模板）
 //	xiaoman mock-agent [--session-id …|--resume …]   本地 mock agent（MOCK_AGENT=1 联调用）
 package main
 
@@ -140,6 +140,12 @@ func runServer() {
 	srv := server.New(cfg, database, bus, disp, engine, queue, sched,
 		dingtalkCh, wechatCh, pl)
 	bus.Start(pl.HandleEvent) // 事件总线 → pipeline
+
+	// 邮件能力统一由外部 CLI 工具 go-mail-tool（mailtool）提供（2026-11-21）：
+	//   - 账户/凭据统一在 ~/.go-mail-tool/config.json（含 Gmail OAuth2 与 SOCKS5 代理）；
+	//   - 定时收取由 mailtool serve 常驻轮询，新邮件 POST 回本服务 /api/events；
+	//   - mail_fetch / mail_read / mail_send / mail_search 等按需工具经 mailtool 执行。
+	// 自建邮件栈（internal/mail、cmd/mailpoll、data/mail.json）已退役删除。
 
 	// 任务队列（重启恢复 + workers）
 	if err := queue.Start(); err != nil {
@@ -482,7 +488,7 @@ func acpMain(argv []string) int {
 	cwd := fs.String("cwd", "", "ACP session 工作目录（OpenCode 按该目录加载配置）")
 	resume := fs.String("resume", "", "复用既有 ACP session id（需与创建时同 cwd）")
 	model := fs.String("model", "", "请求 ACP 会话使用的 provider/model（可选）")
-	agent := fs.String("agent", "opencode", "内置 ACP 启动配置：opencode|omp（omp 会 spawn `omp acp`）")
+	agent := fs.String("agent", "opencode", "内置 ACP 启动配置：opencode|omp|antigravity（omp 会 spawn `omp acp`，antigravity 会 spawn `agy acp`）")
 	command := fs.String("command", "", "显式覆盖 ACP agent 启动命令（优先于 --agent）")
 	var agentArgs agentArgsFlag
 	fs.Var(&agentArgs, "agent-arg", "显式覆盖 agent 进程参数（优先于 --agent，默认 ['acp']，可重复）")
@@ -496,7 +502,7 @@ func acpMain(argv []string) int {
 		return 2
 	}
 	if !acp.ValidLaunchName(*agent) {
-		fmt.Printf("[acp][WARN] --agent %q 为未知启动配置（可选 opencode|omp），已回退 opencode\n", *agent)
+		fmt.Printf("[acp][WARN] --agent %q 为未知启动配置（可选 opencode|omp|antigravity），已回退 opencode\n", *agent)
 		*agent = "opencode"
 	}
 	opts := acp.Options{

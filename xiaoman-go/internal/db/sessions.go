@@ -115,6 +115,49 @@ func (d *DB) FindActiveSessionByTask(agent, taskID string) (*AgentSession, error
 	return &s, nil
 }
 
+// FindActiveSessionByCLISessionID 按实际 CLI 会话 id（codex thread id / ACP
+// session id）找 active 行：run_codex 传 session_id 直接续接、hook 事件登记
+// 收敛都靠它。同 id 多行（不同 key）时取最近使用的。
+func (d *DB) FindActiveSessionByCLISessionID(agent, cliSessionID string) (*AgentSession, error) {
+	row := d.conn.QueryRow(
+		`SELECT `+sessionCols+` FROM agent_sessions WHERE agent = ? AND cli_session_id = ?
+		 AND status = 'active' ORDER BY last_used_at DESC LIMIT 1`, agent, cliSessionID)
+	s, err := scanSession(row.Scan)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &s, nil
+}
+
+// FindActiveSessionIDsByPrefix 返回该 agent active 行中、cli_session_id 归一化
+// （小写、去连字符）后具有给定前缀的完整 id（去重）。用于把被截断的会话 id
+// 前缀（如 uuid 前 8 位短 id）解析回唯一完整 id，前缀匹配在 Go 侧完成。
+func (d *DB) FindActiveSessionIDsByPrefix(agent, prefix string) ([]string, error) {
+	rows, err := d.conn.Query(
+		`SELECT DISTINCT cli_session_id FROM agent_sessions
+		 WHERE agent = ? AND status = 'active'
+		 AND cli_session_id IS NOT NULL AND cli_session_id != ''`, agent)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		normalized := strings.ReplaceAll(strings.ToLower(s), "-", "")
+		if strings.HasPrefix(normalized, prefix) {
+			out = append(out, s)
+		}
+	}
+	return out, rows.Err()
+}
+
 // FindRecentActiveSession 追加式任务：同 agent 同目录最近使用的 active session。
 func (d *DB) FindRecentActiveSession(agent, projectPath string) (*AgentSession, error) {
 	row := d.conn.QueryRow(

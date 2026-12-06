@@ -77,13 +77,35 @@ func TestLooksLikeResumeFailure(t *testing.T) {
 	}
 }
 
+// 会话失效特征（可扩展）：codebuddy 重启后旧 session 失效输出
+// "No conversation found with session ID: xxx"（注意大小写不敏感），
+// 以及 codex 等同类错误；正常输出不得误报。
+func TestLooksLikeInvalidSession(t *testing.T) {
+	hits := []string{
+		"No conversation found with session ID: 0aa9d2ea-208f-47e9-a403-f95d0e5caaee",
+		"no conversation found with session id",
+		"error: conversation not found",
+		"no such session: abc",
+		"error: no session found for id",
+		"thread/resume failed: thread not found",
+	}
+	for _, s := range hits {
+		if !LooksLikeInvalidSession(s) {
+			t.Fatalf("应命中会话失效特征: %q", s)
+		}
+	}
+	if LooksLikeInvalidSession("任务已完成，一切正常") {
+		t.Fatalf("正常输出不应命中会话失效特征")
+	}
+}
+
 func TestResolveSessionRules(t *testing.T) {
 	database := testDB(t)
 	cfg := config.Load()
 	cliSession := "99999999-8888-7777-6666-555555555555"
 
 	// 第一次派发：新建计划（key 已算好）
-	resolved, err := ResolveSession(database, cfg, "codex", "写一个排序算法", "", "/tmp/w", "", false)
+	resolved, err := ResolveSession(database, cfg, "codex", "写一个排序算法", "", "/tmp/w", "", "", false)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -95,12 +117,12 @@ func TestResolveSessionRules(t *testing.T) {
 		&cliSession, "/tmp/w", resolved.Topic, nil, nil); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
-	resolved2, _ := ResolveSession(database, cfg, "codex", "写一个排序算法", "", "/tmp/w", "", false)
+	resolved2, _ := ResolveSession(database, cfg, "codex", "写一个排序算法", "", "/tmp/w", "", "", false)
 	if !resolved2.Reused || resolved2.Reason != "topic" || resolved2.CLISessionID != cliSession {
 		t.Fatalf("topic reuse failed: %+v", resolved2)
 	}
 	// 追加式表述 → 同目录最近 active session
-	resolved3, _ := ResolveSession(database, cfg, "codex", "继续改一下", "", "/tmp/w", "", false)
+	resolved3, _ := ResolveSession(database, cfg, "codex", "继续改一下", "", "/tmp/w", "", "", false)
 	if !resolved3.Reused || resolved3.Reason != "followup" {
 		t.Fatalf("followup reuse failed: %+v", resolved3)
 	}
@@ -110,14 +132,66 @@ func TestResolveSessionRules(t *testing.T) {
 		t.Fatalf("upsert task: %v", err)
 	}
 	// claude 无 cli_session_id → _fresh 检查按新建处理（无 id 不可复用）
-	resolved4, _ := ResolveSession(database, cfg, "claude", "另一个任务", "task-1", "/tmp/w", "", false)
+	resolved4, _ := ResolveSession(database, cfg, "claude", "另一个任务", "task-1", "/tmp/w", "", "", false)
 	if resolved4.Reused {
 		t.Fatalf("session without cli id should not be reused")
 	}
 	// force_new 跳过复用
-	resolved5, _ := ResolveSession(database, cfg, "codex", "写一个排序算法", "", "/tmp/w", "", true)
+	resolved5, _ := ResolveSession(database, cfg, "codex", "写一个排序算法", "", "/tmp/w", "", "", true)
 	if resolved5.Reused {
 		t.Fatalf("force_new should skip reuse")
+	}
+}
+
+// 显式 session_id：按 CLI 会话 id 直接续接——复用表有该 id 时复用该行；
+// 没有时也按该 id 直接 resume（session_key 与 hook 登记同构 agent|profile|<id>），
+// 且优先级高于 session_key；forceNew（降级新建）时不续接。
+func TestResolveSessionByExplicitSessionID(t *testing.T) {
+	database := testDB(t)
+	cfg := config.Load()
+	const sid = "01a1e229-c643-7112-9c82-465649d244e4"
+
+	// 复用表无该 id（外部会话/未被 hook 登记过）：仍按该 id 直接续接
+	resolved, err := ResolveSession(database, cfg, "codex", "接着这个会话继续", "",
+		"/tmp/w", "some-key", sid, false)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if !resolved.Reused || resolved.Reason != "session_id" || resolved.CLISessionID != sid {
+		t.Fatalf("session_id direct resume failed: %+v", resolved)
+	}
+	if resolved.SessionKey != "codex|profile|"+sid {
+		t.Fatalf("session_key 应与 hook 登记同构: %q", resolved.SessionKey)
+	}
+
+	// hook 事件登记该 id 后再解析：命中同一行（source=event_hook）
+	if _, _, err := database.UpsertHookSession("codex", sid, "/tmp/w"); err != nil {
+		t.Fatalf("hook upsert: %v", err)
+	}
+	resolved2, err := ResolveSession(database, cfg, "codex", "接着这个会话继续", "",
+		"/tmp/w", "some-key", sid, false)
+	if err != nil {
+		t.Fatalf("resolve2: %v", err)
+	}
+	if !resolved2.Reused || resolved2.Reason != "session_id" || resolved2.CLISessionID != sid {
+		t.Fatalf("session_id reuse from table failed: %+v", resolved2)
+	}
+	if resolved2.SessionRow == nil || resolved2.SessionRow.Source != "event_hook" {
+		t.Fatalf("应复用 event_hook 登记行: %+v", resolved2.SessionRow)
+	}
+
+	// session_id 优先于 session_key：给了别的命名 key 也按 id 续接
+	resolved3, err := ResolveSession(database, cfg, "codex", "接着这个会话继续", "",
+		"/tmp/w", "other-name", sid, false)
+	if err != nil || !resolved3.Reused || resolved3.Reason != "session_id" || resolved3.CLISessionID != sid {
+		t.Fatalf("session_id 应优先于 session_key: %+v err=%v", resolved3, err)
+	}
+
+	// forceNew（resume 失败降级）时不按 session_id 续接
+	resolved4, err := ResolveSession(database, cfg, "codex", "接着这个会话继续", "",
+		"/tmp/w", "", sid, true)
+	if err != nil || resolved4.Reused {
+		t.Fatalf("force_new 应跳过 session_id 续接: %+v err=%v", resolved4, err)
 	}
 }
 

@@ -1,10 +1,13 @@
-// pipeline_test.go：@ 前缀直连路由对 omp 与 @acp（默认 ACP agent 开关）的解析。
+// pipeline_test.go：@ 前缀直连路由对 omp 与 @acp（默认 ACP agent 开关）的解析，
+// 以及任务完成汇报「输出节选」的清洗回归。
 package pipeline
 
 import (
+	"strings"
 	"testing"
 
 	"xiaoman/internal/config"
+	"xiaoman/internal/outputclean"
 )
 
 func TestResolvePrefixAgent(t *testing.T) {
@@ -27,10 +30,86 @@ func TestResolvePrefixAgent(t *testing.T) {
 }
 
 func TestPrefixReMatchesOmpAndAcp(t *testing.T) {
-	for _, name := range []string{"omp", "acp", "opcnode", "opencode"} {
+	for _, name := range []string{"omp", "acp", "opcnode", "opencode", "antigravity"} {
 		m := prefixRe.FindStringSubmatch("@" + name + " 做个任务")
 		if m == nil || m[1] != name {
 			t.Errorf("@%s 未被 prefixRe 识别: %v", name, m)
 		}
+	}
+}
+
+// 回归：2026-11-21 21:00 job#94 与 2026-11-22 07:00 job#93 的 scheduled 消息
+// 因包装头挡住 ^@ 锚定，落入调度员 LLM 判断后漏调 run_pi，任务声称已派发却
+// 没有创建任何 run（无完成回报）。scheduled 消息里的 @agent 必须同样直连。
+func TestDispatchPrefixMatchScheduledHeader(t *testing.T) {
+	// 手动 @agent：消息开头直接命中
+	m := dispatchPrefixMatch("@pi 做个任务")
+	if m == nil || m[1] != "pi" || m[2] != "做个任务" {
+		t.Fatalf("手动 @pi 应直连命中: %v", m)
+	}
+	// scheduled 包装头 + @pi payload：跳过头行后直连命中，payload 全文保留
+	scheduled := "[定时任务「llmprice SOP 每晚执行」触发 | 来源: scheduled | job_id=94]\n" +
+		"@pi 每日定时任务：请完整读取文件 /home/volsifly/AI-WORK-SPACE/llmprice/SOP.md\n" +
+		"[session_key:llmprice-sop-daily]"
+	m = dispatchPrefixMatch(scheduled)
+	if m == nil || m[1] != "pi" {
+		t.Fatalf("scheduled 包装头后的 @pi 应直连命中: %v", m)
+	}
+	if !strings.Contains(m[2], "llmprice/SOP.md") ||
+		!strings.Contains(m[2], "[session_key:llmprice-sop-daily]") {
+		t.Fatalf("直连任务文本应保留 payload 全文（含 session_key 标记）: %q", m[2])
+	}
+	// 无 @agent 的 scheduled 消息（自然语言指令，如 job#18）不直连，仍走调度员
+	if m := dispatchPrefixMatch("[定时任务「月度AI账单报销归档提醒」触发 | 来源: scheduled | job_id=18]\n每月例行：提醒用户归档"); m != nil {
+		t.Fatalf("无 @agent 的 scheduled 消息不应直连: %v", m)
+	}
+	// 普通用户消息不受影响
+	if m := dispatchPrefixMatch("今天天气怎么样"); m != nil {
+		t.Fatalf("普通消息不应命中 @前缀: %v", m)
+	}
+}
+
+// noisyHookOutput 模拟 hook 回传的 ACP run 日志尾部（含协议噪音 + 正文 + 结论行）。
+const noisyHookOutput = `[acp] prompt 已发送（chars=1176），开始执行…
+[acp][tool] write（update @ /tmp/demo/out.md） [in_progress]
+[acp][tool] shell（call @ /tmp/demo） [pending]
+报表已生成：/tmp/demo/out.md，共 3 项额度异常。
+[notify:item/commandExecution/terminalInteraction] {"item":{"id":"item_1"}}
+{"jsonrpc":"2.0","method":"session/update","params":{}}
+
+[acp] prompt 完成 stopReason=end_turn 耗时=19.3s usage: in=10704 out=788
+[acp] ACP agent 进程已退出（stdout EOF）
+NEED_CLARIFY=no
+`
+
+func TestComposeCompletionReportCleansExcerpt(t *testing.T) {
+	cfg := &config.Config{ReplyOutputTailChars: 2500}
+	payload := map[string]any{
+		"agent": "omp", "label": "omp", "status": "done", "exit_code": 0,
+		"duration_ms": 19300.0, "task": "生成日报",
+		"output": noisyHookOutput, "output_tail": noisyHookOutput,
+	}
+	reply := composeCompletionReport(cfg, payload)
+	for _, noise := range []string{"[acp][tool]", "[notify:", "jsonrpc", "session_info_update", "进程已退出"} {
+		if strings.Contains(reply, noise) {
+			t.Errorf("完成汇报的输出节选不应包含协议噪音 %q:\n%s", noise, reply)
+		}
+	}
+	if !strings.Contains(reply, "报表已生成") || !strings.Contains(reply, "NEED_CLARIFY=no") {
+		t.Errorf("完成汇报应保留正文与结论键值行:\n%s", reply)
+	}
+}
+
+func TestPushExcerptCapsConfiguredBudget(t *testing.T) {
+	long := strings.Repeat("正文行内容\n", 2000)
+	if got := pushExcerpt("omp", long, 2500); len([]rune(got)) > outputclean.DefaultMaxChars+5 {
+		t.Errorf("配置超长时应收敛到默认上限 %d，实际 %d",
+			outputclean.DefaultMaxChars, len([]rune(got)))
+	}
+	if got := pushExcerpt("omp", long, 800); len([]rune(got)) > 805 {
+		t.Errorf("配置较短时应尊重配置上限，实际 %d", len([]rune(got)))
+	}
+	if got := pushExcerpt("omp", "[acp][tool] shell（call） [pending]\n", 2500); got != "" {
+		t.Errorf("纯噪音输出应得到空节选，got %q", got)
 	}
 }

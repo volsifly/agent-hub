@@ -52,6 +52,9 @@ type Options struct {
 
 // Run 一次性适配器主流程，返回退出码（对应 acp_runner.main）。
 func Run(opts Options) int {
+	started := time.Now()
+	// ACP 完成回调上下文（派发会话才有；用户手动跑 xiaoman acp 时为 nil 不回报）
+	rep := reportContextFromEnv()
 	// 解析启动配置：命名配置 + 显式覆盖。协议实现（下方）对 opencode / omp 完全复用。
 	launch := BuiltinLaunch(opts.Agent)
 	if opts.Command != "" {
@@ -89,6 +92,7 @@ func Run(opts Options) int {
 	task := string(taskB)
 	if strings.TrimSpace(task) == "" {
 		fmt.Println("[acp] 任务为空（stdin 无内容），退出")
+		rep.report("failed", "任务为空（stdin 无内容）", 1, time.Since(started).Milliseconds(), "")
 		return 1
 	}
 	cwd := opts.Cwd
@@ -97,6 +101,8 @@ func Run(opts Options) int {
 	}
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		fmt.Printf("[acp] --cwd 不存在: %s\n", cwd)
+		rep.report("failed", fmt.Sprintf("--cwd 不存在: %s", cwd), 1,
+			time.Since(started).Milliseconds(), "")
 		return 1
 	}
 	initTimeout := opts.InitTimeout
@@ -108,7 +114,6 @@ func Run(opts Options) int {
 		promptTimeout = 24 * time.Hour
 	}
 
-	started := time.Now()
 	// 启动日志固定打印最终解析后的绝对 cwd：--cwd 相对路径只在这里解析一次，
 	// 之后（含 --resume 的 session/load）都用同一个绝对路径，便于一眼排查拼接问题。
 	if cwd != opts.Cwd {
@@ -118,6 +123,7 @@ func Run(opts Options) int {
 	conn, err := newConnection(command, cwd, launch.Env)
 	if err != nil {
 		fmt.Printf("[acp] ❌ %v\n", err)
+		rep.report("failed", err.Error(), 1, time.Since(started).Milliseconds(), "")
 		return 1
 	}
 	var modelErr error
@@ -158,9 +164,13 @@ func Run(opts Options) int {
 			fmt.Printf("[acp] ❌ %v\n", err)
 			if strings.Contains(strings.ToLower(err.Error()), "auth") && len(authMethods) > 0 {
 				fmt.Printf("[acp] 提示：agent 侧需要认证，请先在终端执行 `%s` 后重试\n", loginHint)
+				rep.report("failed", "agent 侧需要认证："+err.Error(), 3,
+					time.Since(started).Milliseconds(), "")
 				conn.close()
 				return 3
 			}
+			rep.report("failed", err.Error(), int64(exitCodeOf(err)),
+				time.Since(started).Milliseconds(), "")
 			conn.close()
 			return exitCodeOf(err)
 		}
@@ -197,12 +207,16 @@ func Run(opts Options) int {
 			}, initTimeout)
 			if err != nil {
 				fmt.Printf("[acp] ❌ %v\n", err)
+				rep.report("failed", err.Error(), int64(exitCodeOf(err)),
+					time.Since(started).Milliseconds(), "")
 				conn.close()
 				return exitCodeOf(err)
 			}
 			sid, _ := res["sessionId"].(string)
 			if sid == "" {
 				fmt.Println("[acp] ❌ session/new 未返回 sessionId")
+				rep.report("failed", "session/new 未返回 sessionId", 1,
+					time.Since(started).Milliseconds(), "")
 				conn.close()
 				return 1
 			}
@@ -229,9 +243,13 @@ func Run(opts Options) int {
 			fmt.Printf("[acp] ❌ %v\n", err)
 			if strings.Contains(strings.ToLower(err.Error()), "auth") && len(authMethods) > 0 {
 				fmt.Printf("[acp] 提示：agent 侧需要认证，请先在终端执行 `%s` 后重试\n", loginHint)
+				rep.report("failed", "agent 侧需要认证："+err.Error(), 3,
+					time.Since(started).Milliseconds(), conn.sid)
 				conn.close()
 				return 3
 			}
+			rep.report("failed", err.Error(), int64(exitCodeOf(err)),
+				time.Since(started).Milliseconds(), conn.sid)
 			conn.close()
 			return exitCodeOf(err)
 		}
@@ -243,12 +261,16 @@ func Run(opts Options) int {
 			stop, time.Since(started).Seconds(), summarizeUsage(result["usage"]), conn.thoughtChars())
 		conn.close()
 		if stop == "end_turn" {
+			// ACP 完成回调：任务真实结束（协议层 end_turn），主动 POST 完成事件
+			rep.report("done", "", 0, time.Since(started).Milliseconds(), conn.sid)
 			return 0
 		}
 		if stop == "refused" {
 			fmt.Println("[acp] agent 拒绝执行（refused）")
 		}
 		// cancelled / max_tokens / 其他：一律按失败收尾（外层会汇报输出节选）
+		rep.report("failed", fmt.Sprintf("ACP stopReason=%s", stop), 1,
+			time.Since(started).Milliseconds(), conn.sid)
 		return 1
 	}
 }

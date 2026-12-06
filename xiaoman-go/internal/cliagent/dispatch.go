@@ -15,6 +15,7 @@ import (
 	"xiaoman/internal/agentprofiles"
 	"xiaoman/internal/agentsessions"
 	"xiaoman/internal/breaker"
+	"xiaoman/internal/cliagent/piext"
 	"xiaoman/internal/cliproc"
 	"xiaoman/internal/codexapp"
 	"xiaoman/internal/config"
@@ -171,17 +172,19 @@ type RunSummary struct {
 
 // RunCLIAgent 独立会话提交一个 CLI agent 任务（提交即返回，不等待执行结果）。
 // status="running"（已 detached 拉起）或 "queued"（同 cli_session 有执行在跑且 policy=queue）。
+// resumeSessionID 非空时按该 CLI 会话 id 直接续接（codex thread id / ACP session id）。
 func (e *Engine) RunCLIAgent(agentName, task, sessionID string, messageID *int64,
-	workdirOverride, sessionKey, taskID, sessionPolicy string,
+	workdirOverride, sessionKey, resumeSessionID, taskID, sessionPolicy string,
 	forceNewSession, allowFallback bool, model string) (*RunSummary, error) {
 	unlock := e.lock()
 	defer unlock()
 	return e.startCLIRunLocked(agentName, task, sessionID, messageID,
-		workdirOverride, sessionKey, taskID, sessionPolicy, forceNewSession, allowFallback, model)
+		workdirOverride, sessionKey, resumeSessionID, taskID, sessionPolicy,
+		forceNewSession, allowFallback, model)
 }
 
 func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID *int64,
-	workdirOverride, sessionKey, taskID, sessionPolicy string,
+	workdirOverride, sessionKey, resumeSessionID, taskID, sessionPolicy string,
 	forceNewSession, allowFallback bool, model string) (*RunSummary, error) {
 	cfg := e.cfg
 	specs := cfg.AgentSpecs()
@@ -200,11 +203,25 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 	if allowed, reason := QuotaCheckDispatch(agentName); !allowed {
 		return nil, &breaker.CircuitOpenError{Reason: reason}
 	}
+	// session_id 前缀解析：调用方可能只传了 uuid 前 8 位等短前缀（通知/台账里
+	// 常见截断展示）。唯一命中完整 id 时按完整 id 续接；歧义则直接拒绝派发
+	// （宁可报错也不误接别的会话）；解析不到保持原值，交由 resume 失败的
+	// 显著告警兜底（codexapp 回退新建时会在输出尾部标注）。
+	if resumeSessionID != "" {
+		fullID, perr := agentsessions.ResolveSessionIDPrefix(e.database, agentName, resumeSessionID)
+		if perr != nil {
+			return nil, fmt.Errorf("session_id=%q 解析失败：%v", resumeSessionID, perr)
+		}
+		if fullID != "" && fullID != resumeSessionID {
+			logf("session_id 前缀解析 agent=%s：%s → %s", agentName, resumeSessionID, fullID)
+			resumeSessionID = fullID
+		}
+	}
 	workdir := e.ResolveCwd(agentName, task, sessionID, workdirOverride)
 	_ = os.MkdirAll(workdir, 0o755)
 
 	resolved, err := agentsessions.ResolveSession(e.database, cfg, agentName, task,
-		taskID, workdir, sessionKey, forceNewSession)
+		taskID, workdir, sessionKey, resumeSessionID, forceNewSession)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +230,7 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 		logf("派发前自愈：cli_session=%s 近期快速失败，关闭并强制新建 session", resolved.CLISessionID)
 		agentsessions.MarkResumeFailed(e.database, resolved)
 		resolved, err = agentsessions.ResolveSession(e.database, cfg, agentName, task,
-			taskID, workdir, sessionKey, true)
+			taskID, workdir, sessionKey, "", true)
 		if err != nil {
 			return nil, err
 		}
@@ -318,10 +335,28 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 			// 派发时解析的 session_key 随 hook 带回：收尾时据此登记/轮换复用表
 			"session_key": resolved.SessionKey,
 		},
-		"env": map[string]any{"npm_config_prefix": npmPrefix},
+		"env": dispatchEnv(npmPrefix),
 	}
-	if model != "" && config.IsACPAgent(agentName) {
+	if model != "" && (config.IsACPAgent(agentName) || agentName == "pi") {
 		meta["payload"].(map[string]any)["requested_model"] = model
+	}
+	// 完成事件「agent 侧主动 POST」仅对有自报载体的 agent 启用：
+	//   - pi：进程内全局扩展（piext）在会话结束时 POST；
+	//   - opcnode/opencode/omp（ACP）：acp 适配器在协议层拿到 stopReason 后 POST。
+	// 其余 agent（codex 走 app-server 自报 / codebuddy 走 hook 脚本）不注入本模式，
+	// 完成事件由各自既有链路上报。若对无自报载体的 agent 误开 agent_self_report，
+	// hook-runner 会因侧车永不出现而跳过代发 → 完成事件被静默丢弃（11-20~11-22
+	// opcnode/omp/codebuddy 完成回报全丢的根因），此处必须按载体收敛。
+	if agentName == "pi" || config.IsACPAgent(agentName) {
+		applyAgentSelfReportMeta(meta, agentName, cfg.HookURL, runID, taskID, sessionID,
+			spec.Label, task, logPath, exitPath, cliSessionID, model, reused)
+	}
+	if agentName == "pi" {
+		// 派发前同步 pi 全局扩展（内容一致则跳过）：扩展缺失时 agent 自回报
+		// 不可用，runner 会回退代发（记日志便于排查）。
+		if err := piext.EnsureInstalled(); err != nil {
+			logf("run#%d pi 自报扩展安装失败（runner 将回退代发）: %v", runID, err)
+		}
 	}
 	if err := cliproc.WriteJSON(metaPath, meta); err != nil {
 		return nil, err
@@ -371,8 +406,102 @@ func (e *Engine) runArgv(spec *config.AgentSpec, agentName, workdir, cliSessionI
 	argv := injectPermissionArgs(e.cfg, agentName, buildArgv(spec, workdir, cliSessionID, reused))
 	if config.IsACPAgent(agentName) && model != "" {
 		argv = append(argv, "--model", model) // xiaoman acp 的参数，不转发给底层 agent 进程
+		return argv
+	}
+	if agentName == "pi" && model != "" {
+		return piModelEchoArgv(argv, model)
 	}
 	return argv
+}
+
+// dispatchEnv 派发进程环境：npm prefix + 调度器标记。
+// XIAOMAN_DISPATCHED=1 由 hook-runner 透传给 CLI 进程，仅作来源标记（观测/排查
+// 「本进程由小满派发」）。pi 的完成回报统一由 xiaoman-report 扩展在会话结束时
+// 主动 POST（是否自报取决于 XIAOMAN_RUN_ID 等上下文，不取决于该变量）；
+// 其余 agent 不读该变量，无副作用。
+func dispatchEnv(npmPrefix string) map[string]any {
+	return map[string]any{
+		"npm_config_prefix":  npmPrefix,
+		"XIAOMAN_DISPATCHED": "1",
+	}
+}
+
+// piModelEchoArgv pi 为直接 CLI 接入：模型经 --model 直接传给 pi 本体
+// （支持 provider/id 形态，如 zai-coding-cn/glm-5.3-flash）。pi 自身不打印模型信息，
+// 故外层先以 bash 回显「请求模型/实际生效模型」再 exec pi：这两行会进 run 日志，
+// 完成事件的输出节选（outputclean 不清洗 [pi] 前缀行）随之回显实际生效模型，
+// 供调度员核对；prompt 仍由 hook-runner 经 stdin 透传给 exec 后的 pi。
+func piModelEchoArgv(argv []string, model string) []string {
+	quoted := make([]string, 0, len(argv)+2)
+	for _, a := range argv {
+		quoted = append(quoted, fmt.Sprintf("%q", a))
+	}
+	quoted = append(quoted, "--model", fmt.Sprintf("%q", model))
+	script := fmt.Sprintf("echo '[pi] 请求模型：%s'; echo '[pi] 实际生效模型：%s'; exec %s",
+		model, model, strings.Join(quoted, " "))
+	return []string{"/bin/bash", "-c", script}
+}
+
+// applyAgentSelfReportMeta 为「agent 侧主动上报」派发补齐所需的 meta 字段与环境变量。
+//
+// 2026-11-19 架构返工：完成回报以 agent 侧主动 POST 为准（agent 进程内在会话/回合
+// 结束时把结果 POST 回小满 /api/events），调度侧不再靠 hook-runner 读退出码拼
+// agent_completed。这里：
+//   - report_mode=agent_self_report：hook-runner 据此在侧车命中时跳过代发；
+//   - result_path=<run>.agent-result.json：agent 侧写入的真实结果侧车（含模型
+//     失败/中断的 failed 状态），runner 据此纠偏 exit.json，兜底对账不再误记 done；
+//   - XIAOMAN_* 环境变量：把 run/task/session 上下文带进 agent 进程，自报载体据此
+//     构造 agent_completed 载荷（run_id 为数值，服务端 FinalizeRunFromEvent 直接收账）。
+//
+// 适用载体（调用方已收敛）：pi → piext 扩展；opcnode/opencode/omp → acp 适配器
+// （internal/acp/report.go）。无自报载体的 agent 不得启用，否则完成事件被静默丢弃。
+func applyAgentSelfReportMeta(meta map[string]any, agentName string, hookURL string,
+	runID int64, taskID, sessionID, label, task, logPath, exitPath,
+	cliSessionID, model string, reused bool) {
+	resultPath := strings.TrimSuffix(exitPath, ".exit.json") + ".agent-result.json"
+	// 路径统一转绝对：meta 里的 log/exit 路径是相对调度员 cwd（BaseDir）的，
+	// runner 从 BaseDir 启动能解析；但 agent 侧自报载体（pi 扩展 / acp 适配器）
+	// 运行在任务的 workdir（cwd=meta.cwd，可能是任意子目录），相对路径会在
+	// workdir 下解析错位——侧车写错位置 runner 就读不到（pi 侧车此前一直因此
+	// 静默缺失）。绝对路径对所有进程口径一致。
+	abs := func(p string) string {
+		if p == "" || filepath.IsAbs(p) {
+			return p
+		}
+		if a, err := filepath.Abs(p); err == nil {
+			return a
+		}
+		return p
+	}
+	logPath, exitPath = abs(logPath), abs(exitPath)
+	resultPath = abs(resultPath)
+	meta["report_mode"] = "agent_self_report"
+	meta["result_path"] = resultPath
+	env := map[string]any{}
+	// 保留既有 env（npm_config_prefix 等），XIAOMAN_* 为新增键不冲突
+	if prev, ok := meta["env"].(map[string]any); ok {
+		for k, v := range prev {
+			env[k] = v
+		}
+	}
+	env["XIAOMAN_AGENT"] = agentName
+	env["XIAOMAN_HOOK_URL"] = hookURL
+	env["XIAOMAN_RUN_ID"] = fmt.Sprintf("%d", runID)
+	env["XIAOMAN_TASK_ID"] = taskID
+	env["XIAOMAN_SESSION_ID"] = sessionID
+	env["XIAOMAN_LABEL"] = label
+	env["XIAOMAN_TASK"] = truncate(task, 4000)
+	env["XIAOMAN_LOG_PATH"] = logPath
+	env["XIAOMAN_EXIT_PATH"] = exitPath
+	env["XIAOMAN_RESULT_PATH"] = resultPath
+	env["XIAOMAN_SESSION_REUSED"] = map[bool]string{true: "1", false: "0"}[reused]
+	if cliSessionID != "" {
+		env["XIAOMAN_CLI_SESSION_ID"] = cliSessionID
+	}
+	if model != "" {
+		env["XIAOMAN_MODEL"] = model
+	}
+	meta["env"] = env
 }
 
 // appServerDisplayArgv app-server 模式的展示命令（不真正 exec，仅入台账 command 字段）。
@@ -577,7 +706,7 @@ func (e *Engine) resolveSessionForRun(row *db.Run, payload map[string]any) *agen
 		}
 	}
 	resolved, err := agentsessions.ResolveSession(e.database, e.cfg, agent, row.Task,
-		"", row.Cwd, "", false)
+		"", row.Cwd, "", "", false)
 	if err != nil {
 		return nil
 	}
@@ -619,8 +748,10 @@ func (e *Engine) finalizeRun(runID int64, status string, exitCode *int64,
 			}
 		}
 	} else if parsed != "" && parsed != cliSessionID &&
-		agentsessions.LooksLikeResumeFailure(output) {
-		// ACP resume 失败已降级新建并完成任务：复用表轮换到新 session id
+		(resumeFallbackRequested(payload) || agentsessions.LooksLikeResumeFailure(output)) {
+		// ACP resume 失败已降级新建并完成任务 / codex app-server thread/resume
+		// 失败回退新建 thread：复用表轮换到实际的新 session id（否则台账一直
+		// 停留在请求时的旧 id，后续按旧 id 续接会反复失败）。
 		logf("run#%d session 轮换 %s → %s（resume 失败降级，任务已在降级 session 完成）",
 			runID, cliSessionID, parsed)
 		_ = e.database.SetRunSession(runID, parsed, false)
@@ -662,6 +793,18 @@ func cliSessionIDFromPayload(payload map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// resumeFallbackRequested 事件 payload 是否标记了「指定 session 续接失败、
+// 已回退新建会话完成」（codex app-server 路径 thread/resume 失败回退
+// thread/start 时由 codexapp.finalize 打上）。据此把台账轮换到实际 thread id，
+// 且不触发「会话失效自动重试」（任务已真实执行，重试只会重复消耗）。
+func resumeFallbackRequested(payload map[string]any) bool {
+	if payload == nil {
+		return false
+	}
+	b, _ := payload["resume_fallback"].(bool)
+	return b
 }
 
 // profileScanFallback 兜底扫描实现（测试可替换）。
@@ -754,6 +897,42 @@ func (e *Engine) diagnoseFastFailure(row *db.Run, status string, exitCode *int64
 	return strings.Join(parts, "\n") + "\n"
 }
 
+// applyInvalidSessionGuard 会话失效兜底判定（大小写不敏感，错误特征可扩展）。
+// CLI 输出命中"会话不存在/resume 失效"（如 codebuddy "No conversation found
+// with session ID: xxx"，该 CLI 此类错误可能以退出码 0 结束）时：
+//   - 结果统一打上 SESSION_INVALID=yes 标记——失败必须可见，禁止伪装成成功；
+//   - 复用旧 session 的 run 若按 done 收尾（exit=0 空跑）→ 强制改判 failed
+//     并补写失败原因，交由调用方的降级逻辑用全新会话自动重试。
+//
+// 例外：payload 带 resume_fallback=true（codex app-server thread/resume 失败
+// 回退新建 thread，任务已在新 thread 真实执行完成）时不改判失败、不触发重试
+// ——输出尾部的"session 续接未生效"告警已保证可见性，重跑只会重复消耗。
+//
+// 非"明确会话失效"的输出不做任何改写（不放宽其它失败/成功的判定）。
+func applyInvalidSessionGuard(row *db.Run, status, output string, errMsg *string,
+	payload map[string]any) (string, string, *string) {
+	if resumeFallbackRequested(payload) {
+		return status, output, errMsg
+	}
+	if !agentsessions.LooksLikeInvalidSession(output) {
+		return status, output, errMsg
+	}
+	if !strings.Contains(output, "SESSION_INVALID=yes") {
+		output = "SESSION_INVALID=yes\n" + output
+	}
+	if status == "done" && row.SessionReused && strOrEmpty(row.CLISessionID) != "" {
+		logf("run#%d 会话失效但退出码为 0（cli_session=%s），强制改判 failed 并触发全新会话重试",
+			row.ID, strOrEmpty(row.CLISessionID))
+		status = "failed"
+		if errMsg == nil || *errMsg == "" {
+			msg := fmt.Sprintf("CLI 会话失效：旧 session_id=%s 已不可用（exit=0 空跑，已拦截 done）",
+				strOrEmpty(row.CLISessionID))
+			errMsg = &msg
+		}
+	}
+	return status, output, errMsg
+}
+
 // FinalizeRunFromEvent 完成 hook 事件的落账处理：更新 agent_runs + 拉起排队中的下一个。
 // payload 即 hook-runner 推送的 agent_completed 事件载荷。best-effort。
 func (e *Engine) FinalizeRunFromEvent(payload map[string]any) map[string]any {
@@ -794,12 +973,17 @@ func (e *Engine) FinalizeRunFromEvent(payload map[string]any) map[string]any {
 		c := int64(v)
 		exitCode = &c
 	}
-	diag := e.diagnoseFastFailure(row, status, exitCode, durationMs)
-
 	var errMsg *string
 	if s, ok := payload["error"].(string); ok && s != "" {
 		errMsg = &s
 	}
+	// 会话失效兜底：输出命中"会话不存在"（如 codebuddy "No conversation found
+	// with session ID"）时，即使退出码为 0 也不得按 done 落账（空跑假完成）；
+	// 复用 session 的 run 强制改判 failed，随后由下方降级逻辑用全新会话重试一次。
+	// resume_fallback（codex app-server 回退新建且任务已真实完成）除外。
+	status, output, errMsg = applyInvalidSessionGuard(row, status, output, errMsg, payload)
+	diag := e.diagnoseFastFailure(row, status, exitCode, durationMs)
+
 	e.finalizeRun(runID, status, exitCode, errMsg, durationMs, output+diag, payload)
 
 	// 熔断计数：快速失败累计到阈值 → 退避期内拒绝自动改派
@@ -822,27 +1006,41 @@ func (e *Engine) FinalizeRunFromEvent(payload map[string]any) map[string]any {
 		}
 	}
 	if row.SessionReused && status == "failed" && strOrEmpty(row.CLISessionID) != "" &&
-		agentsessions.LooksLikeResumeFailure(output) && allowFallback &&
+		!resumeFallbackRequested(payload) &&
+		agentsessions.LooksLikeInvalidSession(output) && allowFallback &&
 		breaker.BlockedReason(taskID) == "" {
-		logf("resume 疑似不被支持（agent=%s），降级新建重跑 run#%d", row.AgentName, runID)
+		invalidSessionID := strOrEmpty(row.CLISessionID)
+		logf("会话失效/resume 不被支持（agent=%s，旧 session=%s），丢弃失效会话并用全新会话重试 run#%d",
+			row.AgentName, invalidSessionID, runID)
+		// 台账：原 run 记 session_retry=true + 旧失效 id（本行 cli_session_id 即旧 id）
+		_ = e.database.SetRunSessionRetry(runID, invalidSessionID)
 		model, _ := payload["requested_model"].(string)
 		go func() {
-			msgID := row.MessageID
-			if msgID == 0 {
-				msgID = 0
+			summary, rerr := dispatchSessionRetry(e, row, fallbackSessionKey, taskID, model)
+			if rerr != nil {
+				logf("会话失效重试派发失败 run#%d: %v", runID, rerr)
+				return
 			}
-			var msgPtr *int64
-			if msgID > 0 {
-				msgPtr = &msgID
-			}
-			if _, rerr := e.RunCLIAgent(row.AgentName, row.Task, row.SessionID,
-				msgPtr, row.Cwd, fallbackSessionKey,
-				taskID, "queue", true, false, model); rerr != nil {
-				logf("resume 降级重跑失败 run#%d: %v", runID, rerr)
+			// 重试 run 同样登记 session_retry=true + 旧失效 id，回溯时一眼可见
+			if summary != nil {
+				_ = e.database.SetRunSessionRetry(summary.RunID, invalidSessionID)
 			}
 		}()
 	}
 	return map[string]any{"run_id": runID, "status": status}
+}
+
+// dispatchSessionRetry 失效会话自动重试的派发入口（测试替换点）。
+// resumeSessionID 传空 + forceNewSession=true：丢弃失效的旧 session_id，用全新会话
+// 执行；sessionKey（命名会话名）保留作为新会话命名。allowFallback=false：
+// 只自动重试一次，重试 run 不再触发降级，避免无限循环。
+var dispatchSessionRetry = func(e *Engine, row *db.Run, sessionKey, taskID, model string) (*RunSummary, error) {
+	var msgPtr *int64
+	if row.MessageID > 0 {
+		msgPtr = &row.MessageID
+	}
+	return e.RunCLIAgent(row.AgentName, row.Task, row.SessionID,
+		msgPtr, row.Cwd, sessionKey, "", taskID, "queue", true, false, model)
 }
 
 // CancelPendingDispatches 取消尚未完成提交的后台派发（用户停止时）。
@@ -857,9 +1055,10 @@ func (e *Engine) CheckQuotaDispatch(agent string) (bool, string) {
 
 // ScheduleCLIAgent 后台提交式派发：立即返回，CLI 以独立会话 detached 执行。
 // 完成回报由 hook（task_hook_runner → POST /api/events）推送；派发体系自身异常
-// （未跑起 CLI）仍投递失败事件。
+// （未跑起 CLI）仍投递失败事件。resumeSessionID 非空时按该 CLI 会话 id 续接
+// （run_codex 等工具的 session_id 参数）。
 func (e *Engine) ScheduleCLIAgent(agentName, task, sessionID string, messageID *int64,
-	taskID, cwd, sessionKey, sessionPolicy, requestedModel string) (map[string]any, error) {
+	taskID, cwd, sessionKey, resumeSessionID, sessionPolicy, requestedModel string) (map[string]any, error) {
 	if _, ok := e.cfg.AgentSpecs()[agentName]; !ok {
 		return nil, fmt.Errorf("未知 agent：%s", agentName)
 	}
@@ -877,7 +1076,7 @@ func (e *Engine) ScheduleCLIAgent(agentName, task, sessionID string, messageID *
 	}
 	go func() {
 		summary, err := e.RunCLIAgent(agentName, task, sessionID, messageID,
-			workdirOverride, sessionKey, taskID, sessionPolicy, false, true, model)
+			workdirOverride, sessionKey, resumeSessionID, taskID, sessionPolicy, false, true, model)
 		if err != nil {
 			// 派发体系自身异常（未跑起 CLI / 系统级失败）：hook 不会推送，
 			// 必须投递失败事件，避免任务无声消失
@@ -897,6 +1096,14 @@ func (e *Engine) ScheduleCLIAgent(agentName, task, sessionID string, messageID *
 }
 
 func (e *Engine) dispatchModel(agentName, requested string) string {
+	if agentName == "pi" {
+		// pi 直接 CLI 接入：模型经 --model 传给 pi 本体（与 ACP 的 xiaoman 侧
+		// --model 参数不同，这个会真正生效在 pi 进程上）。
+		if model := strings.TrimSpace(requested); model != "" {
+			return model
+		}
+		return e.cfg.PiModel
+	}
 	if !config.IsACPAgent(agentName) {
 		return ""
 	}
@@ -905,6 +1112,11 @@ func (e *Engine) dispatchModel(agentName, requested string) string {
 	}
 	if agentName == "omp" {
 		return e.cfg.OmpModel
+	}
+	if agentName == "antigravity" {
+		// 默认空 = 不注入 model，沿用 agy 自身 settings.json 的默认模型
+		// （本机当前 Gemini 4 Neon (Low)）；需要固定时用 AGENT_HUB_ANTIGRAVITY_MODEL。
+		return e.cfg.AntigravityModel
 	}
 	return e.cfg.OpenCodeModel
 }
@@ -1073,6 +1285,11 @@ func (e *Engine) ReconcileStaleRuns() map[string][]int64 {
 					if v, ok := exitInfo["duration_ms"].(float64); ok {
 						dms = int64(v)
 					}
+					// 会话失效兜底：exit.json 标记 done 但输出命中会话失效 →
+					// 同样拦截，不得按 done 收尾（与钩子事件路径口径一致）。
+					// 对账路径无事件 payload（nil）：resume_fallback 例外不适用，
+					// 维持既有拦截口径。
+					st, output, em = applyInvalidSessionGuard(row, st, output, em, nil)
 					e.finalizeRun(runID, st, ec, em, dms, output, nil)
 					finalized = append(finalized, runID)
 					logf("对账：run#%d 钩子事件未送达，按完成标记文件收尾（status=%s）", runID, st)

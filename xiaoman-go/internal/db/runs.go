@@ -26,6 +26,10 @@ type Run struct {
 	DurationMs    *int64  `json:"duration_ms"`
 	CLISessionID  *string `json:"cli_session_id"`
 	SessionReused bool    `json:"session_reused"`
+	// SessionRetry/InvalidSessID 失效会话自动兜底台账：该 run 是否属于
+	// "旧 session_id 失效 → 全新会话重试"链路，及被丢弃的旧失效 session id。
+	SessionRetry  bool    `json:"session_retry"`
+	InvalidSessID *string `json:"invalid_session_id"`
 	Pid           *int64  `json:"pid"`
 	CLIPid        *int64  `json:"cli_pid"`
 	CLIPgid       *int64  `json:"cli_pgid"`
@@ -36,23 +40,25 @@ type Run struct {
 
 const runCols = `id, session_id, message_id, agent_name, task, prompt, command, cwd,
 	status, exit_code, output, error, created_at, finished_at, duration_ms,
-	cli_session_id, session_reused, pid, cli_pid, cli_pgid, queue_key, log_path, exit_path`
+	cli_session_id, session_reused, session_retry, invalid_session_id,
+	pid, cli_pid, cli_pgid, queue_key, log_path, exit_path`
 
 func scanRun(scan func(dest ...any) error) (Run, error) {
 	var r Run
 	var exitCode, pid, cliPid, cliPgid, duration sql.NullInt64
 	var output string
-	var errMsg, finished, cliSess, queueKey, logPath, exitPath sql.NullString
-	var reused int
+	var errMsg, finished, cliSess, queueKey, logPath, exitPath, invalidSess sql.NullString
+	var reused, retry int
 	err := scan(&r.ID, &r.SessionID, &r.MessageID, &r.AgentName, &r.Task, &r.Prompt,
 		&r.Command, &r.Cwd, &r.Status, &exitCode, &output, &errMsg, &r.CreatedAt,
-		&finished, &duration, &cliSess, &reused, &pid, &cliPid, &cliPgid,
+		&finished, &duration, &cliSess, &reused, &retry, &invalidSess, &pid, &cliPid, &cliPgid,
 		&queueKey, &logPath, &exitPath)
 	if err != nil {
 		return Run{}, err
 	}
 	r.Output = output
 	r.SessionReused = reused != 0
+	r.SessionRetry = retry != 0
 	setInt := func(dst **int64, v sql.NullInt64) {
 		if v.Valid {
 			x := v.Int64
@@ -73,6 +79,7 @@ func scanRun(scan func(dest ...any) error) (Run, error) {
 	setStr(&r.Error, errMsg)
 	setStr(&r.FinishedAt, finished)
 	setStr(&r.CLISessionID, cliSess)
+	setStr(&r.InvalidSessID, invalidSess)
 	setStr(&r.QueueKey, queueKey)
 	setStr(&r.LogPath, logPath)
 	setStr(&r.ExitPath, exitPath)
@@ -238,11 +245,20 @@ func strSliceToAny(ss []string) []any {
 	return out
 }
 
-// SetRunSession 回填实际使用的 CLI session id 与是否复用。
+// SetRunSession 登记实际使用的 CLI session id 与是否复用。
 func (d *DB) SetRunSession(runID int64, cliSessionID string, reused bool) error {
 	_, err := d.conn.Exec(
 		`UPDATE agent_runs SET cli_session_id = ?, session_reused = ? WHERE id = ?`,
 		nullIfEmpty(cliSessionID), boolInt(reused), runID)
+	return err
+}
+
+// SetRunSessionRetry 失效会话兜底台账：标记该 run 属于"旧 session_id 失效 →
+// 全新会话重试"链路，并记录被丢弃的旧失效 session id（回溯用）。
+func (d *DB) SetRunSessionRetry(runID int64, invalidSessionID string) error {
+	_, err := d.conn.Exec(
+		`UPDATE agent_runs SET session_retry = 1, invalid_session_id = ? WHERE id = ?`,
+		nullIfEmpty(invalidSessionID), runID)
 	return err
 }
 
@@ -357,7 +373,9 @@ func RunToMap(r *Run) map[string]any {
 		"exit_code": r.ExitCode, "output": r.Output, "error": r.Error,
 		"created_at": r.CreatedAt, "finished_at": r.FinishedAt,
 		"duration_ms": r.DurationMs, "cli_session_id": r.CLISessionID,
-		"session_reused": boolInt(r.SessionReused), "pid": r.Pid,
+		"session_reused": boolInt(r.SessionReused),
+		"session_retry":  boolInt(r.SessionRetry), "invalid_session_id": r.InvalidSessID,
+		"pid": r.Pid,
 		"cli_pid": r.CLIPid, "cli_pgid": r.CLIPgid, "queue_key": r.QueueKey,
 		"log_path": r.LogPath, "exit_path": r.ExitPath,
 	}

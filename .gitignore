@@ -1,5 +1,8 @@
 # Local runtime state, conversations, media, logs and reports
 /data/
+# 邮件凭据与 UID 去重状态（/data/ 已整体忽略，这里显式列出以防目录规则调整）
+/data/mail.json
+/data/mail_state.json
 /logs/
 /agent_workspace/
 /agent_self_reports/

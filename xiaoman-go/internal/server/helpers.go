@@ -30,6 +30,15 @@ func queryDefault(r *http.Request, key, def string) string {
 	return v
 }
 
+// queryBool 读取布尔查询参数（1/true/yes/on 为真，大小写不敏感）。
+func queryBool(r *http.Request, key string) bool {
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
 func queryEscape(s string) string { return url.QueryEscape(s) }
 
 func ioReadAll(f io.Reader) ([]byte, error) { return io.ReadAll(f) }

@@ -14,6 +14,12 @@ import (
 	"xiaoman/internal/acp"
 )
 
+// PiDefaultModel pi coding agent 的默认模型：GLM Coding Plan（中国区）里的
+// glm-5.3-flash，provider 前缀 zai-coding-cn（pi 侧命名，见 ~/.pi/agent 模型目录；
+// pi auth check --provider zai-coding-cn 已就绪）。pi 接管 omp 原先"吃 GLM 套餐"的角色，
+// omp 自身改用非 GLM 套餐模型（见 acp.OmpDefaultModel）。
+const PiDefaultModel = "zai-coding-cn/glm-5.3-flash"
+
 // AgentSpec 单个 CLI agent 的命令模板（对应 config.AGENT_SPECS 条目）。
 type AgentSpec struct {
 	Label       string
@@ -63,6 +69,11 @@ type Config struct {
 	LLMModel       string
 	LLMTemperature *float32
 
+	// DispatcherMaxSteps 调度员 ReAct Agent 单轮最大步数（graph 节点执行次数，
+	// model/tools 各算一步，即约 MaxSteps/2 轮工具调用）。太小会让多工具任务
+	// 以 [GraphRunError] exceeds max steps 失败。环境变量 DISPATCHER_MAX_STEPS。
+	DispatcherMaxSteps int
+
 	HistoryAutoContextEnabled     bool
 	HistoryAutoContextMaxMessages int
 	HistoryInjectionEnabled       bool
@@ -94,6 +105,10 @@ type Config struct {
 	CLIPermissionArgs map[string][]string
 	OpenCodeModel     string // 可选：未按任务指定时 opcnode 使用的 ACP 会话模型
 	OmpModel          string // omp 默认模型（AGENT_HUB_OMP_MODEL），默认 acp.OmpDefaultModel
+	PiModel           string // pi 默认模型（AGENT_HUB_PI_MODEL），默认 PiDefaultModel（GLM Coding Plan 的 glm-5.3-flash）
+	// AntigravityModel antigravity 可选模型（AGENT_HUB_ANTIGRAVITY_MODEL）。默认空 = 不注入
+	// model，沿用 agy 自身 settings.json 的默认模型（本机当前 Gemini 4 Neon (Low)）。
+	AntigravityModel string
 
 	// 默认 ACP agent 开关：ACP_DEFAULT_AGENT=omp|opencode，默认 omp。
 	// ACPDefaultAgent 为归一化后的 omp|opencode；ACPDefaultAgentInvalid 为非法原值，
@@ -400,6 +415,8 @@ func Load() *Config {
 		LLMBaseURL:  os.Getenv("LLM_BASE_URL"),
 		LLMModel:    os.Getenv("LLM_MODEL"),
 
+		DispatcherMaxSteps: getenvInt("DISPATCHER_MAX_STEPS", 30),
+
 		HistoryAutoContextEnabled:     getenvBool("HISTORY_AUTO_CONTEXT_ENABLED", true),
 		HistoryAutoContextMaxMessages: getenvInt("HISTORY_AUTO_CONTEXT_MAX_MESSAGES", 30),
 		HistoryInjectionEnabled:       getenvBool("HISTORY_INJECTION_ENABLED", true),
@@ -432,6 +449,8 @@ func Load() *Config {
 		},
 		OpenCodeModel:          getenv("AGENT_HUB_OPENCODE_MODEL", ""),
 		OmpModel:               getenv("AGENT_HUB_OMP_MODEL", acp.OmpDefaultModel),
+		PiModel:                getenv("AGENT_HUB_PI_MODEL", PiDefaultModel),
+		AntigravityModel:       getenv("AGENT_HUB_ANTIGRAVITY_MODEL", ""),
 		ACPDefaultAgent:        acpDefault,
 		ACPDefaultAgentInvalid: acpDefaultInvalid,
 
@@ -577,8 +596,11 @@ func (c *Config) AgentEnabled(name string) bool {
 }
 
 // IsACPAgent 是否为经 ACP（stdio JSON-RPC）接入的编码 agent。
-// opcnode=OpenCode，omp=OMP；两者共用 acp.go 的协议实现。
-func IsACPAgent(name string) bool { return name == "opcnode" || name == "omp" }
+// opcnode=OpenCode，omp=OMP，antigravity=Google Antigravity CLI（agy acp）；
+// 三者共用 acp.go 的协议实现。
+func IsACPAgent(name string) bool {
+	return name == "opcnode" || name == "omp" || name == "antigravity"
+}
 
 // DefaultACPAgentName 把默认 ACP agent 映射为 cliagent 内部派发名。
 func (c *Config) DefaultACPAgentName() string {
@@ -638,14 +660,46 @@ func (c *Config) AgentSpecs() map[string]*AgentSpec {
 			},
 		},
 		// omp：同样走 xiaoman acp 适配器，但 --agent omp 选择 launch.go 的 omp 启动配置
-		// （spawn `omp acp`），默认模型 glm-5.3-flash（omp 侧命名 zhipu-coding-plan/glm-5.3-flash）。
+		// （spawn `omp acp`），默认模型 deepseek/deepseek-flash（omp 侧命名，DeepSeek 官方
+		// 凭据已在 omp 凭据库登记）——omp 不再使用 GLM Coding Plan 套餐。
 		"omp": {
 			Label:       "OMP (ACP)",
 			Argv:        []string{hookRunnerCommand(), "acp", "--agent", "omp", "--cwd", "{workdir}"},
 			StdinPrompt: true,
-			Description: "OMP agent（经 ACP 接入，默认 GLM-5.3-flash），适合代码生成、工程实现与多步骤任务",
+			Description: "OMP agent（经 ACP 接入，默认 deepseek/deepseek-flash，不占 GLM 套餐），适合代码生成、工程实现与多步骤任务",
 			Session: &AgentSessionSpec{
 				ResumeArgv: []string{hookRunnerCommand(), "acp", "--agent", "omp", "--cwd", "{workdir}",
+					"--resume", "{cli_session_id}"},
+			},
+		},
+		// pi：pi coding agent 直接 CLI 接入（pi 1.5.2 无 ACP 子命令，不能走 acp.go 协议）。
+		// --print 非交互一次执行；非 TTY stdin/stdout 下 pi 自动进入 print 模式，管道输入
+		// 会拼进首个 prompt（hook-runner 以 stdin 喂 <run>.prompt，正合此语义）。
+		// --session-id <id>：当前目录下存在该 id 会话则续接、否则新建（id 由派发方预生成，
+		// 复用/新建都确定无疑）。模型经 runArgv 注入 --model（默认 PiDefaultModel）。
+		"pi": {
+			Label:       "Pi CLI",
+			Argv:        []string{"pi", "--print", "--mode", "text"},
+			StdinPrompt: true,
+			Description: "pi coding agent CLI（默认 GLM Coding Plan / glm-5.3-flash），适合代码生成、工程实现与多步骤任务",
+			Session: &AgentSessionSpec{
+				ForceIDArgv: []string{"--session-id", "{cli_session_id}"},
+				ResumeArgv: []string{"pi", "--print", "--mode", "text",
+					"--session-id", "{cli_session_id}"},
+			},
+		},
+		// antigravity：Google Antigravity CLI（agy）经 ACP 接入（spawn `agy acp`，
+		// 2026-11-25 实测为 ACP v1 stdio 服务，agentInfo=Antigravity ACP Server，
+		// loadSession=true 支持按 session id 续接）。默认模型不注入、沿用 agy 自身
+		// settings.json 配置（本机当前 Gemini 4 Neon (Low)）；额度走 Google/Gemini
+		// 账号（oauth-personal），不占 GLM Coding Plan / DeepSeek / MOSS。
+		"antigravity": {
+			Label:       "Antigravity (ACP)",
+			Argv:        []string{hookRunnerCommand(), "acp", "--agent", "antigravity", "--cwd", "{workdir}"},
+			StdinPrompt: true,
+			Description: "Google Antigravity CLI agent（经 ACP 接入，默认模型跟随 agy 本机配置），适合代码生成、工程实现与多步骤任务",
+			Session: &AgentSessionSpec{
+				ResumeArgv: []string{hookRunnerCommand(), "acp", "--agent", "antigravity", "--cwd", "{workdir}",
 					"--resume", "{cli_session_id}"},
 			},
 		},

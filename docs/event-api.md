@@ -32,7 +32,7 @@ agent_finished / agent_hook / hook_completed
 | `duration_ms` | 耗时毫秒（缺省兜 0；汇报模板会展示） |
 | `output` 或 `output_tail` | 输出全文或尾部（自动截尾 3000 字符，双写兼容） |
 | `cwd` / `run_id` | 工作目录 / agent_runs 行 id（可选） |
-| `cli_session_id` | agent 侧会话 id（codex thread id / opcnode ACP session id）。兼容别名 `thread_id` / `thread-id` / `agent_session_id` / `session_id`，服务端入口统一归一为本字段；台账（agent_runs）与复用表（agent_sessions）据此直接落库，免回查会话文件。`session_id` 别名兜底收录 codex 官方 hooks（Stop/Interrupt/PermissionRequest）stdin 载荷——hook 转发脚本把它放在 `payload.session_id`，同时也写在请求体顶层 |
+| `cli_session_id` | agent 侧会话 id（codex thread id / opcnode ACP session id）。兼容别名 `thread_id` / `thread-id` / `agent_session_id` / `session_id`，服务端入口统一归一为本字段；台账（agent_runs）与复用表（agent_sessions）据此直接落库，免回查会话文件。`session_id` 别名兜底收录 codex 官方 hooks（Stop/Interrupt/PermissionRequest）stdin 载荷——hook 转发脚本把它放在 `payload.session_id`，同时也写在请求体顶层。payload 里解析不到时，服务端对 hook 类事件（source 含 `hook`、channel 为 `codex`/`zcode`）再从请求体顶层 `thread_id` / `session_id` 兜底补收 |
 
 **最小示例**：
 
@@ -77,6 +77,22 @@ session_id 决定汇报落到哪个对话（钉钉会话请传钉钉绑定的 se
   同构 `agent|profile|<cli_session_id>`）。外部 codex TUI 会话因此可凭事件
   session_id 直接续接（`thread/resume`），不再依赖 profile_scan 扫文件猜测；
   复用匹配 `FindProfileSession` 同时认 `profile_scan` 与 `event_hook` 两种来源。
+
+**会话标识保证**：转发脚本从 hook stdin 载荷的 `session_id`（兼容
+`thread_id`/`conversation_id`）取会话 id；载荷缺失时按 `cwd → 最近会话 id`
+映射文件（`~/.codex/hooks/cwd_sessions.json`，脚本每次收到原生 session_id
+都会回写）兜底补齐，并在 payload 里标 `session_id_source=cwd_map`。映射文件
+兜底可能把同目录的另一会话误归组，仅作"事件绝不丢会话标识"的保底。
+
+## run_codex 等派发工具的 session_id 续接
+
+`run_codex` / `run_claude_code` / `run_codebuddy` / `run_opcnode` / `run_omp`
+除 `task` / `session_key` / `session_policy` 外，支持可选参数 `session_id`：
+传 CLI 会话/线程 id（codex thread id 等）直接续接该对话，包括非调度员创建的
+外部会话（只要本机 CLI 支持 resume）。优先级：`session_id` > `session_key` >
+自动匹配；`session_id` 命中复用表即复用，未命中也按该 id 直接 resume
+（session_key 落 `agent|profile|<id>` 与 hook 登记同构，后续事件在同一行收敛）；
+CLI 报 resume 失败时按既有降级逻辑新建重跑。不传 `session_id` 时行为不变。
 
 ## 替代的原监听机制
 

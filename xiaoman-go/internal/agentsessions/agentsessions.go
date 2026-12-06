@@ -46,12 +46,20 @@ var sessionIDInlineRe = regexp.MustCompile(
 
 var sesIDRe = regexp.MustCompile(`(?i)\bsession[\s_]?id\s*[=:]\s*(ses_[A-Za-z0-9]{8,64})`)
 
-// resume 失败特征：CLI 不支持 resume / session 不存在 → 降级新建
+// resume 失败特征：CLI 不支持 resume / 会话不存在或已失效 → 降级新建。
+// 覆盖两类真实案例：
+//  1. resume 参数不被支持：unknown option / unexpected argument …
+//  2. 会话失效（整机重启后历史 session id 被清理等）：codebuddy
+//     "No conversation found with session ID: xxx"——注意这类 CLI 可能以
+//     退出码 0 结束、输出仅一行报错；codex 的 "session not found"、
+//     "thread/resume failed" 等同类错误也在此扩展匹配。
 var resumeFailRe = regexp.MustCompile(
 	`(?i)(unknown option|unrecognized option|unknown argument|unrecognized argument|` +
-		`no session found|session not found|not a valid session|failed to resume|` +
-		`invalid session|cannot resume|unexpected argument|does not belong to cwd|` +
-		`session_load_failed|thread-store conflict|already has an active writer|thread/resume failed)`)
+		`no session found|session not found|no such session|not a valid session|` +
+		`failed to resume|invalid session|cannot resume|unexpected argument|` +
+		`does not belong to cwd|session_load_failed|thread-store conflict|` +
+		`already has an active writer|thread/resume failed|` +
+		`no conversation found|conversation not found|no such conversation)`)
 
 // ExtractSessionKey 提取任务文本中的显式 session_key 标记，返回 (key, 去除标记后的任务文本)。
 func ExtractSessionKey(task string) (string, string) {
@@ -150,6 +158,14 @@ func LooksLikeResumeFailure(output string) bool {
 	return resumeFailRe.MatchString(output)
 }
 
+// LooksLikeInvalidSession 输出是否命中"会话失效"特征（resume 不被支持，
+// 或会话不存在/已被清理，如 codebuddy "No conversation found with session ID"）。
+// 失效会话自动兜底据此判定：命中即不得按 done 收尾，应丢弃失效 session_id
+// 并用全新会话重试。同类错误特征在 resumeFailRe 中统一扩展。
+func LooksLikeInvalidSession(output string) bool {
+	return LooksLikeResumeFailure(output)
+}
+
 // Resolved resolve_session 的结果（命中复用 / 新建计划）。
 type Resolved struct {
 	Reused       bool
@@ -164,13 +180,18 @@ type Resolved struct {
 }
 
 // ResolveSession 派发前解析：命中返回 reused=true；否则返回新建计划。
+// explicitSessionID 非空时优先级最高：按实际 CLI 会话 id（codex thread id 等）
+// 直接续接——复用表有该 id 就复用该行；没有（外部会话 / 未被 hook 登记过）
+// 也按该 id 直接 resume，session_key 落成 agent|profile|<id> 与 hook 登记同构，
+// 后续同一会话的事件/派发会在同一行收敛。
 func ResolveSession(database *db.DB, cfg *config.Config, agent, task string,
-	taskID string, projectPath, explicitKey string, forceNew bool) (*Resolved, error) {
+	taskID string, projectPath, explicitKey, explicitSessionID string, forceNew bool) (*Resolved, error) {
 	keyParam, cleaned := ExtractSessionKey(task)
 	if explicitKey == "" {
 		explicitKey = keyParam
 	}
 	explicitKey = strings.TrimSpace(explicitKey)
+	explicitSessionID = strings.TrimSpace(explicitSessionID)
 	topic := NormalizeTopic(cleaned)
 	path := NormalizePath(projectPath)
 	spec, ok := cfg.AgentSpecs()[agent]
@@ -196,6 +217,27 @@ func ResolveSession(database *db.DB, cfg *config.Config, agent, task string,
 		return plan, nil
 	}
 
+	// 0. 显式 session_id：直接按会话 id 续接（session_key 与其同传时也以它优先）
+	if explicitSessionID != "" {
+		row, err := database.FindActiveSessionByCLISessionID(agent, explicitSessionID)
+		if err != nil {
+			return nil, err
+		}
+		if row != nil && row.CLISessionID != nil && *row.CLISessionID != "" {
+			// 用户显式点名该会话：不受 fresh() 复用期限制
+			return &Resolved{
+				Reused: true, Reason: "session_id", SessionRow: row,
+				CLISessionID: *row.CLISessionID, SessionKey: row.SessionKey,
+				Topic: row.Topic, Agent: row.Agent, ProjectPath: row.ProjectPath,
+				CanResume: canResume,
+			}, nil
+		}
+		return &Resolved{
+			Reused: true, Reason: "session_id", CLISessionID: explicitSessionID,
+			SessionKey: agent + "|profile|" + explicitSessionID,
+			Topic:      topic, Agent: agent, ProjectPath: path, CanResume: canResume,
+		}, nil
+	}
 	// 1. 显式 session_key（命名会话）
 	if explicitKey != "" {
 		row, err := database.FindActiveSessionByKey(NamedSessionKey(agent, explicitKey))

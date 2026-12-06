@@ -29,6 +29,7 @@ type fakeServer struct {
 	resumeCalls int
 	startCalls  int
 	threadID    string // 最近一次 start/resume 返回的 thread id
+	resumeFails bool   // 置 true 时 thread/resume 返回错误（模拟无效 session id）
 }
 
 func (s *fakeServer) send(msg map[string]any) {
@@ -67,6 +68,14 @@ func (s *fakeServer) serve() {
 		case "thread/resume":
 			s.mu.Lock()
 			s.resumeCalls++
+			if s.resumeFails {
+				s.threadID = ""
+				s.mu.Unlock()
+				s.send(map[string]any{"jsonrpc": "2.0", "id": id,
+					"error": map[string]any{"code": -32600,
+						"message": "invalid session id: invalid length: expected length 32 for simple format, found 8"}})
+				continue
+			}
 			s.threadID = "thread-resumed-1"
 			s.mu.Unlock()
 			s.respond(id, map[string]any{"thread": map[string]any{"id": "thread-resumed-1"}})

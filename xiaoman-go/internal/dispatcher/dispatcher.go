@@ -248,7 +248,10 @@ func formatHistoryRow(m db.Message) string {
 
 // buildInput 组装模型输入：系统提示 + 跨轮记忆（历史）+ 本轮用户输入。
 // excludeMessageID：本轮触发消息自身 id（已落库），排除避免重复注入。
-func (d *Dispatcher) buildInput(sessionID, userText string, excludeMessageID *int64) []*schema.Message {
+// imageURLs：本轮随消息附上的图片（data:image/...;base64,...），非空时本轮用户消息
+// 以多模态 content 数组发给主模型，由主模型直接识图。
+func (d *Dispatcher) buildInput(sessionID, userText string, imageURLs []string,
+	excludeMessageID *int64) []*schema.Message {
 	msgs := []*schema.Message{schema.SystemMessage(d.systemPrompt())}
 	if d.cfg.HistoryAutoContextEnabled && d.cfg.HistoryAutoContextMaxMessages > 0 {
 		history, err := d.database.GetRecentMessages(sessionID, d.cfg.HistoryAutoContextMaxMessages+1)
@@ -267,8 +270,36 @@ func (d *Dispatcher) buildInput(sessionID, userText string, excludeMessageID *in
 			}
 		}
 	}
-	msgs = append(msgs, schema.UserMessage(userText))
+	msgs = append(msgs, userMessage(userText, imageURLs))
 	return msgs
+}
+
+// userMessage 构造本轮用户消息。带图片时用多模态 content 数组：
+// [{type:"text",...},{type:"image_url",image_url:{url:"data:..."}},...]，
+// 经 eino openai 适配层序列化为 OpenAI 兼容协议；否则退回纯文本消息。
+func userMessage(text string, imageURLs []string) *schema.Message {
+	var parts []schema.MessageInputPart
+	for _, u := range imageURLs {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		url := u
+		parts = append(parts, schema.MessageInputPart{
+			Type: schema.ChatMessagePartTypeImageURL,
+			Image: &schema.MessageInputImage{
+				MessagePartCommon: schema.MessagePartCommon{URL: &url},
+			},
+		})
+	}
+	if len(parts) == 0 {
+		return schema.UserMessage(text)
+	}
+	// 文本放最前，图片随后，与 Python 版「同一条 user 消息的 content 数组」一致
+	parts = append([]schema.MessageInputPart{
+		{Type: schema.ChatMessagePartTypeText, Text: text},
+	}, parts...)
+	return &schema.Message{Role: schema.User, UserInputMultiContent: parts}
 }
 
 // HandleRequest 一次调度员调用。
@@ -278,6 +309,10 @@ type HandleRequest struct {
 	MessageID *int64 // 本轮触发消息 id（派发关联与附件回填用）
 	TaskID    string // 所属任务 id（熔断/CLI session 关联用）
 	Channel   string // 渠道（出站路由提示）
+	// ImageURLs 本轮用户消息携带的图片（data:image/...;base64,...）。
+	// 非空时本轮 user 消息以多模态 content 数组发给主模型，由主模型直接识图
+	//（deepseek-flash 支持视觉，无需独立视觉模型）。
+	ImageURLs []string
 	Emit      EmitFn // 进度事件回调（可为 nil）
 }
 
@@ -288,15 +323,19 @@ func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (string, err
 		return "", ErrLLMNotConfigured
 	}
 	tools, _ := d.buildTools(req)
+	maxSteps := d.cfg.DispatcherMaxSteps
+	if maxSteps <= 0 {
+		maxSteps = 30 // 配置缺失/非法时的兜底（与 config 默认一致）
+	}
 	agent, err := react.NewAgent(ctx, &react.AgentConfig{
 		ToolCallingModel: d.model,
 		ToolsConfig:      compose.ToolsNodeConfig{Tools: tools},
-		MaxStep:          12,
+		MaxStep:          maxSteps,
 	})
 	if err != nil {
 		return "", err
 	}
-	out, err := agent.Generate(ctx, d.buildInput(req.SessionID, req.UserText, req.MessageID))
+	out, err := agent.Generate(ctx, d.buildInput(req.SessionID, req.UserText, req.ImageURLs, req.MessageID))
 	if err != nil {
 		return "", err
 	}
@@ -423,15 +462,40 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 			"应在以下时机自动调用，不要等用户要求——①用户提出新事项/新需求时：立即建档（新 topic_key + title，写清用户交代的目标）；"+
 			"②每次派发任务后：补一条总结（派给了谁、要做什么）；③拿到阶段性进展时：写当前状态与结论；"+
 			"④任务完成或失败时：写最终结果与关键产出；⑤被打断/叫停/恢复时：写清当前停在哪、下一步。"+
-			"只写结果总结，不要写过程流水账；同一件事从头到尾必须用同一个 topic_key，可在网页「记事本」页签回溯。",
+			"只写结果总结，不要写过程流水账；同一件事从头到尾必须用同一个 topic_key，可在网页「记事本」页签回溯。"+
+			"对已归档主题追加会正常写入且不改变其归档状态（只有显式恢复才回到默认列表）。",
 		d.notebookWrite)
 	add1(t, err, "notebook_write")
 	t, err = utils.InferTool("notebook_list",
 		"小满记事本查询：按更新时间倒序列出记事本主题（标题、更新时间、最新一句结论、md 文件路径）。"+
 			"当用户问「我一共交代过哪些事」「某件事进展到哪了」「之前那个任务结果如何」时调用；"+
-			"可按关键词过滤。需要某主题完整内容时，提示用户在网页「记事本」页签查看。",
+			"可按关键词过滤；archived=true 时列出归档区（做完收起的老主题，用 POST /api/notebook/topic/restore 可恢复）。"+
+			"需要某主题完整内容时，提示用户在网页「记事本」页签查看。",
 		d.notebookList)
 	add1(t, err, "notebook_list")
+
+	// 邮件工具：能力由外部 mailtool CLI 提供（mail_tools.go 只做命令行封装）。
+	// mailtool 不可用或账户未配置时返回友好提示，不影响其他工具与事件处理。
+	t, err = utils.InferTool("mail_fetch",
+		"拉取最近 N 封邮件（默认 10）：返回时间、发件人、主题、UID、是否有附件与正文摘要。"+
+			"读某封完整正文用 mail_read(uid)。", d.mailFetch)
+	add1(t, err, "mail_fetch")
+	t, err = utils.InferTool("mail_list",
+		"列出最近 N 封邮件（mail_fetch 的别名）：返回时间、发件人、主题、UID、附件与摘要。",
+		d.mailList)
+	add1(t, err, "mail_list")
+	t, err = utils.InferTool("mail_read",
+		"按 UID 读取单封邮件：正文纯文本优先（HTML 自动转纯文本），附件只列文件名与大小，不下载附件正文。",
+		d.mailRead)
+	add1(t, err, "mail_read")
+	t, err = utils.InferTool("mail_send",
+		"SMTP 发送邮件：to / cc / subject / 正文（纯文本，html=true 时为 HTML）/ 本地附件路径数组（可选）。"+
+			"发前请与用户确认收件人与内容。", d.mailSend)
+	add1(t, err, "mail_send")
+	t, err = utils.InferTool("mail_search",
+		"搜索邮件：在最近 50 封的发件人/主题里按关键词过滤（含 @ 视为发件人地址）。返回摘要与 UID。",
+		d.mailSearch)
+	add1(t, err, "mail_search")
 
 	// CLI 派发工具（每个启用的 agent 一个；命名会话提示追加到说明里）
 	toolDoc := map[string]string{
@@ -439,9 +503,11 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		"claude":    "后台提交编码任务给本机 Claude Code CLI agent 执行（立即返回，完成后由完成事件汇报）。适合多步骤编码任务与全流程实现。",
 		"codebuddy": "后台提交编码任务给本机 CodeBuddy CLI agent 执行（立即返回，完成后由完成事件汇报）。适合代码生成与工程任务。",
 		"opcnode":   "后台提交编码任务给本机 OpenCode agent（经 ACP / Agent Client Protocol 接入）执行（立即返回，完成后由完成事件汇报）。适合代码生成、工程实现与多步骤任务。",
-		"omp":       "后台提交编码任务给本机 OMP agent（经 ACP / Agent Client Protocol 接入，默认 GLM-5.3-flash）执行（立即返回，完成后由完成事件汇报）。与 run_opcnode 是同一套 GLM 模型，区别是 ACP 客户端实现换成 omp（spawn `omp acp`）；适合代码生成、工程实现与多步骤任务。",
+		"omp":       "后台提交编码任务给本机 OMP agent（经 ACP / Agent Client Protocol 接入，默认 deepseek/deepseek-flash，不占 GLM Coding Plan 套餐）执行（立即返回，完成后由完成事件汇报）。与 run_opcnode 同经 ACP 接入，区别是 ACP 客户端实现换成 omp（spawn `omp acp`）；适合代码生成、工程实现与多步骤任务。",
+		"pi":        "后台提交编码任务给本机 pi coding agent CLI 执行（直接 CLI 接入，默认 GLM Coding Plan 套餐的 glm-5.3-flash；完成回报会回显实际生效模型）（立即返回，完成后由完成事件汇报）。适合代码生成、工程实现与多步骤任务。",
+		"antigravity": "后台提交编码任务给本机 Google Antigravity CLI agent（agy，经 ACP / Agent Client Protocol 接入，spawn `agy acp`）执行（立即返回，完成后由完成事件汇报）。默认模型跟随 agy 本机 settings.json（当前 Gemini 4 Neon (Low)），额度走 Google/Gemini 账号、不占 GLM Coding Plan / DeepSeek / MOSS；适合代码生成、工程实现与多步骤任务。",
 	}
-	for _, name := range []string{"codex", "claude", "codebuddy", "opcnode", "omp"} {
+	for _, name := range []string{"codex", "claude", "codebuddy", "opcnode", "omp", "pi", "antigravity"} {
 		if _, exists := d.cfg.AgentSpecs()[name]; !exists {
 			continue
 		}
@@ -453,7 +519,10 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 			toolName = "run_claude_code"
 		}
 		doc := toolDoc[name] + ("同一件事的多轮调整会自动复用同一 CLI session 延续上下文；" +
-			"需要强制归到同一会话时传 session_key（相同 key 必复用同一 session）。")
+			"需要强制归到同一会话时传 session_key（相同 key 必复用同一 session）。" +
+			"要续接某个已知会话（含外部/hook 事件报回的会话）时传 session_id=该 CLI 会话 id" +
+			"（codex thread id 等，可从事件文本的「会话 [session: …]」或 read_task_logs 的 session 字段取得）；" +
+			"session_id 与 session_key 同传时以 session_id 优先，直接按该会话续接。")
 		// 该 agent 现有的命名会话 key 原样列进工具说明，防止调度 LLM 对同一件事即兴起新名字
 		if existing, dbErr := d.database.ListActiveNamedSessions(name, 5); dbErr == nil && len(existing) > 0 {
 			var lines []string
@@ -483,6 +552,16 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		}
 		if name == "omp" {
 			t, derr := utils.InferTool(toolName, doc, d.makeOmpDispatchTool(req))
+			add1(t, derr, toolName)
+			continue
+		}
+		if name == "pi" {
+			t, derr := utils.InferTool(toolName, doc, d.makePiDispatchTool(req))
+			add1(t, derr, toolName)
+			continue
+		}
+		if name == "antigravity" {
+			t, derr := utils.InferTool(toolName, doc, d.makeAntigravityDispatchTool(req))
 			add1(t, derr, toolName)
 			continue
 		}

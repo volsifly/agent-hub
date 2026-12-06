@@ -111,9 +111,9 @@ func TestACPDefaultAgentSwitch(t *testing.T) {
 	}
 }
 
-// TestIsACPAgent 两个 ACP agent 均被识别，其它不是。
+// TestIsACPAgent 三个 ACP agent 均被识别，其它不是。
 func TestIsACPAgent(t *testing.T) {
-	for _, name := range []string{"opcnode", "omp"} {
+	for _, name := range []string{"opcnode", "omp", "antigravity"} {
 		if !IsACPAgent(name) {
 			t.Errorf("IsACPAgent(%q) 应为 true", name)
 		}
@@ -125,7 +125,7 @@ func TestIsACPAgent(t *testing.T) {
 	}
 }
 
-// TestOmpSpecAndDefaultModel omp 注册为 ACP agent，argv 选择 --agent omp，默认模型为 GLM-5.3-flash。
+// TestOmpSpecAndDefaultModel omp 注册为 ACP agent，argv 选择 --agent omp，默认模型为 acp.OmpDefaultModel（deepseek/deepseek-flash，不占 GLM 套餐）。
 func TestOmpSpecAndDefaultModel(t *testing.T) {
 	t.Setenv("AGENT_HUB_ENV_FILE", t.TempDir()+"/missing.env")
 	cfg := Load()

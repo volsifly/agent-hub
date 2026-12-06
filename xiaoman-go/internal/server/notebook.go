@@ -1,14 +1,17 @@
 // notebook.go 小满记事本 API v2（纯 markdown 文件存储，挂在既有 HTTP 服务上）：
 //
-//	POST   /api/notebook/entry        追加一条结果总结（topic_key 不存在则自动建档；
-//	                                  kind/status/agent/task_id 等旧字段接受但忽略）
-//	GET    /api/notebook/topics       主题列表（keyword 搜索 + limit，updated_at 倒序）
-//	GET    /api/notebook/topic?key=   单主题 markdown 原文
-//	POST   /api/notebook/topic        更新主题标题（status 兼容接受但忽略）
-//	DELETE /api/notebook/topic?key=   删除主题文件
+//	POST   /api/notebook/entry              追加一条结果总结（topic_key 不存在则自动建档；
+//	                                        kind/status/agent/task_id 等旧字段接受但忽略）
+//	GET    /api/notebook/topics             主题列表（keyword 搜索 + limit，updated_at 倒序；
+//	                                        archived=true 列归档区；响应带 active_count/archived_count）
+//	GET    /api/notebook/topic?key=         单主题 markdown 原文（归档主题同样可读）
+//	POST   /api/notebook/topic              更新主题标题（status 兼容接受但忽略）
+//	POST   /api/notebook/topic/archive      归档主题（md 移入 archive/ 子目录，默认列表隐藏）
+//	POST   /api/notebook/topic/restore      恢复主题（md 移回主目录，回到默认列表）
+//	DELETE /api/notebook/topic?key=         删除主题文件
 //
-// 权威存储是 data/notebook/<topic_key>.md；旧 notebook_topics/notebook_entries
-// 表仅作只读存档保留在库中，本组接口不再读写它们。
+// 权威存储是 data/notebook/<topic_key>.md（归档态在 data/notebook/archive/ 下同名文件）；
+// 旧 notebook_topics/notebook_entries 表仅作只读存档保留在库中，本组接口不再读写它们。
 package server
 
 import (
@@ -28,7 +31,7 @@ func (s *Server) notebookStore() *notebook.Store {
 	return s.notebook
 }
 
-// notebookTopicView 主题出参（md 文件元信息：标题/路径/更新时间/最新一句结论）。
+// notebookTopicView 主题出参（md 文件元信息：标题/路径/更新时间/最新一句结论/归档态）。
 func notebookTopicView(t notebook.Topic) map[string]any {
 	return map[string]any{
 		"topic_key":  t.Key,
@@ -36,6 +39,7 @@ func notebookTopicView(t notebook.Topic) map[string]any {
 		"path":       t.Path,
 		"updated_at": t.UpdatedAt,
 		"latest":     t.Latest,
+		"archived":   t.Archived,
 	}
 }
 
@@ -48,7 +52,7 @@ func (s *Server) handleNotebookEntryCreate(w http.ResponseWriter, r *http.Reques
 		Title    string `json:"title"`
 		Summary  string `json:"summary"`
 		Content  string `json:"content"` // 旧字段别名，等价 summary
-		Kind     string `json:"kind"` // 以下旧字段兼容接受，不再参与存储
+		Kind     string `json:"kind"`    // 以下旧字段兼容接受，不再参与存储
 		Status   string `json:"status"`
 		Agent    string `json:"agent"`
 		TaskID   string `json:"task_id"`
@@ -78,15 +82,23 @@ func (s *Server) handleNotebookEntryCreate(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "topic": notebookTopicView(*tp)})
 }
 
-// handleNotebookTopicList GET /api/notebook/topics?keyword=&limit=
-// （keyword 兼容别名 q；按更新时间倒序返回主题元信息）
+// handleNotebookTopicList GET /api/notebook/topics?keyword=&limit=&archived=
+// （keyword 兼容别名 q；按更新时间倒序返回主题元信息；archived=true 列归档区，
+// 默认只列未归档主题。响应附 active_count/archived_count 供页面计数展示）
 func (s *Server) handleNotebookTopicList(w http.ResponseWriter, r *http.Request) {
 	keyword := strings.TrimSpace(r.URL.Query().Get("keyword"))
 	if keyword == "" {
 		keyword = strings.TrimSpace(r.URL.Query().Get("q"))
 	}
 	limit := clampInt(queryInt(r, "limit", 50), 1, 200)
-	topics, err := s.notebookStore().List(keyword, limit)
+	onlyArchived := queryBool(r, "archived")
+	var topics []notebook.Topic
+	var err error
+	if onlyArchived {
+		topics, err = s.notebookStore().ListArchived(keyword, limit)
+	} else {
+		topics, err = s.notebookStore().List(keyword, limit)
+	}
 	if err != nil {
 		errJSON(w, 500, err.Error())
 		return
@@ -95,9 +107,16 @@ func (s *Server) handleNotebookTopicList(w http.ResponseWriter, r *http.Request)
 	for _, t := range topics {
 		views = append(views, notebookTopicView(t))
 	}
+	activeCount, archivedCount, cerr := s.notebookStore().Counts()
+	if cerr != nil {
+		errJSON(w, 500, cerr.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"total_shown": len(views), "limit": limit,
-		"keyword": keyword, "topics": views,
+		"keyword": keyword, "archived": onlyArchived,
+		"active_count": activeCount, "archived_count": archivedCount,
+		"topics": views,
 	})
 }
 
@@ -150,6 +169,57 @@ func (s *Server) handleNotebookTopicUpdate(w http.ResponseWriter, r *http.Reques
 	} else {
 		// 未提供有效 title：仅校验主题存在（旧 status 字段忽略，不再报错）
 		tp, _, err = store.Get(key)
+	}
+	if errors.Is(err, notebook.ErrNotFound) {
+		errJSON(w, 404, "主题不存在："+key)
+		return
+	}
+	if err != nil {
+		errJSON(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "topic": notebookTopicView(*tp)})
+}
+
+// handleNotebookTopicArchive POST /api/notebook/topic/archive（body: {"topic_key":...}）
+// 归档主题：md 文件移入 archive/ 子目录，默认列表不再返回；不删除不改写内容。
+// 已归档主题重复归档幂等成功。
+func (s *Server) handleNotebookTopicArchive(w http.ResponseWriter, r *http.Request) {
+	s.notebookTopicArchiveAction(w, r, true)
+}
+
+// handleNotebookTopicRestore POST /api/notebook/topic/restore（body: {"topic_key":...}）
+// 恢复主题：md 文件移回主目录，回到默认列表。未归档主题幂等成功。
+func (s *Server) handleNotebookTopicRestore(w http.ResponseWriter, r *http.Request) {
+	s.notebookTopicArchiveAction(w, r, false)
+}
+
+// notebookTopicArchiveAction 归档/恢复共用入口（仅方向不同）。
+func (s *Server) notebookTopicArchiveAction(w http.ResponseWriter, r *http.Request, archive bool) {
+	var req struct {
+		TopicKey string `json:"topic_key"`
+		Key      string `json:"key"` // 兼容别名
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		errJSON(w, 400, "请求体必须是 JSON")
+		return
+	}
+	key := strings.TrimSpace(req.TopicKey)
+	if key == "" {
+		key = strings.TrimSpace(req.Key)
+	}
+	if key == "" {
+		errJSON(w, 400, "topic_key 不能为空")
+		return
+	}
+	var (
+		tp  *notebook.Topic
+		err error
+	)
+	if archive {
+		tp, err = s.notebookStore().Archive(key)
+	} else {
+		tp, err = s.notebookStore().Restore(key)
 	}
 	if errors.Is(err, notebook.ErrNotFound) {
 		errJSON(w, 404, "主题不存在："+key)

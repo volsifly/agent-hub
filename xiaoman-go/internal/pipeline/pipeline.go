@@ -20,15 +20,39 @@ import (
 	"xiaoman/internal/dispatcher"
 	"xiaoman/internal/events"
 	"xiaoman/internal/iolayers"
+	"xiaoman/internal/outputclean"
 	"xiaoman/internal/taskqueue"
 	"xiaoman/internal/vision"
 )
 
 // @前缀直连路由：@opcnode（= opencode，经 ACP 接入）/ @opencode 别名同义 /
-// @omp（OMP，经 ACP 接入）/ @acp（按 ACP_DEFAULT_AGENT 解析到默认 ACP agent）。
-var prefixRe = regexp.MustCompile(`(?is)^@(opcnode|opencode|omp|acp|codex|claude|codebuddy|mock)\b\s*(.*)`)
+// @omp（OMP，经 ACP 接入）/ @antigravity（Google Antigravity CLI，经 ACP 接入）/
+// @pi（pi CLI，直接命令行接入）/ @acp（按 ACP_DEFAULT_AGENT 解析到默认 ACP agent）。
+var prefixRe = regexp.MustCompile(`(?is)^@(opcnode|opencode|omp|acp|codex|claude|codebuddy|mock|pi|antigravity)\b\s*(.*)`)
+
+// scheduledHeaderRe 定时任务注入消息的包装头（scheduler.execJob 拼接在 payload 之前）：
+// [定时任务「名称」触发 | 来源: scheduled | job_id=N]\n。只认出现在消息开头的头行。
+var scheduledHeaderRe = regexp.MustCompile(`^\[[^\]\n]*来源[:：]\s*scheduled[^\]\n]*\][ \t]*\r?\n`)
 
 var prefixAlias = map[string]string{"opencode": "opcnode"}
+
+// dispatchPrefixMatch 路由用 @前缀匹配：消息开头命中 @agent 直接返回；定时任务
+// 注入消息（scheduled 包装头 + payload）则对头行之后的 payload 再匹配一次，使
+// scheduled 任务里的 @agent 与手动 @agent 一样走确定性直连派发。否则这类消息会
+// 全部落入调度员 LLM 判断：LLM 偶发漏调 run_* 工具时，会出现「回执声称已派发、
+// 实际从未创建 run」的静默丢任务（无完成回报、台账无执行记录可查）。
+func dispatchPrefixMatch(content string) []string {
+	trimmed := strings.TrimSpace(content)
+	if m := prefixRe.FindStringSubmatch(trimmed); m != nil {
+		return m
+	}
+	if loc := scheduledHeaderRe.FindStringIndex(trimmed); loc != nil {
+		if m := prefixRe.FindStringSubmatch(strings.TrimSpace(trimmed[loc[1]:])); m != nil {
+			return m
+		}
+	}
+	return nil
+}
 
 // resolvePrefixAgent 把 @ 前缀解析为内部 agent 名；@acp 跟随配置里的默认 ACP agent。
 func (p *Pipeline) resolvePrefixAgent(name string) string {
@@ -62,14 +86,17 @@ func logf(format string, args ...any) {
 	log.Printf("[pipeline] "+format, args...)
 }
 
-// tail 输出尾部截取（…\n + 末尾 limit 字符）。
-func tail(text string, limit int) string {
-	text = strings.TrimSpace(text)
-	r := []rune(text)
-	if len(r) <= limit {
-		return text
+// pushExcerpt 推送用输出节选：先清洗协议噪音（[acp][tool] 状态行、
+// [item:]/[notify:] 协议行、纯 JSON 协议行、空行等），再从末尾截取有意义的
+// 正文与结论键值行。长度上限取配置值与 outputclean.DefaultMaxChars 中的
+// 较小者（配置缺省 2500 → 实际 1500，符合“约 1000~1500 字符”的播报要求）。
+// 完整原始日志不受影响（hook-runner 落盘、事件载荷均为原始 tail）。
+func pushExcerpt(agent, output string, configured int) string {
+	limit := configured
+	if limit <= 0 || limit > outputclean.DefaultMaxChars {
+		limit = outputclean.DefaultMaxChars
 	}
-	return "…\n" + string(r[len(r)-limit:])
+	return outputclean.Clean(agent, output, limit)
 }
 
 // composeAcceptedReply 后台提交式派发的回执（输出事件）。
@@ -106,7 +133,8 @@ func composeCompletionReport(cfg *config.Config, payload map[string]any) string 
 	if e := strAny(payload, "error"); e != "" {
 		parts = append(parts, "错误信息："+e)
 	}
-	if t := tail(strAny(payload, "output"), cfg.ReplyOutputTailChars); t != "" {
+	if t := pushExcerpt(strAny(payload, "agent"), strAny(payload, "output"),
+		cfg.ReplyOutputTailChars); t != "" {
 		parts = append(parts, fmt.Sprintf("**输出节选**：\n\n```\n%s\n```", t))
 	}
 	if cwd := strAny(payload, "cwd"); cwd != "" {
@@ -128,7 +156,7 @@ func noLLMHint() string {
 		"我还不能理解自然语言并自动选择 agent。\n\n请用 **@前缀** 直接指定执行者，例如：\n" +
 		"- `@codex 写一个快速排序并用示例验证`\n" +
 		"- `@codebuddy 在 workspace 里创建一个输出当前时间的脚本并运行`\n" +
-		"- `@omp 用 GLM-5.3-flash 做个任务` / `@acp 交给默认 ACP agent` / `@opcnode 交给 OpenCode`\n\n" +
+		"- `@omp 交给 OMP` / `@pi 交给 pi` / `@acp 交给默认 ACP agent` / `@opcnode 交给 OpenCode`\n\n" +
 		"配置好 LLM 后，直接说需求（不加前缀）即可由我自动调度。")
 }
 
@@ -236,7 +264,11 @@ func (p *Pipeline) HandleUserMessage(ctx context.Context, sessionID, content, ta
 			})
 		}
 	}
-	// 图片理解：先把入站图片交给独立视觉模型转成结构化中文描述（降级占位，绝不阻塞）
+	// 图片理解（两条路径，绝不阻塞）：
+	//   1) 配置了独立视觉模型（VISION_*，可选覆盖）→ 先转结构化中文描述注入任务说明；
+	//   2) 默认（VISION_* 未配置）→ 把图片以 data URL 内联进本轮 user 消息 content 数组，
+	//      交给主模型（LLM_MODEL，deepseek-flash 本身支持视觉）直接识别。
+	var inlineImageURLs []string
 	if len(atts) > 0 {
 		func() {
 			defer func() {
@@ -245,6 +277,14 @@ func (p *Pipeline) HandleUserMessage(ctx context.Context, sessionID, content, ta
 				}
 			}()
 			vision.DescribeAttachments(p.cfg, atts, channel)
+			if !p.cfg.VisionConfigured() && p.cfg.ChatVisionEnabled {
+				for _, im := range vision.InlineImages(p.cfg, atts, channel) {
+					inlineImageURLs = append(inlineImageURLs, im.DataURL)
+				}
+				if len(inlineImageURLs) > 0 {
+					logf("%d 张图片已内联进主模型消息（chat_vision）", len(inlineImageURLs))
+				}
+			}
 		}()
 		content = iolayers.EnrichTaskWithAttachments(content, atts)
 		attViews := make([]map[string]any, 0, len(atts))
@@ -258,14 +298,14 @@ func (p *Pipeline) HandleUserMessage(ctx context.Context, sessionID, content, ta
 
 	// 2. 路由：@前缀直连后台提交 → LLM 事件调度 → 无 LLM 提示
 	var replyText, producer string
-	if m := prefixRe.FindStringSubmatch(strings.TrimSpace(content)); m != nil {
+	if m := dispatchPrefixMatch(content); m != nil {
 		agentName := p.resolvePrefixAgent(strings.ToLower(m[1]))
 		task := strings.TrimSpace(m[2])
 		if task == "" {
 			task = strings.TrimSpace(content)
 		}
 		if _, exists := p.cfg.AgentSpecs()[agentName]; !exists {
-			replyText = fmt.Sprintf("未知 agent：%s（可选 codex / claude / codebuddy / opcnode / omp / acp）", agentName)
+			replyText = fmt.Sprintf("未知 agent：%s（可选 codex / claude / codebuddy / opcnode / omp / pi / antigravity / acp）", agentName)
 		} else if !p.cfg.AgentEnabled(agentName) {
 			replyText = fmt.Sprintf("agent %s 已停用", agentName)
 		} else if allowed, reason := p.engine.CheckQuotaDispatch(agentName); !allowed {
@@ -274,7 +314,7 @@ func (p *Pipeline) HandleUserMessage(ctx context.Context, sessionID, content, ta
 		} else {
 			spec := p.cfg.AgentSpecs()[agentName]
 			_, derr := p.engine.ScheduleCLIAgent(agentName, task, sessionID, &messageID,
-				taskID, "", "", "queue", "")
+				taskID, "", "", "", "queue", "")
 			if derr != nil {
 				replyText = "派发失败：" + derr.Error()
 			} else {
@@ -288,7 +328,8 @@ func (p *Pipeline) HandleUserMessage(ctx context.Context, sessionID, content, ta
 		text, rerr := p.disp.Handle(ctx, dispatcher.HandleRequest{
 			SessionID: sessionID, UserText: eventText,
 			MessageID: &messageID, TaskID: taskID, Channel: channel,
-			Emit: func(event string, payload map[string]any) { emit(event, payload) },
+			ImageURLs: inlineImageURLs,
+			Emit:      func(event string, payload map[string]any) { emit(event, payload) },
 		})
 		if rerr != nil {
 			return messageID, 0, rerr

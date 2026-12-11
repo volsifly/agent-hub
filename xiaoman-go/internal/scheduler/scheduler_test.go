@@ -1,8 +1,12 @@
 package scheduler
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
+
+	"xiaoman/internal/config"
+	"xiaoman/internal/db"
 )
 
 func TestParseTrigger(t *testing.T) {
@@ -92,4 +96,29 @@ func TestValidateCron(t *testing.T) {
 
 func timeAt(y, mo, d, h, mi, s int) time.Time {
 	return time.Date(y, time.Month(mo), d, h, mi, s, 0, loc)
+}
+
+func TestCommandJobRunsWithoutTaskQueue(t *testing.T) {
+	dir := t.TempDir()
+	database, err := db.Open(filepath.Join(dir, "scheduler.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitSchema(); err != nil {
+		t.Fatal(err)
+	}
+	s := New(&config.Config{BaseDir: dir}, database)
+	job, err := s.CreateJob("fixed-command", "command", "cron:0 9 * * *", "printf 'command output'", "", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := s.RunJobOnce(job.ID, false)
+	if result["status"] != "ok" || result["task_id"] != nil {
+		t.Fatalf("固定命令应直接执行且不创建调度任务: %v", result)
+	}
+	runs, err := s.ListJobRuns(job.ID, 1)
+	if err != nil || len(runs) != 1 || runs[0].Stdout != "command output" {
+		t.Fatalf("应记录固定命令的输出: runs=%+v err=%v", runs, err)
+	}
 }

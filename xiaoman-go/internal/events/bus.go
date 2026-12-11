@@ -60,6 +60,9 @@ func (e Event) Describe() string {
 			// 正文节选；完整原始 tail 仍在事件载荷 output/output_tail 里供落账与诊断。
 			outputclean.Clean(strAny(p, "agent"), strAny(p, "output_tail"),
 				outputclean.DefaultMaxChars))
+		if failure := strAny(p, "error"); failure != "" {
+			out += "\n错误信息：" + failure
+		}
 		if qd := strAny(p, "quota_delta"); qd != "" {
 			out += "\n本次用量增量：" + qd
 		}

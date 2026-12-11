@@ -14,9 +14,12 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
@@ -67,6 +70,7 @@ func New(ctx context.Context, cfg *config.Config, database *db.DB,
 		APIKey:      cfg.LLMAPIKey,
 		Model:       cfg.LLMModel,
 		Temperature: cfg.LLMTemperature,
+		Timeout:     120 * time.Second,
 	})
 	if err != nil {
 		log.Printf("[dispatcher] 初始化模型失败（降级为不可用）: %v", err)
@@ -144,6 +148,170 @@ func (d *Dispatcher) SaveSkill(name, markdown string) string {
 	return fmt.Sprintf("skill「%s」已保存，下次事件处理即加载。", name)
 }
 
+// DeleteSkill 删除 data/skills/ 下的自定义 skill（严格限制在 CustomSkillsDir 内）。
+// kind: "file" 仅删 <name>.md；"dir" 仅删 <name>/ 目录；"all"（默认）删除两者中存在的项。
+func (d *Dispatcher) DeleteSkill(name, kind string) string {
+	name = strings.TrimSpace(name)
+	if !skillNameRe.MatchString(name) {
+		return fmt.Sprintf("skill 名不合法：%s（需为 2~40 位小写字母/数字/连字符）", name)
+	}
+	kind = strings.TrimSpace(strings.ToLower(kind))
+	if kind == "" {
+		kind = "all"
+	}
+	if kind != "file" && kind != "dir" && kind != "all" {
+		return fmt.Sprintf("kind 不合法：%s（仅支持 file / dir / all）", kind)
+	}
+	var removed []string
+	var errs []string
+	if kind == "file" || kind == "all" {
+		filePath := filepath.Join(d.cfg.CustomSkillsDir, name+".md")
+		if _, err := os.Stat(filePath); err == nil {
+			if err := os.Remove(filePath); err != nil {
+				errs = append(errs, filePath+": "+err.Error())
+			} else {
+				removed = append(removed, name+".md")
+			}
+		}
+	}
+	if kind == "dir" || kind == "all" {
+		dirPath := filepath.Join(d.cfg.CustomSkillsDir, name)
+		if info, err := os.Stat(dirPath); err == nil && info.IsDir() {
+			if err := os.RemoveAll(dirPath); err != nil {
+				errs = append(errs, dirPath+": "+err.Error())
+			} else {
+				removed = append(removed, name+"/")
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return "skill 删除部分失败：" + strings.Join(errs, "; ")
+	}
+	if len(removed) == 0 {
+		return fmt.Sprintf("未找到可删除的 skill「%s」（kind=%s）。", name, kind)
+	}
+	return fmt.Sprintf("已删除 skill「%s」（%s），下次事件处理即生效。", name, strings.Join(removed, "、"))
+}
+
+// RunSkillScript 安全执行 data/skills/<name>/ 目录下的脚本（支持 scripts/ 子目录）。
+// 严格校验路径边界，防止路径穿越与符号链接逃逸；自带超时与输出截断。
+// unsetEnv 中的环境变量名会在启动子进程前从继承环境中剔除（不传则完全继承）。
+func (d *Dispatcher) RunSkillScript(ctx context.Context, name, script string, args []string, timeoutSecs int, unsetEnv []string) string {
+	name = strings.TrimSpace(name)
+	if !skillNameRe.MatchString(name) {
+		return fmt.Sprintf("skill 名不合法：%s（需为 2~40 位小写字母/数字/连字符）", name)
+	}
+	script = strings.TrimSpace(script)
+	if script == "" || filepath.IsAbs(script) {
+		return "script 必须是 skill 目录内的相对路径（如 scripts/run.sh）"
+	}
+	skillDir := filepath.Join(d.cfg.CustomSkillsDir, name)
+	absSkillDir, err := filepath.Abs(skillDir)
+	if err != nil {
+		return "解析 skill 目录失败：" + err.Error()
+	}
+	realSkillDir, err := filepath.EvalSymlinks(absSkillDir)
+	if err != nil {
+		return fmt.Sprintf("skill 目录不存在：%s", name)
+	}
+	target := filepath.Join(absSkillDir, filepath.Clean(script))
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return fmt.Sprintf("脚本不存在：%s/%s", name, script)
+	}
+	rel, err := filepath.Rel(realSkillDir, realTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "拒绝执行：脚本路径越界，必须位于 data/skills/" + name + "/ 目录内"
+	}
+	st, err := os.Stat(realTarget)
+	if err != nil || st.IsDir() {
+		return fmt.Sprintf("目标不是可执行文件：%s/%s", name, script)
+	}
+
+	if timeoutSecs <= 0 {
+		timeoutSecs = 30
+	}
+	if timeoutSecs > 120 {
+		timeoutSecs = 120
+	}
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if st.Mode()&0o111 != 0 {
+		cmd = exec.CommandContext(runCtx, realTarget, args...)
+	} else {
+		ext := strings.ToLower(filepath.Ext(realTarget))
+		switch ext {
+		case ".sh":
+			cmd = exec.CommandContext(runCtx, "bash", append([]string{realTarget}, args...)...)
+		case ".py":
+			cmd = exec.CommandContext(runCtx, "python3", append([]string{realTarget}, args...)...)
+		case ".js", ".mjs":
+			cmd = exec.CommandContext(runCtx, "node", append([]string{realTarget}, args...)...)
+		default:
+			return fmt.Sprintf("脚本 %s/%s 无可执行权限且不支持自动推断解释器（支持 .sh / .py / .js 或 chmod +x）", name, script)
+		}
+	}
+	if d.cfg.BaseDir != "" {
+		cmd.Dir = d.cfg.BaseDir
+	}
+	env := buildSkillScriptEnv(os.Environ(), unsetEnv,
+		"XIAOMAN_SKILL_NAME="+name,
+		"XIAOMAN_SKILL_DIR="+realSkillDir,
+		"XIAOMAN_DATA_DIR="+d.cfg.DataDir,
+		"XIAOMAN_BASE_DIR="+d.cfg.BaseDir,
+	)
+	cmd.Env = env
+
+	out, runErr := cmd.CombinedOutput()
+	text := strings.TrimSpace(string(out))
+	runes := []rune(text)
+	truncated := false
+	if len(runes) > 8000 {
+		text = string(runes[:8000])
+		truncated = true
+	}
+	if runCtx.Err() == context.DeadlineExceeded {
+		return fmt.Sprintf("脚本执行超时（>%ds）：%s/%s\n%s", timeoutSecs, name, script, text)
+	}
+	suffix := ""
+	if truncated {
+		suffix = "\n...（输出已截断至 8000 字符）"
+	}
+	if runErr != nil {
+		if text == "" {
+			return fmt.Sprintf("脚本执行失败（%v）：%s/%s", runErr, name, script)
+		}
+		return fmt.Sprintf("脚本执行失败（%v）：%s/%s\n%s%s", runErr, name, script, text, suffix)
+	}
+	if text == "" {
+		return fmt.Sprintf("脚本执行成功（无输出）：%s/%s", name, script)
+	}
+	return fmt.Sprintf("脚本执行成功：%s/%s\n%s%s", name, script, text, suffix)
+}
+
+// buildSkillScriptEnv 过滤继承环境后追加调度员注入的变量。
+// unset 中的名字（去空白、忽略空项）会从继承环境中剔除；追加项最后写入，优先级最高。
+func buildSkillScriptEnv(inherited, unset []string, extra ...string) []string {
+	drop := make(map[string]struct{}, len(unset))
+	for _, k := range unset {
+		if k = strings.TrimSpace(k); k != "" {
+			drop[k] = struct{}{}
+		}
+	}
+	env := make([]string, 0, len(inherited)+len(extra))
+	for _, kv := range inherited {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			if _, ok := drop[kv[:i]]; ok {
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	return append(env, extra...)
+}
+
 // ---------- 系统提示 ----------
 
 var cst = time.FixedZone("CST", 8*3600)
@@ -177,7 +345,35 @@ func systemTimeReminder() string {
 	return strings.Join(lines, "\n")
 }
 
-// systemPrompt 组装系统提示（SYS_PROMPT + AGENTS.md + 工作区台账 + skills + 时间提醒）。
+// agentInfoPromptSection 组装各已启用 agent 的特点、能力与用户调用偏好，供调度员派发时参考。
+func (d *Dispatcher) agentInfoPromptSection() string {
+	specs := d.cfg.AgentSpecs()
+	names := make([]string, 0, len(specs))
+	for name := range specs {
+		if d.cfg.AgentEnabled(name) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	var lines []string
+	for _, name := range names {
+		info := strings.TrimSpace(d.cfg.AgentInfo(name))
+		if info == "" {
+			continue
+		}
+		label := specs[name].Label
+		lines = append(lines, fmt.Sprintf("- **%s（%s）**：%s", name, label, info))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "## 可用 Agent 信息（特点 / 能力 / 用户调用偏好）\n" + strings.Join(lines, "\n")
+}
+
+// systemPrompt 组装系统提示（SYS_PROMPT + AGENTS.md + Agent 信息 + 工作区台账 + skills + 时间提醒）。
 func (d *Dispatcher) systemPrompt() string {
 	d.EnsureCoreFiles()
 	prompt := strings.NewReplacer(
@@ -186,6 +382,9 @@ func (d *Dispatcher) systemPrompt() string {
 		"{default_acp_agent}", d.cfg.DefaultACPToolName(),
 	).Replace(sysPrompt)
 	prompt += "\n\n" + systemTimeReminder()
+	if section := d.agentInfoPromptSection(); section != "" {
+		prompt += "\n\n" + section
+	}
 	if section := d.database.PromptSection(1500, d.workspaceTaskDigest); section != "" {
 		prompt += "\n\n" + section
 	}
@@ -243,7 +442,7 @@ func formatHistoryRow(m db.Message) string {
 	if len(r) > 500 {
 		content = string(r[:500])
 	}
-	return fmt.Sprintf("[%s | %s] %s: %s", m.CreatedAt, channel, who, content)
+	return fmt.Sprintf("[%s | %s | message_id=%d] %s: %s", m.CreatedAt, channel, m.ID, who, content)
 }
 
 // buildInput 组装模型输入：系统提示 + 跨轮记忆（历史）+ 本轮用户输入。
@@ -304,28 +503,46 @@ func userMessage(text string, imageURLs []string) *schema.Message {
 
 // HandleRequest 一次调度员调用。
 type HandleRequest struct {
-	SessionID string
-	UserText  string // 已经格式化好的本轮输入（chat 原文 / 事件 describe）
-	MessageID *int64 // 本轮触发消息 id（派发关联与附件回填用）
-	TaskID    string // 所属任务 id（熔断/CLI session 关联用）
-	Channel   string // 渠道（出站路由提示）
+	SessionID            string
+	UserText             string // 已经格式化好的本轮输入（chat 原文 / 事件 describe）
+	MessageID            *int64 // 本轮触发消息 id（派发关联与附件回填用）
+	TaskID               string // 所属任务 id（熔断/CLI session 关联用）
+	Channel              string // 渠道（出站路由提示）
+	AllowScheduleChanges bool
 	// ImageURLs 本轮用户消息携带的图片（data:image/...;base64,...）。
 	// 非空时本轮 user 消息以多模态 content 数组发给主模型，由主模型直接识图
 	//（deepseek-flash 支持视觉，无需独立视觉模型）。
-	ImageURLs []string
-	Emit      EmitFn // 进度事件回调（可为 nil）
+	ImageURLs  []string
+	Scheduled  bool          // 本轮由 agent 类定时任务或其完成钩子触发。
+	replyTo    *atomic.Int64 // 本轮工具选定的引用目标。
+	dispatched *atomic.Bool  // 本轮是否已成功提交 CLI，工具可能并行执行。
+	Emit       EmitFn        // 进度事件回调（可为 nil）
 }
 
-// Handle 跑一轮 ReAct，返回最终回复文本。
+// Reply 是调度员的回复正文及本轮选定的引用目标。
+type Reply struct {
+	Text             string
+	ReplyToMessageID int64
+}
+
+// Handle 跑一轮 ReAct，返回最终回复。
 // 每次调用新建 Agent 实例（工具闭包绑定本轮上下文），与 Python 版生命周期一致。
-func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (string, error) {
+func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (Reply, error) {
 	if d.model == nil {
-		return "", ErrLLMNotConfigured
+		return Reply{}, ErrLLMNotConfigured
 	}
+	if req.Scheduled {
+		req.dispatched = new(atomic.Bool)
+		req.UserText = "[定时任务事件] 若本轮派发 CLI，将由后续完成钩子汇报。完成时只汇报有实质内容的结果、产出或具体失败，无需播报时输出 [静默]。\n" + req.UserText
+	}
+	if req.MessageID != nil {
+		req.UserText = fmt.Sprintf("[关联用户消息 message_id=%d]\n%s", *req.MessageID, req.UserText)
+	}
+	req.replyTo = new(atomic.Int64)
 	tools, _ := d.buildTools(req)
 	maxSteps := d.cfg.DispatcherMaxSteps
 	if maxSteps <= 0 {
-		maxSteps = 30 // 配置缺失/非法时的兜底（与 config 默认一致）
+		maxSteps = config.DefaultDispatcherMaxSteps
 	}
 	agent, err := react.NewAgent(ctx, &react.AgentConfig{
 		ToolCallingModel: d.model,
@@ -333,17 +550,25 @@ func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (string, err
 		MaxStep:          maxSteps,
 	})
 	if err != nil {
-		return "", err
+		return Reply{}, err
 	}
-	out, err := agent.Generate(ctx, d.buildInput(req.SessionID, req.UserText, req.ImageURLs, req.MessageID))
+	genCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	out, err := agent.Generate(genCtx, d.buildInput(req.SessionID, req.UserText, req.ImageURLs, req.MessageID))
+	if req.dispatched != nil && req.dispatched.Load() {
+		if err != nil {
+			log.Printf("[dispatcher] task_id=%s 已提交定时任务，图执行随后失败: %v", req.TaskID, err)
+		}
+		return Reply{}, nil // 避免重试整轮并重复提交已交给后台的任务。
+	}
 	if err != nil {
-		return "", err
+		return Reply{}, err
 	}
 	reply := out.Content
 	if n := d.cfg.LLMResultLimitChars; n > 0 && len([]rune(reply)) > n {
 		reply = string([]rune(reply)[:n])
 	}
-	return reply, nil
+	return Reply{Text: reply, ReplyToMessageID: req.replyTo.Load()}, nil
 }
 
 // selfExecutable 当前二进制绝对路径（restart-check 子命令用）。
@@ -374,6 +599,12 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		"读取与小满的最近聊天记录。当需要确认用户之前说过什么、或需要超出本轮上下文的历史时调用。",
 		d.readChatHistory)
 	add1(t, err, "read_chat_history")
+	if req.replyTo != nil {
+		t, err = utils.InferTool("set_reply_reference",
+			"为本轮最终回复选择要引用的用户消息。仅在正文直接回应某条具体用户消息时使用已知的 message_id。独立通知无需调用。传 0 清除引用。",
+			d.makeSetReplyReference(req))
+		add1(t, err, "set_reply_reference")
+	}
 	t, err = utils.InferTool("read_task_logs",
 		"读取任务台账与 CLI 执行记录（状态/退出码/输出尾部）。任务完成钩子事件处理时用它核实。",
 		d.readTaskLogs)
@@ -382,6 +613,11 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		"读取各 CLI agent 的能力摸底报告（版本/MCP/Skills/Session/额度线索，定时更新）。",
 		d.readAgentProfiles)
 	add1(t, err, "read_agent_profiles")
+	t, err = utils.InferTool("update_agent_info",
+		"更新指定 CLI agent 的信息字段（特点、擅长能力、模型/额度情况、用户调用偏好等，整体覆写）。"+
+			"立即落盘到 settings.json，管理后台「Agent 管理」页面与后续系统提示词立即可见。",
+		d.updateAgentInfo)
+	add1(t, err, "update_agent_info")
 	t, err = utils.InferTool("read_memory", "读取长期记忆文件 memory.md 的全部内容。", d.readMemory)
 	add1(t, err, "read_memory")
 	t, err = utils.InferTool("write_memory",
@@ -420,6 +656,14 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		"创建或更新一个自定义 skill（markdown 含 frontmatter 描述）。保存后下次事件处理即加载。",
 		d.writeSkill)
 	add1(t, err, "write_skill")
+	t, err = utils.InferTool("delete_skill",
+		"删除 data/skills/ 下的自定义 skill（严格限制在技能目录内）。kind 可选 file（仅删 <name>.md）、dir（仅删 <name>/ 目录）或 all（默认，两者均删）。",
+		d.deleteSkill)
+	add1(t, err, "delete_skill")
+	t, err = utils.InferTool("run_skill_script",
+		"执行指定 skill 目录（data/skills/<skill>/）下的脚本文件（如 scripts/xxx.sh 或 xxx.py）。严格限制在对应 skill 目录内，支持传参与超时控制（默认 30 秒，上限 120 秒）。可用 unset_env 剔除会干扰脚本的环境变量（如 [\"HONGLING_TOKEN\"]）。",
+		d.runSkillScript)
+	add1(t, err, "run_skill_script")
 	t, err = utils.InferTool("self_evolve",
 		"程序级自我进化：把进化目标交给指定的 CLI agent 修改调度员自己的项目代码。",
 		d.makeSelfEvolve(req))
@@ -436,23 +680,16 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		"把本机文件作为附件发送到用户的钉钉（走钉钉媒体上传→file 消息）。只往钉钉直发，不挂回复；需要全渠道时用 attach_file。",
 		d.makeSendFile(req))
 	add1(t, err, "send_file")
-	t, err = utils.InferTool("schedule_create", "创建一个定时任务（cron 或固定间隔触发）。",
-		d.makeScheduleCreate())
-	add1(t, err, "schedule_create")
-	t, err = utils.InferTool("schedule_list",
-		"列出全部定时任务：id/名称/类型/触发规则/启用状态/上次执行/下次执行。",
-		d.makeScheduleList())
+	t, err = utils.InferTool("schedule_list", "列出周期任务及启用状态。", d.makeScheduleList())
 	add1(t, err, "schedule_list")
-	t, err = utils.InferTool("schedule_update",
-		"修改定时任务（只传要改的字段；空值=不改）。改触发规则即时生效。", d.makeScheduleUpdate())
-	add1(t, err, "schedule_update")
-	t, err = utils.InferTool("schedule_delete",
-		"删除定时任务（连同其执行历史，不可恢复；想暂停用 schedule_update 禁用）。",
-		d.makeScheduleDelete())
-	add1(t, err, "schedule_delete")
-	t, err = utils.InferTool("schedule_run_now",
-		"立即手动触发一次定时任务（不影响周期排程；也会记入执行历史）。", d.makeScheduleRunNow())
-	add1(t, err, "schedule_run_now")
+	if req.AllowScheduleChanges {
+		t, err = utils.InferTool("schedule_create",
+			"仅在用户明确要求周期执行时创建 agent 定时任务。一次性读取技能、调查或调用 API 请直接派发 CLI agent。", d.makeScheduleCreate())
+		add1(t, err, "schedule_create")
+		t, err = utils.InferTool("schedule_update",
+			"修改周期性 agent 任务，或仅传 enabled=false 暂停已有任务并保留执行历史。", d.makeScheduleUpdate())
+		add1(t, err, "schedule_update")
+	}
 	t, err = utils.InferTool("schedule_logs",
 		"查看定时任务的执行历史（stdout/stderr/退出码/耗时，新→旧）。", d.makeScheduleLogs())
 	add1(t, err, "schedule_logs")
@@ -499,12 +736,12 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 
 	// CLI 派发工具（每个启用的 agent 一个；命名会话提示追加到说明里）
 	toolDoc := map[string]string{
-		"codex":     "后台提交编码任务给本机 Codex CLI agent 执行（立即返回，完成后由完成事件汇报）。适合代码生成、修改、重构与运行验证。",
-		"claude":    "后台提交编码任务给本机 Claude Code CLI agent 执行（立即返回，完成后由完成事件汇报）。适合多步骤编码任务与全流程实现。",
-		"codebuddy": "后台提交编码任务给本机 CodeBuddy CLI agent 执行（立即返回，完成后由完成事件汇报）。适合代码生成与工程任务。",
-		"opcnode":   "后台提交编码任务给本机 OpenCode agent（经 ACP / Agent Client Protocol 接入）执行（立即返回，完成后由完成事件汇报）。适合代码生成、工程实现与多步骤任务。",
-		"omp":       "后台提交编码任务给本机 OMP agent（经 ACP / Agent Client Protocol 接入，默认 deepseek/deepseek-flash，不占 GLM Coding Plan 套餐）执行（立即返回，完成后由完成事件汇报）。与 run_opcnode 同经 ACP 接入，区别是 ACP 客户端实现换成 omp（spawn `omp acp`）；适合代码生成、工程实现与多步骤任务。",
-		"pi":        "后台提交编码任务给本机 pi coding agent CLI 执行（直接 CLI 接入，默认 GLM Coding Plan 套餐的 glm-5.3-flash；完成回报会回显实际生效模型）（立即返回，完成后由完成事件汇报）。适合代码生成、工程实现与多步骤任务。",
+		"codex":       "后台提交编码任务给本机 Codex CLI agent 执行（立即返回，完成后由完成事件汇报）。适合代码生成、修改、重构与运行验证。",
+		"claude":      "后台提交编码任务给本机 Claude Code CLI agent 执行（立即返回，完成后由完成事件汇报）。适合多步骤编码任务与全流程实现。",
+		"codebuddy":   "后台提交编码任务给本机 CodeBuddy CLI agent 执行（立即返回，完成后由完成事件汇报）。适合代码生成与工程任务。",
+		"opcnode":     "后台提交编码任务给本机 OpenCode agent（经 ACP / Agent Client Protocol 接入）执行（立即返回，完成后由完成事件汇报）。适合代码生成、工程实现与多步骤任务。",
+		"omp":         "后台提交编码任务给本机 OMP agent（经 ACP / Agent Client Protocol 接入，默认 deepseek/deepseek-flash，不占 GLM Coding Plan 套餐）执行（立即返回，完成后由完成事件汇报）。与 run_opcnode 同经 ACP 接入，区别是 ACP 客户端实现换成 omp（spawn `omp acp`）；适合代码生成、工程实现与多步骤任务。",
+		"pi":          "后台提交编码任务给本机 pi coding agent CLI 执行（直接 CLI 接入，默认 GLM Coding Plan 套餐的 glm-5.3-flash；完成回报会回显实际生效模型）（立即返回，完成后由完成事件汇报）。适合代码生成、工程实现与多步骤任务。",
 		"antigravity": "后台提交编码任务给本机 Google Antigravity CLI agent（agy，经 ACP / Agent Client Protocol 接入，spawn `agy acp`）执行（立即返回，完成后由完成事件汇报）。默认模型跟随 agy 本机 settings.json（当前 Gemini 4 Neon (Low)），额度走 Google/Gemini 账号、不占 GLM Coding Plan / DeepSeek / MOSS；适合代码生成、工程实现与多步骤任务。",
 	}
 	for _, name := range []string{"codex", "claude", "codebuddy", "opcnode", "omp", "pi", "antigravity"} {

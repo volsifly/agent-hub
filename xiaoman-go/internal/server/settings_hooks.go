@@ -11,9 +11,16 @@ import (
 	"xiaoman/internal/settings"
 )
 
-// settingsSaveAgents 保存单个 agent 开关（对应 admin.agent_update → settings.save）。
-func settingsSaveAgents(name string, enabled bool) map[string]string {
-	return settings.Save(map[string]any{"agents": map[string]any{name: enabled}})
+// settingsSaveAgent 保存单个 agent 的启停开关与/或描述信息。
+func settingsSaveAgent(name string, enabled *bool, info *string) map[string]string {
+	payload := map[string]any{}
+	if enabled != nil {
+		payload["agents"] = map[string]any{name: *enabled}
+	}
+	if info != nil {
+		payload["agent_info"] = map[string]any{name: *info}
+	}
+	return settings.Save(payload)
 }
 
 func execLookPath(bin string) bool {

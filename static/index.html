@@ -21,7 +21,7 @@
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: var(--bg); color: var(--text); font: 14px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; height: 100vh; display: flex; flex-direction: column; }
 
-  #chat { flex: 1; overflow-y: auto; padding: 10px 14px 160px; overflow-anchor: none; background:#FBFCFE; }
+  #chat { flex: 1; overflow-y: auto; padding: 10px 156px 160px 14px; overflow-anchor: none; background:#FBFCFE; }
   #chat .inner { max-width: none; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
 
   /* 顶栏：品牌 + 视图切换居左，agent 状态组内联在头部同一行右侧（不另起一行） */
@@ -63,6 +63,7 @@
   .msg .who img { width: 16px; height: 16px; border-radius: 50%; vertical-align: -3px; margin-right: 4px; }
   .msg .who .ch { display: inline-block; margin-left: 6px; padding: 1px 6px;
     border: 1px solid var(--border); border-radius: 4px; font-size: 10px; color: var(--muted); background: #fff; }
+  .msg .who .time { font-family: var(--mono); font-size: 10px; color: var(--muted); }
   /* 气泡（照设计图：assistant 白底描边、左上角 3px 直角；user 实心主色、右上角 3px 直角） */
   .msg .bubble { padding: 13px 16px; border-radius: 13px; max-width: 720px; overflow-wrap: anywhere; font-size: 13px; }
   .msg.user { align-items: flex-end; }
@@ -89,20 +90,53 @@
   .run-card details summary { cursor: pointer; padding: 6px 12px; font-size: 12px; color: var(--muted); user-select: none; }
 
   /* 异步任务卡片：提交即返回 task_id，轮询更新状态（照设计图 exec 卡样式） */
-  .task-card { border: 1px solid var(--border); border-radius: 9px; background: #fff; max-width: 720px; align-self: flex-start; padding: 8px 12px; font-size: 12px; box-shadow: var(--shadow); }
+  .task-card { border: 1px solid var(--border); border-radius: 12px; background: #fff; max-width: 720px; align-self: flex-start; padding: 10px 14px; font-size: 12px; box-shadow: var(--shadow); }
   .task-card .head { display: flex; align-items: center; gap: 10px; }
-  .task-card .tid { color: var(--muted); font-family: var(--mono); font-size: 11px; cursor: pointer; }
+  .task-card .name { font-weight: 600; color: var(--fg, #1e293b); }
+  .task-card .tid { color: var(--muted); font-family: var(--mono); font-size: 11px; cursor: pointer; padding: 1px 6px; border-radius: 5px; transition: background .15s; }
+  .task-card .tid:hover { background: rgba(15, 23, 42, .05); }
   .task-card .st-retrying { background: var(--warn-bg); color: var(--warn); }
   .st-pending { background: #DBEAFE; color: var(--accent-deep); }
   .st-cancelled { background: var(--panel2); color: var(--muted); }
-  .task-card .task-body { display: flex; flex-direction: column; gap: 8px; padding: 2px 2px 4px; }
-  .task-card .task-err { color: var(--bad); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
-  .task-card .cancel-btn { align-self: flex-start; }
+  .task-card details { margin-top: 7px; padding-top: 6px; border-top: 1px dashed var(--border); }
+  .task-card details summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; list-style: none; display: inline-flex; align-items: center; gap: 5px; transition: color .15s; }
+  .task-card details summary::-webkit-details-marker { display: none; }
+  .task-card details summary::before { content: "▸"; font-size: 11px; transition: transform .15s; display: inline-block; }
+  .task-card details[open] summary::before { transform: rotate(90deg); }
+  .task-card details summary:hover { color: var(--fg, #1e293b); }
+  .task-card .task-body { display: flex; flex-direction: column; gap: 8px; padding: 8px 0 2px; }
+  .task-card .task-err { color: var(--bad); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; background: rgba(239, 68, 68, .06); border-radius: 7px; padding: 6px 10px; }
+  .task-card .task-err:empty { display: none; }
+  .task-card .cancel-btn { align-self: flex-start; appearance: none; border: 1px solid rgba(220, 38, 38, .28); background: rgba(239, 68, 68, .06); color: var(--bad, #dc2626); font-size: 12px; font-weight: 500; padding: 5px 12px; border-radius: 7px; cursor: pointer; transition: background .15s, border-color .15s, opacity .15s; }
+  .task-card .cancel-btn:hover:not(:disabled) { background: rgba(239, 68, 68, .12); border-color: rgba(220, 38, 38, .48); }
+  .task-card .cancel-btn:active:not(:disabled) { transform: translateY(0.5px); }
+  .task-card .cancel-btn:disabled { opacity: .45; cursor: not-allowed; border-color: var(--border); background: rgba(15, 23, 42, .04); color: var(--muted); }
 
   /* 分隔提示（照设计图 day 胶囊：浅灰底、居中小字） */
   .sysnote { align-self: center; font-size: 10px; color: var(--muted); background: var(--code); border: 0; padding: 3px 11px; border-radius: 20px; }
   #history-status:not(:disabled) { cursor: pointer; }
   .error-bubble { align-self: center; color: var(--bad); font-size: 13px; background: var(--bad-bg); border: 1px solid #FECACA; padding: 8px 16px; border-radius: 9px; max-width: 92%; }
+
+  /* 时间轴：右侧固定窄栏，按日期分组，点击时间点平滑滚动到对应消息 */
+  #timeline { position: fixed; right: 10px; top: 76px; bottom: 118px; width: 132px; z-index: 9;
+    display: flex; flex-direction: column; background: rgba(255,255,255,.94);
+    border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
+  #timeline-toggle { flex-shrink: 0; width: 100%; padding: 6px 4px; border: 0;
+    border-bottom: 1px solid var(--border); background: transparent; color: var(--muted);
+    font-size: 11px; font-weight: 600; cursor: pointer; border-radius: 9px 9px 0 0; }
+  #timeline-toggle:hover { color: var(--accent-deep); }
+  .tl-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 8px 12px 10px; }
+  .tl-day { font-size: 10px; font-weight: 600; color: var(--muted); padding: 5px 0 3px; }
+  .tl-node { display: block; width: 100%; text-align: left; padding: 2px 6px;
+    font: 11px/1.5 var(--mono); color: var(--slate); background: transparent;
+    border: 0; border-left: 2px solid var(--border); cursor: pointer; white-space: nowrap; }
+  .tl-node:hover { color: var(--accent-deep); border-left-color: var(--accent); }
+  .tl-node.active { color: var(--accent-deep); font-weight: 700; border-left-color: var(--accent); background: #EFF6FF; }
+  .tl-empty { font-size: 10px; color: var(--muted); padding: 4px 0; }
+  #timeline.collapsed { width: 34px; }
+  #timeline.collapsed #timeline-toggle { height: 120px; border-bottom: 0;
+    writing-mode: vertical-rl; white-space: nowrap; }
+  #timeline.collapsed .tl-body { display: none; }
 
   /* 输入坞：白底卡片只包输入行；发送说明为 textarea 兄弟节点、绝对定位到卡片外下方 */
   #input-dock { position: fixed; left: 50%; transform: translateX(-50%); bottom: 38px; z-index: 10;
@@ -143,6 +177,9 @@
   #notebook-view { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: none; }
   #notebook-view iframe { width: 100%; height: 100%; border: none; }
   /* 窄屏（≤720px）：状态组放不下时在 header 内整行折行（左对齐），不遮挡输入区、无横向滚动 */
+  @media (max-width: 980px) {
+    #chat { padding-right: 14px; }
+  }
   @media (max-width: 720px) {
     #appbar { padding: 8px 14px; row-gap: 4px; }
     .appbar-status { flex-basis: 100%; margin-left: 0; justify-content: flex-start; padding: 4px 0 0; }
@@ -171,6 +208,11 @@
 <div id="chat"><div class="inner" id="msg-list">
   <button type="button" class="sysnote" id="history-status" aria-live="polite" disabled>加载中…</button>
 </div></div>
+
+<aside id="timeline" aria-label="对话时间轴">
+  <button type="button" id="timeline-toggle" title="收起 / 展开时间轴">时间轴</button>
+  <div class="tl-body"><div id="timeline-items"></div></div>
+</aside>
 
 <div id="file-chips"></div>
 
@@ -223,6 +265,91 @@ function scroll() { setScrollTop(chat.scrollHeight); }
 function nearBottom() { return chat.scrollHeight - chat.clientHeight - chat.scrollTop < 64; }
 function note(text) { const el = document.createElement("div"); el.className = "sysnote"; el.textContent = text; const follow = nearBottom(); list.appendChild(el); if (follow) scroll(); return el; }
 
+// ---------- 对话时间 + 时间轴 ----------
+// 后端 created_at 是服务端本地时间 "YYYY-MM-DDTHH:MM:SS"，按字符串解析，避免浏览器时区偏移。
+function parseStamp(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(s || "");
+  return m ? { date: `${m[1]}-${m[2]}-${m[3]}`, hm: `${m[4]}:${m[5]}`, md: `${m[2]}-${m[3]}` } : null;
+}
+function nowStamp() {
+  const d = new Date(), p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function timeTag(ts) {
+  const p = parseStamp(ts);
+  return p ? ` · <time class="time" datetime="${esc(ts)}" title="${esc(ts)}">${p.hm}</time>` : "";
+}
+function dayLabel(date) {
+  const d = new Date(), p = n => String(n).padStart(2, "0");
+  const today = `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
+  const y = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1);
+  const yesterday = `${y.getFullYear()}-${p(y.getMonth()+1)}-${p(y.getDate())}`;
+  const md = parseStamp(`${date}T00:00`)?.md || date;
+  return date === today ? `今天 ${md}` : date === yesterday ? `昨天 ${md}` : md;
+}
+const timeline = $("#timeline"), tlItems = $("#timeline-items");
+let tlTargets = [];        // 时间轴节点 -> 对应消息 DOM
+let tlPending = false, tlActivePending = false;
+
+function buildTimeline() {
+  const groups = [];
+  for (const el of list.querySelectorAll(".msg[data-ts]")) {
+    const p = parseStamp(el.dataset.ts);
+    if (!p) continue;
+    let g = groups[groups.length - 1];
+    if (!g || g.date !== p.date) { g = { date: p.date, nodes: [] }; groups.push(g); }
+    const last = g.nodes[g.nodes.length - 1];
+    if (last && last.hm === p.hm) { last.els.push(el); continue; }
+    g.nodes.push({ hm: p.hm, els: [el] });
+  }
+  tlTargets = [];
+  let html = "";
+  for (const g of groups) {
+    html += `<div class="tl-day">${dayLabel(g.date)}</div>`;
+    for (const n of g.nodes) {
+      tlTargets.push(n.els[0]);
+      html += `<button type="button" class="tl-node" data-i="${tlTargets.length - 1}" title="跳转到 ${g.date} ${n.hm}">${n.hm}</button>`;
+    }
+  }
+  tlItems.innerHTML = html || '<div class="tl-empty">暂无消息</div>';
+  updateTimelineActive();
+}
+function scheduleTimeline() {
+  if (tlPending) return;
+  tlPending = true;
+  requestAnimationFrame(() => { tlPending = false; buildTimeline(); });
+}
+function updateTimelineActive() {
+  const buttons = tlItems.querySelectorAll(".tl-node");
+  if (!buttons.length) return;
+  const edge = chat.getBoundingClientRect().top + chat.clientHeight / 2;
+  let active = null;
+  buttons.forEach(btn => {
+    const el = tlTargets[+btn.dataset.i];
+    if (el && el.getBoundingClientRect().top <= edge) active = btn;
+  });
+  buttons.forEach(btn => btn.classList.toggle("active", btn === active));
+  active?.scrollIntoView({ block: "nearest" });
+}
+function scheduleActive() {
+  if (tlActivePending) return;
+  tlActivePending = true;
+  requestAnimationFrame(() => { tlActivePending = false; updateTimelineActive(); });
+}
+tlItems.onclick = e => {
+  const btn = e.target.closest(".tl-node");
+  if (!btn) return;
+  const el = tlTargets[+btn.dataset.i];
+  if (!el) return;
+  tlItems.querySelectorAll(".tl-node").forEach(n => n.classList.toggle("active", n === btn));
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+};
+timeline.querySelector("#timeline-toggle").onclick = () => {
+  timeline.classList.toggle("collapsed");
+  if (!timeline.classList.contains("collapsed")) buildTimeline();
+};
+if (window.innerWidth < 980) timeline.classList.add("collapsed");
+
 // 所有渠道共享同一会话，每条消息显式标注来源渠道
 const CH_LABEL = { web: "网页", dingtalk: "钉钉", wechat: "微信", email: "邮件",
   api: "事件", agent_hook: "任务钩子", ci: "CI", system: "系统" };
@@ -230,17 +357,19 @@ function chTag(ch) {
   if (!ch) return "";
   return ` · <span class="ch" title="来源渠道">${esc(CH_LABEL[ch] || ch)}</span>`;
 }
-function addUserBubble(content, id, ch, target = list) {
+function addUserBubble(content, id, ch, target = list, ts = null) {
   const el = document.createElement("div"); el.className = "msg user";
   if (id) el.dataset.mid = id;
-  el.innerHTML = `<div class="who">你${chTag(ch)}</div><div class="bubble">${mdRender(content)}</div>`;
+  if (ts) el.dataset.ts = ts;
+  el.innerHTML = `<div class="who">你${chTag(ch)}${timeTag(ts)}</div><div class="bubble">${mdRender(content)}</div>`;
   target.appendChild(el); return el;
 }
-function addAssistantBubble(content, producer, id, ch, target) {
+function addAssistantBubble(content, producer, id, ch, target, ts = null) {
   const el = document.createElement("div"); el.className = "msg assistant";
   if (id) el.dataset.mid = id;
+  if (ts) el.dataset.ts = ts;
   const who = producer && producer !== "dispatcher" ? `小满 · ${esc(producer)}` : "小满";
-  el.innerHTML = `<div class="who"><img src="/favicon-64.png" alt="">${who}${chTag(ch)}</div><div class="bubble">${mdRender(content)}</div>`;
+  el.innerHTML = `<div class="who"><img src="/favicon-64.png" alt="">${who}${chTag(ch)}${timeTag(ts)}</div><div class="bubble">${mdRender(content)}</div>`;
   target.appendChild(el); return el;
 }
 function addRunCard(ev, target) {
@@ -276,8 +405,8 @@ let historyLoading = false;
 
 function renderMessage(m, target = list) {
   // 先渲染消息气泡，执行卡片跟随其后（"提问 → 执行过程 → 回答"的阅读顺序）
-  const bubble = m.role === "user" ? addUserBubble(m.content, m.id, m.channel, target)
-                                   : addAssistantBubble(m.content, m.agent_name, m.id, m.channel, target);
+  const bubble = m.role === "user" ? addUserBubble(m.content, m.id, m.channel, target, m.created_at)
+                                   : addAssistantBubble(m.content, m.agent_name, m.id, m.channel, target, m.created_at);
   // 输出层：消息带附件时渲染下载链接（/files/<token>）
   if ((m.attachments || []).length && bubble) {
     const att = document.createElement("div"); att.className = "att-link";
@@ -311,6 +440,7 @@ async function loadHistory() {
     const heightBefore = chat.scrollHeight;
     const topBefore = chat.scrollTop;
     historyStatus.after(batch);
+    scheduleTimeline();
     nextBeforeId = data.has_more ? data.next_before_id : null;
     historyStatus.textContent = nextBeforeId !== null ? "加载更早消息"
       : data.has_more === undefined ? "服务更新后可加载更早消息" : "已到最早的消息";
@@ -340,6 +470,7 @@ chat.addEventListener("scroll", () => {
   const top = chat.scrollTop;
   if (top < lastScrollTop && top <= 64 && nextBeforeId !== null) loadHistory();
   lastScrollTop = top;
+  scheduleActive();
 }, { passive: true });
 chat.addEventListener("wheel", e => {
   // 窗口很高时首屏可能没有滚动条，向上滚轮也应能翻页。
@@ -358,6 +489,7 @@ function handleIncoming(m) {
   }
   const follow = nearBottom();
   renderMessage(m);
+  scheduleTimeline();
   if (follow) scroll();
 }
 
@@ -499,9 +631,11 @@ async function send() {
   lastSend = { content, at: Date.now() };
   input.value = ""; input.style.height = "auto"; input.style.overflowY = "hidden";
   lastLocal = { bubble: addUserBubble(content + (pendingFiles.length
-    ? "\n\n" + pendingFiles.map(f => `📎 ${esc(f.name)}`).join("\n") : "")),
+    ? "\n\n" + pendingFiles.map(f => `📎 ${esc(f.name)}`).join("\n") : ""),
+    null, null, list, nowStamp()),
     raw: content };
   scroll();
+  scheduleTimeline();
   const sendBtn = $("#send");
   sendBtn.disabled = true;
   try {
@@ -549,10 +683,11 @@ async function restoreTasks() {
   } catch { return; }
   for (const t of (data.tasks || [])) {
     // pending 任务的用户消息尚未落库（pipeline 在开始执行时才写），需补渲染
-    if (t.status === "pending") addUserBubble(t.content);
+    if (t.status === "pending") addUserBubble(t.content, null, null, list, t.created_at);
     addTaskCard(t);
     pollTask(t.id);
   }
+  scheduleTimeline();
   if ((data.tasks || []).length) {
     note(`已恢复 ${data.tasks.length} 个进行中的任务：任务在服务端独立执行，刷新/关闭页面不影响进度`);
   }

@@ -3,6 +3,7 @@ package db
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 )
 
@@ -124,9 +125,29 @@ func (d *DB) ListJobs(onlyEnabled bool) ([]ScheduledJob, error) {
 
 // UpdateJobFields 按字段更新任务行（调用方负责校验与 next_run_at 重算）。
 func (d *DB) UpdateJobFields(id int64, sets []string, args []any) error {
+	return d.updateJobFields(id, sets, args, false)
+}
+
+// UpdateAgentJobFields 在写入时再次校验任务类型。
+func (d *DB) UpdateAgentJobFields(id int64, sets []string, args []any) error {
+	return d.updateJobFields(id, sets, args, true)
+}
+
+func (d *DB) updateJobFields(id int64, sets []string, args []any, agentOnly bool) error {
 	sets = append(sets, "updated_at = ?")
 	args = append(args, Now(), id)
-	_, err := d.conn.Exec(`UPDATE scheduled_jobs SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
+	query := `UPDATE scheduled_jobs SET ` + strings.Join(sets, ", ") + ` WHERE id = ?`
+	if agentOnly {
+		query += ` AND kind = 'agent'`
+	}
+	result, err := d.conn.Exec(query, args...)
+	if err != nil || !agentOnly {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return fmt.Errorf("定时任务 %d 不存在或不是 agent 类型", id)
+	}
 	return err
 }
 

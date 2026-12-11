@@ -35,6 +35,9 @@ type AgentSessionSpec struct {
 	ResumeArgv  []string
 }
 
+// DefaultDispatcherMaxSteps allows about 60 model/tool round trips with a finite graph limit.
+const DefaultDispatcherMaxSteps = 120
+
 // Config 运行配置（字段语义与 app/config.py 一一对应）。
 type Config struct {
 	SharedSessionID string
@@ -145,6 +148,9 @@ type Config struct {
 
 	// agent 启停（settings.json 可覆盖；默认除 claude 外全部启用）
 	AgentEnabledOverride map[string]bool
+
+	// agent 信息（特点、能力、用户调用偏好等；settings.json 可覆盖，未设置时回退到 AgentSpec.Description）
+	AgentInfoOverride map[string]string
 
 	// agent 摸底
 	AgentProfileSurveyHours float64
@@ -415,7 +421,7 @@ func Load() *Config {
 		LLMBaseURL:  os.Getenv("LLM_BASE_URL"),
 		LLMModel:    os.Getenv("LLM_MODEL"),
 
-		DispatcherMaxSteps: getenvInt("DISPATCHER_MAX_STEPS", 30),
+		DispatcherMaxSteps: getenvInt("DISPATCHER_MAX_STEPS", DefaultDispatcherMaxSteps),
 
 		HistoryAutoContextEnabled:     getenvBool("HISTORY_AUTO_CONTEXT_ENABLED", true),
 		HistoryAutoContextMaxMessages: getenvInt("HISTORY_AUTO_CONTEXT_MAX_MESSAGES", 30),
@@ -466,6 +472,7 @@ func Load() *Config {
 
 		MockAgentEnabled:     getenvBoolLoose("MOCK_AGENT", false),
 		AgentEnabledOverride: map[string]bool{},
+		AgentInfoOverride:    map[string]string{},
 
 		AgentProfileSurveyHours: getenvFloat("AGENT_PROFILE_SURVEY_HOURS", 24),
 
@@ -593,6 +600,18 @@ func (c *Config) AgentEnabled(name string) bool {
 		return v
 	}
 	return name != "claude"
+}
+
+// AgentInfo 某 agent 的描述信息（特点、能力、用户调用偏好等）。
+// 优先返回管理后台保存的自定义内容；未显式设置时回退到 AgentSpec.Description。
+func (c *Config) AgentInfo(name string) string {
+	if v, ok := c.AgentInfoOverride[name]; ok {
+		return v
+	}
+	if spec, ok := c.AgentSpecs()[name]; ok && spec != nil {
+		return spec.Description
+	}
+	return ""
 }
 
 // IsACPAgent 是否为经 ACP（stdio JSON-RPC）接入的编码 agent。

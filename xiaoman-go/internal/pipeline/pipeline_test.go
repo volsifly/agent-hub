@@ -3,10 +3,14 @@
 package pipeline
 
 import (
+	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"xiaoman/internal/config"
+	"xiaoman/internal/db"
+	"xiaoman/internal/events"
 	"xiaoman/internal/outputclean"
 )
 
@@ -89,7 +93,7 @@ func TestComposeCompletionReportCleansExcerpt(t *testing.T) {
 		"duration_ms": 19300.0, "task": "生成日报",
 		"output": noisyHookOutput, "output_tail": noisyHookOutput,
 	}
-	reply := composeCompletionReport(cfg, payload)
+	reply := composeCompletionReport(cfg, payload, false)
 	for _, noise := range []string{"[acp][tool]", "[notify:", "jsonrpc", "session_info_update", "进程已退出"} {
 		if strings.Contains(reply, noise) {
 			t.Errorf("完成汇报的输出节选不应包含协议噪音 %q:\n%s", noise, reply)
@@ -111,5 +115,88 @@ func TestPushExcerptCapsConfiguredBudget(t *testing.T) {
 	}
 	if got := pushExcerpt("omp", "[acp][tool] shell（call） [pending]\n", 2500); got != "" {
 		t.Errorf("纯噪音输出应得到空节选，got %q", got)
+	}
+}
+
+func codeBuddyHookEvent(typ, name, source string) events.Event {
+	return events.Event{
+		Type: typ, Name: name, Channel: "codebuddy", Source: source,
+		SessionID: "default", Content: "CodeBuddy 任务完成\n回复摘要：CLI 最终输出",
+		Payload: map[string]any{
+			"event_name": name, "channel": "codebuddy", "source": source,
+			"content": "CLI 最终输出", "hook_event_name": "Stop",
+		},
+	}
+}
+
+// 双重播报根治：只过滤 CodeBuddy Stop 的完成通知，其他同类事件与 agent_hook
+// 完成汇报必须保持原样。
+func TestIsCodeBuddyStopCompletion(t *testing.T) {
+	if !isCodeBuddyStopCompletion(codeBuddyHookEvent(events.TypeSystem, "CodeBuddy 任务完成", "codebuddy-hook")) {
+		t.Fatal("CodeBuddy Stop 完成通知应被识别")
+	}
+	// source 只出现在 payload 里时也要识别（兼容事件顶层 source 缺失）。
+	e := codeBuddyHookEvent(events.TypeSystem, "CodeBuddy 任务完成", "")
+	e.Payload["source"] = "codebuddy-hook"
+	if !isCodeBuddyStopCompletion(e) {
+		t.Fatal("payload.source=codebuddy-hook 的完成通知应被识别")
+	}
+	negatives := []events.Event{
+		codeBuddyHookEvent(events.TypeSystem, "CodeBuddy 请求权限", "codebuddy-hook"),
+		codeBuddyHookEvent(events.TypeSystem, "CodeBuddy 任务中断/结束", "codebuddy-hook"),
+		codeBuddyHookEvent(events.TypeTaskCompleted, "CodeBuddy 任务完成", "codebuddy-hook"),
+		codeBuddyHookEvent(events.TypeSystem, "CodeBuddy 任务完成", "task_hook_runner"),
+		codeBuddyHookEvent(events.TypeUserMessage, "CodeBuddy 任务完成", "codebuddy-hook"),
+	}
+	for _, e := range negatives {
+		if isCodeBuddyStopCompletion(e) {
+			t.Errorf("不应过滤事件 type=%s name=%s source=%s", e.Type, e.Name, e.Source)
+		}
+	}
+}
+
+// 端到端：完成通知不再落 assistant 消息（即不再推送到任何渠道），
+// 其他系统事件仍照常播报。
+func TestHandleExternalEventSkipsCodeBuddyCompletion(t *testing.T) {
+	database, err := db.Open(filepath.Join(t.TempDir(), "pipeline.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitSchema(); err != nil {
+		t.Fatal(err)
+	}
+	p := &Pipeline{cfg: &config.Config{ExternalEventAgentMode: false}, database: database}
+
+	p.HandleExternalEvent(context.Background(), codeBuddyHookEvent(events.TypeSystem,
+		"CodeBuddy 任务完成", "codebuddy-hook"))
+	if msgs, err := database.GetRecentMessages("default", 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("CodeBuddy 完成通知不应产生用户消息: msgs=%v err=%v", msgs, err)
+	}
+
+	other := codeBuddyHookEvent(events.TypeSystem, "其他系统事件", "codebuddy-hook")
+	other.Name = "其他系统事件"
+	other.Payload["event_name"] = "其他系统事件"
+	p.HandleExternalEvent(context.Background(), other)
+	if msgs, err := database.GetRecentMessages("default", 10); err != nil || len(msgs) != 1 {
+		t.Fatalf("其他系统事件仍应照常播报一条: msgs=%v err=%v", msgs, err)
+	}
+}
+
+func TestScheduledCompletionReport(t *testing.T) {
+	cfg := &config.Config{ReplyOutputTailChars: 500}
+	payload := map[string]any{"agent": "codex", "status": "done"}
+	if reply := composeCompletionReport(cfg, payload, true); reply != "" {
+		t.Fatalf("定时任务无有效输出时应静默，got %q", reply)
+	}
+	payload["output_tail"] = "已生成本周报告"
+	if reply := composeCompletionReport(cfg, payload, true); !strings.Contains(reply, "已生成本周报告") {
+		t.Fatalf("定时任务有实际结果时应汇报，got %q", reply)
+	}
+	delete(payload, "output_tail")
+	payload["status"] = "failed"
+	payload["error"] = "CLI 无法启动"
+	if reply := composeCompletionReport(cfg, payload, true); !strings.Contains(reply, "CLI 无法启动") {
+		t.Fatalf("定时任务失败时应汇报具体原因，got %q", reply)
 	}
 }

@@ -172,6 +172,7 @@ func (s *Server) adminAgents(w http.ResponseWriter, _ *http.Request) {
 		agents = append(agents, map[string]any{
 			"name": name, "label": spec.Label, "type": agentType,
 			"enabled": s.cfg.AgentEnabled(name), "available": found, "health": health,
+			"info": s.cfg.AgentInfo(name), "default_info": spec.Description,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"agents": agents})
@@ -180,22 +181,27 @@ func (s *Server) adminAgents(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) adminAgentUpdate(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	var payload struct {
-		Enabled *bool `json:"enabled"`
+		Enabled *bool   `json:"enabled"`
+		Info    *string `json:"info"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Enabled == nil {
-		errJSON(w, 400, "enabled 必须是布尔值")
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || (payload.Enabled == nil && payload.Info == nil) {
+		errJSON(w, 400, "至少需要提供 enabled（布尔值）或 info（字符串）")
 		return
 	}
 	if _, exists := s.cfg.AgentSpecs()[name]; !exists {
 		errJSON(w, 400, "未知 agent 或无效配置")
 		return
 	}
-	if errors := settingsSaveAgents(name, *payload.Enabled); len(errors) > 0 {
+	if errors := settingsSaveAgent(name, payload.Enabled, payload.Info); len(errors) > 0 {
+		for _, msg := range errors {
+			errJSON(w, 400, msg)
+			return
+		}
 		errJSON(w, 400, "未知 agent 或无效配置")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"name": name, "enabled": s.cfg.AgentEnabled(name)})
+		"name": name, "enabled": s.cfg.AgentEnabled(name), "info": s.cfg.AgentInfo(name)})
 }
 
 func (s *Server) adminChannels(w http.ResponseWriter, _ *http.Request) {

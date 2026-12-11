@@ -356,12 +356,24 @@ func (s *Scheduler) CreateJob(name, kind, trigger, payload, sessionKey string,
 // UpdateJob 按字段更新任务行；触发规则变了会重算 next_run_at 并重注册。
 // 空串字段视为"不修改"。updates 的 key ∈ {name,kind,trigger,payload,session_key,timeout_seconds,enabled}。
 func (s *Scheduler) UpdateJob(jobID int64, updates map[string]any) (*db.ScheduledJob, error) {
+	return s.updateJob(jobID, updates, false)
+}
+
+// UpdateAgentJob allows dispatcher tools to edit periodic agent jobs only.
+func (s *Scheduler) UpdateAgentJob(jobID int64, updates map[string]any) (*db.ScheduledJob, error) {
+	return s.updateJob(jobID, updates, true)
+}
+
+func (s *Scheduler) updateJob(jobID int64, updates map[string]any, agentOnly bool) (*db.ScheduledJob, error) {
 	row, err := s.database.GetJob(jobID)
 	if err != nil {
 		return nil, err
 	}
 	if row == nil {
 		return nil, fmt.Errorf("定时任务 %d 不存在", jobID)
+	}
+	if agentOnly && row.Kind != "agent" {
+		return nil, fmt.Errorf("固定命令排程由管理端配置，只能在此暂停")
 	}
 	sets := []string{}
 	args := []any{}
@@ -382,7 +394,7 @@ func (s *Scheduler) UpdateJob(jobID int64, updates map[string]any) (*db.Schedule
 			if sval == "" {
 				continue
 			}
-			if key == "kind" && sval != "command" && sval != "agent" {
+			if key == "kind" && sval != "agent" && (agentOnly || sval != "command") {
 				return nil, fmt.Errorf("kind 必须是 command 或 agent")
 			}
 			col := map[string]string{"name": "name", "kind": "kind",
@@ -459,7 +471,11 @@ func (s *Scheduler) UpdateJob(jobID int64, updates map[string]any) (*db.Schedule
 	} else {
 		sets = append(sets, "next_run_at = NULL")
 	}
-	if err := s.database.UpdateJobFields(jobID, sets, args); err != nil {
+	write := s.database.UpdateJobFields
+	if agentOnly {
+		write = s.database.UpdateAgentJobFields
+	}
+	if err := write(jobID, sets, args); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return nil, fmt.Errorf("任务名「%s」已存在", newName)
 		}

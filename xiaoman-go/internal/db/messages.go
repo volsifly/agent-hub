@@ -8,21 +8,31 @@ import (
 
 // Message messages 表行（JSON 字段名与 Python 版 dict(row) 一致，前端零改造）。
 type Message struct {
-	ID        int64   `json:"id"`
-	SessionID string  `json:"session_id"`
-	Role      string  `json:"role"`
-	AgentName *string `json:"agent_name"`
-	Content   string  `json:"content"`
-	Channel   string  `json:"channel"`
-	CreatedAt string  `json:"created_at"`
+	ID               int64   `json:"id"`
+	SessionID        string  `json:"session_id"`
+	Role             string  `json:"role"`
+	AgentName        *string `json:"agent_name"`
+	Content          string  `json:"content"`
+	Channel          string  `json:"channel"`
+	CreatedAt        string  `json:"created_at"`
+	ReplyToMessageID *int64  `json:"reply_to_message_id,omitempty"`
 }
 
 // InsertMessage 插入一条消息，返回 id（对应 db.insert_message；agentName 传 nil 表示 NULL）。
 func (d *DB) InsertMessage(sessionID, role string, agentName any, content, channel string) (int64, error) {
+	return d.insertMessage(sessionID, role, agentName, content, channel, 0)
+}
+
+// InsertReply 保存助手正文及其可选引用。无效目标留空。
+func (d *DB) InsertReply(sessionID, agentName, content, channel string, replyTo int64) (int64, error) {
+	return d.insertMessage(sessionID, "assistant", agentName, content, channel, replyTo)
+}
+
+func (d *DB) insertMessage(sessionID, role string, agentName any, content, channel string, replyTo int64) (int64, error) {
 	res, err := d.conn.Exec(
-		`INSERT INTO messages (session_id, role, agent_name, content, channel, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		sessionID, role, agentName, content, channel, Now(),
+		`INSERT INTO messages (session_id, role, agent_name, content, channel, created_at, reply_to_message_id)
+		 VALUES (?, ?, ?, ?, ?, ?, (SELECT id FROM messages WHERE id = ? AND session_id = ? AND role = 'user'))`,
+		sessionID, role, agentName, content, channel, Now(), replyTo, sessionID,
 	)
 	if err != nil {
 		return 0, err
@@ -43,7 +53,7 @@ func ChannelOfSession(sessionID string) string {
 func scanMessage(scan func(dest ...any) error) (Message, error) {
 	var m Message
 	var agentName sql.NullString
-	if err := scan(&m.ID, &m.SessionID, &m.Role, &agentName, &m.Content, &m.Channel, &m.CreatedAt); err != nil {
+	if err := scan(&m.ID, &m.SessionID, &m.Role, &agentName, &m.Content, &m.Channel, &m.CreatedAt, &m.ReplyToMessageID); err != nil {
 		return Message{}, err
 	}
 	if agentName.Valid {
@@ -53,7 +63,7 @@ func scanMessage(scan func(dest ...any) error) (Message, error) {
 	return m, nil
 }
 
-const messageCols = `id, session_id, role, agent_name, content, channel, created_at`
+const messageCols = `id, session_id, role, agent_name, content, channel, created_at, reply_to_message_id`
 
 // GetRecentMessages 最近 limit 条（旧→新），对应 db.get_recent_messages。
 func (d *DB) GetRecentMessages(sessionID string, limit int) ([]Message, error) {
@@ -132,29 +142,6 @@ func (d *DB) GetMessage(id int64) (*Message, error) {
 			return nil, nil
 		}
 		return nil, err
-	}
-	return &m, nil
-}
-
-// GetPrevUserMessage 某条回复之前最近的同渠道用户消息（钉钉引用回复用）。
-func (d *DB) GetPrevUserMessage(sessionID string, beforeID int64, channel string) (*Message, error) {
-	q := `SELECT ` + messageCols + ` FROM messages WHERE session_id = ? AND id < ?`
-	args := []any{sessionID, beforeID}
-	if channel != "" {
-		q += ` AND channel = ?`
-		args = append(args, channel)
-	}
-	q += ` ORDER BY id DESC LIMIT 1`
-	row := d.conn.QueryRow(q, args...)
-	m, err := scanMessage(row.Scan)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if m.Role != "user" {
-		return nil, nil
 	}
 	return &m, nil
 }

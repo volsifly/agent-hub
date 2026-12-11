@@ -12,8 +12,10 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"xiaoman/internal/config"
 )
@@ -411,14 +413,34 @@ func flatten(data map[string]any) map[string]any {
 	return out
 }
 
-func readSettingsFile() map[string]any {
+var settingsMu sync.Mutex
+
+func readSettingsFileStrict() (map[string]any, error) {
 	path := currentCfg().SettingsPath
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return map[string]any{}
+		if os.IsNotExist(err) {
+			return map[string]any{}, nil
+		}
+		return nil, err
+	}
+	if len(strings.TrimSpace(string(b))) == 0 {
+		return map[string]any{}, nil
 	}
 	var m map[string]any
-	if json.Unmarshal(b, &m) != nil || m == nil {
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, fmt.Errorf("settings.json 解析失败（已拒绝覆盖以保护现有配置）: %w", err)
+	}
+	if m == nil {
+		return map[string]any{}, nil
+	}
+	return m, nil
+}
+
+func readSettingsFile() map[string]any {
+	m, err := readSettingsFileStrict()
+	if err != nil {
+		log.Printf("[settings] %v", err)
 		return map[string]any{}
 	}
 	return m
@@ -426,16 +448,45 @@ func readSettingsFile() map[string]any {
 
 func writeSettingsFile(data map[string]any) error {
 	path := currentCfg().SettingsPath
-	if err := os.MkdirAll(strings.TrimSuffix(path, "/settings.json"), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
+	b = append(b, '\n')
+	tmp, err := os.CreateTemp(dir, ".settings-*.tmp")
+	if err != nil {
 		return err
 	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
 	return os.Chmod(path, 0o600)
 }
 
@@ -469,6 +520,8 @@ func currentCfg() *config.Config {
 }
 
 func Load() map[string]any {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
 	data := readSettingsFile()
 	if len(data) == 0 {
 		return data
@@ -485,6 +538,18 @@ func apply(cfg *config.Config, flat map[string]any) {
 			if _, exists := cfg.AgentSpecs()[name]; exists {
 				if b, ok := raw.(bool); ok {
 					cfg.AgentEnabledOverride[name] = b
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(key, "agent_info.") {
+			name := strings.TrimPrefix(key, "agent_info.")
+			if _, exists := cfg.AgentSpecs()[name]; exists {
+				if s, ok := raw.(string); ok {
+					if cfg.AgentInfoOverride == nil {
+						cfg.AgentInfoOverride = map[string]string{}
+					}
+					cfg.AgentInfoOverride[name] = s
 				}
 			}
 			continue
@@ -507,7 +572,13 @@ func apply(cfg *config.Config, flat map[string]any) {
 // Save 校验 → 合并（敏感字段留空保持原值）→ 落盘 0600 → 覆盖 config。
 // 返回错误字典（key -> 文案）；为空表示全部成功。
 func Save(payload map[string]any) map[string]string {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
 	cfg := currentCfg()
+	existing, readErr := readSettingsFileStrict()
+	if readErr != nil {
+		return map[string]string{"_file": readErr.Error()}
+	}
 	flat := flatten(payload)
 	errors := map[string]string{}
 	merged := map[string]any{}
@@ -520,6 +591,18 @@ func Save(payload map[string]any) map[string]string {
 				errors[key] = "未知 agent 或开关值不是布尔值"
 			} else {
 				merged[key] = b
+			}
+			continue
+		}
+		if strings.HasPrefix(key, "agent_info.") {
+			name := strings.TrimPrefix(key, "agent_info.")
+			s, ok := raw.(string)
+			if _, exists := cfg.AgentSpecs()[name]; !exists || !ok {
+				errors[key] = "未知 agent 或信息不是字符串"
+			} else if len([]rune(s)) > 4000 {
+				errors[key] = "agent 信息不能超过 4000 字符"
+			} else {
+				merged[key] = strings.TrimSpace(s)
 			}
 			continue
 		}
@@ -548,7 +631,6 @@ func Save(payload map[string]any) map[string]string {
 		return errors
 	}
 	// 只保存显式改过的字段；未提及的字段保留文件里的旧值
-	existing := readSettingsFile()
 	for key, value := range merged {
 		section, k := splitKey(key)
 		sec, _ := existing[section].(map[string]any)

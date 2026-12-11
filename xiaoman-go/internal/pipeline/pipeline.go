@@ -110,7 +110,7 @@ func composeAcceptedReply(label, task string) string {
 }
 
 // composeCompletionReport 无 LLM 时的任务完成汇报模板。
-func composeCompletionReport(cfg *config.Config, payload map[string]any) string {
+func composeCompletionReport(cfg *config.Config, payload map[string]any, scheduled bool) string {
 	status := strAny(payload, "status")
 	if status == "" {
 		status = "unknown"
@@ -133,9 +133,16 @@ func composeCompletionReport(cfg *config.Config, payload map[string]any) string 
 	if e := strAny(payload, "error"); e != "" {
 		parts = append(parts, "错误信息："+e)
 	}
-	if t := pushExcerpt(strAny(payload, "agent"), strAny(payload, "output"),
-		cfg.ReplyOutputTailChars); t != "" {
-		parts = append(parts, fmt.Sprintf("**输出节选**：\n\n```\n%s\n```", t))
+	output := strAny(payload, "output")
+	if output == "" {
+		output = strAny(payload, "output_tail")
+	}
+	excerpt := pushExcerpt(strAny(payload, "agent"), output, cfg.ReplyOutputTailChars)
+	if scheduled && status == "done" && excerpt == "" && strAny(payload, "error") == "" {
+		return ""
+	}
+	if excerpt != "" {
+		parts = append(parts, fmt.Sprintf("**输出节选**：\n\n```\n%s\n```", excerpt))
 	}
 	if cwd := strAny(payload, "cwd"); cwd != "" {
 		parts = append(parts, "工作目录：`"+cwd+"`")
@@ -298,6 +305,7 @@ func (p *Pipeline) HandleUserMessage(ctx context.Context, sessionID, content, ta
 
 	// 2. 路由：@前缀直连后台提交 → LLM 事件调度 → 无 LLM 提示
 	var replyText, producer string
+	var replyTo int64
 	if m := dispatchPrefixMatch(content); m != nil {
 		agentName := p.resolvePrefixAgent(strings.ToLower(m[1]))
 		task := strings.TrimSpace(m[2])
@@ -312,43 +320,41 @@ func (p *Pipeline) HandleUserMessage(ctx context.Context, sessionID, content, ta
 			// 额度预检（quota_guard）：codex 7 天窗口耗尽/接近耗尽 → 拒绝派发
 			replyText = "⛔ 未派发：" + reason
 		} else {
-			spec := p.cfg.AgentSpecs()[agentName]
 			_, derr := p.engine.ScheduleCLIAgent(agentName, task, sessionID, &messageID,
 				taskID, "", "", "", "queue", "")
 			if derr != nil {
 				replyText = "派发失败：" + derr.Error()
-			} else {
-				replyText = composeAcceptedReply(spec.Label, task)
+			} else if channel != "scheduled" {
+				replyText = composeAcceptedReply(p.cfg.AgentSpecs()[agentName].Label, task)
 			}
 		}
 		producer = "dispatcher"
 	} else if p.cfg.LLMConfigured() {
 		eventText := fmt.Sprintf("[输入事件: 用户消息 | 渠道: %s]\n用户说：%s",
 			channel, strings.TrimSpace(content))
-		text, rerr := p.disp.Handle(ctx, dispatcher.HandleRequest{
+		reply, rerr := p.disp.Handle(ctx, dispatcher.HandleRequest{
 			SessionID: sessionID, UserText: eventText,
 			MessageID: &messageID, TaskID: taskID, Channel: channel,
-			ImageURLs: inlineImageURLs,
-			Emit:      func(event string, payload map[string]any) { emit(event, payload) },
+			AllowScheduleChanges: channel != "scheduled",
+			ImageURLs:            inlineImageURLs, Scheduled: channel == "scheduled",
+			Emit: func(event string, payload map[string]any) { emit(event, payload) },
 		})
 		if rerr != nil {
 			return messageID, 0, rerr
 		}
-		replyText = text
-		// 用户主动发来的消息必须有可见回复；静默仅供非用户事件使用。
-		if strings.TrimSpace(replyText) == "" || strings.HasPrefix(strings.TrimSpace(replyText), silentMark) {
-			logf("用户消息回复为空或被标记静默，使用确认回复 session=%s channel=%s task_id=%s",
-				sessionID, channel, taskID)
-			replyText = "收到。"
-		}
+		replyText, replyTo = reply.Text, reply.ReplyToMessageID
 		producer = "dispatcher"
 	} else {
 		replyText = noLLMHint()
 		producer = "dispatcher"
 	}
 
-	// 3. 回执（输出事件）落库：与用户消息同渠道，供出站按渠道精确投递
-	replyID, err := p.database.InsertMessage(sessionID, "assistant", producer, replyText, channel)
+	if strings.TrimSpace(replyText) == "" || strings.HasPrefix(strings.TrimSpace(replyText), silentMark) {
+		return messageID, 0, nil
+	}
+
+	// 3. 回复（输出事件）落库：与用户消息同渠道，供出站按渠道精确投递
+	replyID, err := p.database.InsertReply(sessionID, producer, replyText, channel, replyTo)
 	if err != nil {
 		return messageID, 0, err
 	}
@@ -406,6 +412,25 @@ func (p *Pipeline) fallbackAnnounceExternalEvent(e events.Event) bool {
 	return true
 }
 
+// isCodeBuddyStopCompletion 判断是否为 CodeBuddy Stop 钩子推来的「任务完成」通知。
+//
+// 该钩子（~/.codebuddy/settings.json 的 Stop → agent-hub-notify/codebuddy-event-hook.mjs
+// completed）从会话记录尾部读出 CLI 最终输出，作为普通 system 事件 POST /api/events，
+// channel=codebuddy、source=codebuddy-hook。若照常播报，会和 agent_hook 完成钩子
+// 的调度员汇报构成「同一件事播两遍」。这里只识别这一条完成通知：权限请求、
+// 会话中断等其他 CodeBuddy 事件，以及 type=task_completed 的 agent_hook 汇报
+// 都不命中（后者 type 不同、source=task_hook_runner）。
+func isCodeBuddyStopCompletion(e events.Event) bool {
+	if e.Type != events.TypeSystem || e.Name != "CodeBuddy 任务完成" {
+		return false
+	}
+	source := strings.TrimSpace(e.Source)
+	if source == "" {
+		source = strAny(e.Payload, "source")
+	}
+	return source == "codebuddy-hook"
+}
+
 // HandleExternalEvent 统一外部事件处理器（system/api/ci/deploy 及用户自定义 hook 事件）。
 func (p *Pipeline) HandleExternalEvent(ctx context.Context, e events.Event) {
 	name := strAny(e.Payload, "event_name")
@@ -414,23 +439,29 @@ func (p *Pipeline) HandleExternalEvent(ctx context.Context, e events.Event) {
 			logf("外部事件处理异常（忽略，继续消费） name=%s: %v", name, r)
 		}
 	}()
+	// 双重播报根治：CodeBuddy 的最终输出摘要不再作为面向用户的消息发出，
+	// 一次 CLI 任务完成只走 agent_hook → 调度员核实 → 汇报一次的路径。
+	// 事件本身已在 server.pushEvent 落 event_logs，审计不受影响。
+	if isCodeBuddyStopCompletion(e) {
+		logf("跳过 CodeBuddy Stop 完成通知的重复播报（仅保留 agent_hook 汇报）session=%s", e.SessionID)
+		return
+	}
 	if p.cfg.ExternalEventAgentMode && p.cfg.LLMConfigured() {
 		logf("外部事件交调度员处理 name=%s channel=%s", name, strAny(e.Payload, "channel"))
-		replyText, err := p.disp.Handle(ctx, dispatcher.HandleRequest{
+		reply, err := p.disp.Handle(ctx, dispatcher.HandleRequest{
 			SessionID: e.SessionID, UserText: e.Describe(),
 		})
 		if err != nil {
 			// LLM 失败/超时 → 降级播报，不静默丢弃
 			logf("调度员处理外部事件失败 name=%s: %v（降级为纯文本播报）", name, err)
-			replyText = ""
+			reply = dispatcher.Reply{}
 		}
-		if replyText != "" {
-			if strings.HasPrefix(strings.TrimSpace(replyText), silentMark) {
+		if reply.Text != "" {
+			if strings.HasPrefix(strings.TrimSpace(reply.Text), silentMark) {
 				logf("调度员判定外部事件 %s 静默，不推送", name)
 				return
 			}
-			replyID, ierr := p.database.InsertMessage(e.SessionID, "assistant",
-				"dispatcher", replyText, eventChannel(e))
+			replyID, ierr := p.database.InsertReply(e.SessionID, "dispatcher", reply.Text, eventChannel(e), reply.ReplyToMessageID)
 			if ierr == nil {
 				taskID := strAny(e.Payload, "task_id")
 				p.bindReplyAttachments(e.SessionID, taskID, replyID)
@@ -450,6 +481,7 @@ func (p *Pipeline) HandleExternalEvent(ctx context.Context, e events.Event) {
 func (p *Pipeline) HandleEvent(ctx context.Context, e events.Event) {
 	logf("handle_event 进入: %s", e.Type)
 	var replyText, producer string
+	var replyTo int64
 	switch e.Type {
 	case events.TypeTaskCompleted:
 		// 完成回调落账（hook 驱动）：更新 agent_runs 台账 + 拉起同 session 排队中的下一个。
@@ -489,24 +521,37 @@ func (p *Pipeline) HandleEvent(ctx context.Context, e events.Event) {
 			logf("task=%.8s 触发熔断，已程序化汇报（不经调度员，避免自动改派）", taskID)
 			return
 		}
+		var scheduled, allowScheduleChanges bool
+		eventText := e.Describe()
+		if taskID != "" {
+			task, err := p.database.GetTask(taskID)
+			if err == nil && task.SessionID == e.SessionID {
+				scheduled = task.Channel == "scheduled"
+				allowScheduleChanges = !scheduled && task.MessageID != nil
+				if allowScheduleChanges {
+					eventText += fmt.Sprintf("\n原任务用户消息 ID：%d", *task.MessageID)
+				}
+			}
+		}
 		if p.cfg.LLMConfigured() {
-			text, err := p.disp.Handle(ctx, dispatcher.HandleRequest{
-				SessionID: e.SessionID, UserText: e.Describe(), TaskID: taskID,
+			reply, err := p.disp.Handle(ctx, dispatcher.HandleRequest{
+				SessionID: e.SessionID, UserText: eventText, TaskID: taskID, Scheduled: scheduled,
+				AllowScheduleChanges: allowScheduleChanges,
 			})
 			if err != nil {
 				logf("调度员处理任务完成事件失败（降级为模板汇报）: %v", err)
-				replyText = composeCompletionReport(p.cfg, e.Payload)
+				replyText = composeCompletionReport(p.cfg, e.Payload, scheduled)
 				producer = strAny(e.Payload, "agent")
 				if producer == "" {
 					producer = "dispatcher"
 				}
 			} else {
-				replyText = text
+				replyText, replyTo = reply.Text, reply.ReplyToMessageID
 				producer = "dispatcher"
 			}
 			logf("调度员产出 %d 字符", len([]rune(replyText)))
 		} else {
-			replyText = composeCompletionReport(p.cfg, e.Payload)
+			replyText = composeCompletionReport(p.cfg, e.Payload, scheduled)
 			producer = strAny(e.Payload, "agent")
 			if producer == "" {
 				producer = "dispatcher"
@@ -516,14 +561,14 @@ func (p *Pipeline) HandleEvent(ctx context.Context, e events.Event) {
 		if !p.cfg.LLMConfigured() {
 			return // 无 LLM 处理不了邮件事件，静默跳过
 		}
-		text, err := p.disp.Handle(ctx, dispatcher.HandleRequest{
+		reply, err := p.disp.Handle(ctx, dispatcher.HandleRequest{
 			SessionID: e.SessionID, UserText: e.Describe(),
 		})
 		if err != nil {
 			logf("调度员处理邮件事件失败（忽略）: %v", err)
 			return
 		}
-		replyText = text
+		replyText, replyTo = reply.Text, reply.ReplyToMessageID
 		producer = "dispatcher"
 	case events.TypeSystem:
 		// 外部推送的事件（POST /api/events 等）：接收已落 event_logs 表。
@@ -538,8 +583,7 @@ func (p *Pipeline) HandleEvent(ctx context.Context, e events.Event) {
 		logf("调度员判定静默，不落库")
 		return // 调度员判断无需回复用户
 	}
-	replyID, err := p.database.InsertMessage(e.SessionID, "assistant", producer, replyText,
-		eventChannel(e))
+	replyID, err := p.database.InsertReply(e.SessionID, producer, replyText, eventChannel(e), replyTo)
 	if err != nil {
 		logf("汇报消息落库失败: %v", err)
 		return

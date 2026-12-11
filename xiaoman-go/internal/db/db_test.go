@@ -223,15 +223,13 @@ func TestWorkspaces(t *testing.T) {
 func TestMessagesAndRuns(t *testing.T) {
 	database := openTestDB(t)
 	uid, _ := database.InsertMessage("default", "user", nil, "你好", "dingtalk")
-	aid, _ := database.InsertMessage("default", "assistant", "dispatcher", "收到", "dingtalk")
-	prev, err := database.GetPrevUserMessage("default", aid, "dingtalk")
-	if err != nil || prev == nil || prev.ID != uid {
-		t.Fatalf("prev user message wrong: %v %+v", err, prev)
+	aid, err := database.InsertReply("default", "dispatcher", "收到", "dingtalk", uid)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// 不同渠道查不到
-	prevNone, _ := database.GetPrevUserMessage("default", aid, "wechat")
-	if prevNone != nil {
-		t.Fatalf("channel filter failed")
+	reply, err := database.GetMessage(aid)
+	if err != nil || reply == nil || reply.ReplyToMessageID == nil || *reply.ReplyToMessageID != uid {
+		t.Fatalf("reply reference wrong: %v %+v", err, reply)
 	}
 	// runs 关联
 	runID, _ := database.InsertRun("default", uid, "mock", "任务", "p", "c", "/tmp/w",

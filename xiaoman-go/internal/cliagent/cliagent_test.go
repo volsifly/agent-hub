@@ -125,6 +125,17 @@ func TestQueueKey(t *testing.T) {
 	if queueKeyOf("default", "") != "conversation:default" {
 		t.Fatalf("conversation queue key wrong")
 	}
+	if got := queueKeyForDispatch("default", "sess-1", "codebuddy", "sk-1"); got != "cli:sess-1" {
+		t.Fatalf("expected cli:sess-1, got %q", got)
+	}
+	if got := queueKeyForDispatch("default", "", "codebuddy", "codebuddy|named|taskA"); got != "session:codebuddy|named|taskA" {
+		t.Fatalf("expected session key, got %q", got)
+	}
+	k1 := queueKeyForDispatch("default", "", "codebuddy", "")
+	k2 := queueKeyForDispatch("default", "", "codex", "")
+	if k1 == k2 || !strings.HasPrefix(k1, "new:codebuddy:") || !strings.HasPrefix(k2, "new:codex:") {
+		t.Fatalf("expected unique concurrent keys, got %q and %q", k1, k2)
+	}
 }
 
 func containsStr(ss []string, s string) bool {

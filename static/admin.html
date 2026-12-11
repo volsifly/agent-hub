@@ -635,10 +635,54 @@ function testDingtalk() {
     app_key: $("dingtalk.app_key").value.trim(),
     app_secret: $("dingtalk.app_secret").value.trim() }, $("dt-test-result"));
 }
+let _agentsCache = {};
+function openAgentInfoModal(name) {
+  const a = _agentsCache[name];
+  if (!a) return;
+  openModal(`编辑 Agent 信息 — ${a.label} (${a.name})`, `
+    <div class="dim" style="margin:6px 0 10px">用于描述该 Agent 的特点、擅长能力、模型/额度说明及用户调用偏好等；保存后即时生效，并会作为调度员派发任务的参考。</div>
+    <div class="field">
+      <label for="agent-info-input">Agent 信息（特点 / 能力 / 调用偏好）</label>
+      <textarea id="agent-info-input" rows="8" style="width:100%;box-sizing:border-box;font-family:inherit;line-height:1.5;padding:8px" placeholder="例如：擅长复杂后端架构与重构；默认模型 xxx，额度充足；用户偏好日常编码任务优先调用该 Agent..."></textarea>
+    </div>
+    <div class="row" style="margin-top:10px;gap:8px;justify-content:flex-end">
+      ${a.default_info ? `<button class="act" id="agent-info-reset">恢复默认描述</button>` : ""}
+      <button class="act" onclick="document.getElementById('modal').remove()">取消</button>
+      <button class="act primary" id="agent-info-save">保存</button>
+    </div>
+  `);
+  const input = $("agent-info-input");
+  input.value = a.info || "";
+  input.focus();
+  const resetBtn = $("agent-info-reset");
+  if (resetBtn) {
+    resetBtn.onclick = () => { input.value = a.default_info || ""; input.focus(); };
+  }
+  $("agent-info-save").onclick = async () => {
+    const btn = $("agent-info-save");
+    btn.disabled = true;
+    try {
+      await api("agents/" + encodeURIComponent(name), {
+        method: "PUT",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({info: input.value.trim()})
+      });
+      const m = $("modal"); if (m) m.remove();
+      toast("Agent 信息已保存，即时生效");
+      await loadAgents();
+    } catch (e) {
+      toast("保存失败：" + e.message);
+      btn.disabled = false;
+    }
+  };
+}
 async function loadAgents() {
   try {
     const data = await api("agents");
-    $("agents-table").innerHTML = `<table><thead><tr><th>名称</th><th>类型</th><th>启用</th><th>实时状态</th><th>操作</th></tr></thead><tbody>${data.agents.map(a => `<tr><td>${esc(a.label)} (${esc(a.name)})</td><td>${esc(a.type)}</td><td>${a.enabled ? "已启用" : "已停用"}</td><td>${esc(a.health)}</td><td><button class="act" data-agent="${esc(a.name)}" data-enabled="${!a.enabled}">${a.enabled ? "停用" : "启用"}</button></td></tr>`).join("")}</tbody></table>`;
+    _agentsCache = {};
+    data.agents.forEach(a => { _agentsCache[a.name] = a; });
+    $("agents-table").innerHTML = `<table><thead><tr><th>名称</th><th>类型</th><th>启用</th><th>实时状态</th><th>Agent 信息（特点 / 能力 / 调用偏好）</th><th>操作</th></tr></thead><tbody>${data.agents.map(a => `<tr><td>${esc(a.label)} (${esc(a.name)})</td><td>${esc(a.type)}</td><td>${a.enabled ? "已启用" : "已停用"}</td><td>${esc(a.health)}</td><td style="max-width:420px;white-space:pre-wrap;word-break:break-word">${a.info ? esc(a.info) : '<span class="dim">（未填写）</span>'}</td><td style="white-space:nowrap"><button class="act" data-edit-agent="${esc(a.name)}" style="margin-right:6px">编辑信息</button><button class="act" data-agent="${esc(a.name)}" data-enabled="${!a.enabled}">${a.enabled ? "停用" : "启用"}</button></td></tr>`).join("")}</tbody></table>`;
+    $("agents-table").querySelectorAll("button[data-edit-agent]").forEach(b => b.onclick = () => openAgentInfoModal(b.dataset.editAgent));
     $("agents-table").querySelectorAll("button[data-agent]").forEach(b => b.onclick = async () => {
       b.disabled = true;
       try { await api("agents/" + encodeURIComponent(b.dataset.agent), {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({enabled:b.dataset.enabled === "true"})}); await loadAgents(); }

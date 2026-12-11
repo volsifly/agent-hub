@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xiaoman/internal/agentprofiles"
@@ -270,8 +271,8 @@ func (e *Engine) startCLIRunLocked(agentName, task, sessionID string, messageID 
 	logf("agent=%s session_key=%.80s cli_session=%s reused=%v reason=%s policy=%s",
 		agentName, resolved.SessionKey, cliSessionID, reused, resolved.Reason, sessionPolicy)
 
-	// 没有 CLI session ID 时仍按调度会话排队。
-	queueKey := queueKeyOf(sessionID, cliSessionID)
+	// 并发粒度：同 cli_session_id 串行；同 session_key 串行；不同 agent / 不同任务独立并发。
+	queueKey := queueKeyForDispatch(sessionID, cliSessionID, agentName, resolved.SessionKey)
 	active, err := e.database.GetQueueRuns(queueKey, "running", "stopping")
 	if err != nil {
 		return nil, err
@@ -589,6 +590,26 @@ func queueKeyOf(sessionID, cliSessionID string) string {
 	return "conversation:" + sessionID
 }
 
+var newQueueSeq uint64
+
+// queueKeyForDispatch 决定派发任务的并发队列键：
+//   - 有 cliSessionID：按 cli:<id> 串行（同 CLI 会话不并发写乱上下文）
+//   - 有 sessionKey：按 session:<key> 串行（同一任务流串行，不同 agent/不同任务完全并发）
+//   - 两者皆空：按 new:<agent>:<ts>-<seq> 独立并发执行
+func queueKeyForDispatch(sessionID, cliSessionID, agentName, sessionKey string) string {
+	if cliSessionID != "" {
+		return "cli:" + cliSessionID
+	}
+	if sk := strings.TrimSpace(sessionKey); sk != "" {
+		return "session:" + sk
+	}
+	if agentName == "" {
+		agentName = "agent"
+	}
+	seq := atomic.AddUint64(&newQueueSeq, 1)
+	return fmt.Sprintf("new:%s:%d-%d", agentName, time.Now().UnixNano(), seq)
+}
+
 func msgIDOrZero(id *int64) int64 {
 	if id == nil {
 		return 0
@@ -637,7 +658,7 @@ func (e *Engine) promoteNextQueued(queueKey string) *int64 {
 					payload["session_reused"] = false
 				}
 				_ = cliproc.WriteJSON(metaPath, meta)
-				newQueue := queueKeyOf(row.SessionID, "")
+				newQueue := fmt.Sprintf("new:%s:%d", row.AgentName, row.ID)
 				_ = e.database.ResetQueuedCLISession(row.ID, newQueue, strings.Join(argv, " "))
 				if promoted := e.promoteNextQueued(newQueue); promoted != nil {
 					return promoted
@@ -1140,6 +1161,7 @@ func (e *Engine) emitTaskCompleted(summary map[string]any, taskID, sessionID str
 		"duration_ms": summary["duration_ms"],
 		"task":        summary["task"],
 		"output_tail": output,
+		"error":       summary["error"],
 		"cwd":         summary["cwd"],
 		"run_id":      summary["run_id"],
 	}
@@ -1252,6 +1274,14 @@ func (e *Engine) ReconcileStaleRuns() map[string][]int64 {
 				}
 				if e.stopRun(row, reason) {
 					finalized = append(finalized, runID)
+				} else if orphanReason := e.hookOrphanReason(row, metaPath); orphanReason != "" {
+					// 兜底：stopping 状态下若 runner 心跳已失联/不可能回来，强制收口为 terminated，
+					// 避免单个卡死的 stopping 任务永久堵死整条 queue_key 队列。
+					errMsg := reason + "（停止确认失联：" + orphanReason + "，已强制收口）"
+					if ok, _ := e.database.FinishRun(runID, "terminated", nil, &errMsg, 0, ""); ok {
+						finalized = append(finalized, runID)
+						logf("对账：run#%d stopping 状态下钩子失联（%s），已强制收口 terminated 释放队列", runID, orphanReason)
+					}
 				}
 				continue
 			}

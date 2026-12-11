@@ -10,12 +10,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/cloudwego/eino/compose"
 
 	"xiaoman/internal/breaker"
 	"xiaoman/internal/cliagent"
@@ -413,7 +416,8 @@ func (q *Queue) execute(ctx context.Context, taskID string, row db.Task) {
 			return
 		}
 		attempts := fresh.Attempts
-		if attempts < fresh.MaxAttempts {
+		// 达到图步数上限后整轮重跑可能重复已经完成的写操作。
+		if attempts < fresh.MaxAttempts && !errors.Is(err, compose.ErrExceedMaxSteps) {
 			delay := q.cfg.TaskRetryBackoffSecs * math.Pow(2, float64(attempts-1))
 			st := "retrying"
 			_ = q.database.UpdateTask(taskID, db.TaskUpdate{Status: &st, Error: &errText,
@@ -432,14 +436,17 @@ func (q *Queue) execute(ctx context.Context, taskID string, row db.Task) {
 		}
 		return
 	}
-	resultText := ""
-	if msg, gerr := q.database.GetMessage(replyID); gerr == nil && msg != nil {
-		resultText = msg.Content
-	}
 	now = db.Now()
 	st := "done"
-	_ = q.database.UpdateTask(taskID, db.TaskUpdate{Status: &st, ReplyMessageID: &replyID,
-		Result: &resultText, DurationMs: &durationMs, FinishedAt: &now})
+	resultText := ""
+	update := db.TaskUpdate{Status: &st, Result: &resultText, DurationMs: &durationMs, FinishedAt: &now}
+	if replyID > 0 {
+		update.ReplyMessageID = &replyID
+		if msg, gerr := q.database.GetMessage(replyID); gerr == nil && msg != nil {
+			resultText = msg.Content
+		}
+	}
+	_ = q.database.UpdateTask(taskID, update)
 	logf("任务完成 task_id=%s 耗时 %.1fs 状态=done", taskID, float64(durationMs)/1000)
 	q.fireCallback(taskID)
 }

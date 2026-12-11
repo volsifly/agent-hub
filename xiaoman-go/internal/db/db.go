@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS messages (
     agent_name  TEXT,
     content     TEXT NOT NULL,
     channel     TEXT NOT NULL DEFAULT '',
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    reply_to_message_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
 CREATE TABLE IF NOT EXISTS agent_runs (
@@ -249,6 +250,7 @@ func (d *DB) migrate() error {
 		{"tasks", "channel", "TEXT NOT NULL DEFAULT ''"},
 		{"agent_sessions", "source", "TEXT NOT NULL DEFAULT ''"},
 		{"messages", "channel", "TEXT NOT NULL DEFAULT ''"},
+		{"messages", "reply_to_message_id", "INTEGER"},
 		// workspaces.task_desc：任务说明全文入库（旧「目录内 TASK.md 文件 +
 		// task_file 列」方案已移除，见 workspaces.UpsertWorkspace 统一写入口）。
 		{"workspaces", "task_desc", "TEXT NOT NULL DEFAULT ''"},

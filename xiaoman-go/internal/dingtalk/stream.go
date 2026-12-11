@@ -706,7 +706,7 @@ func (c *Channel) pushPendingReplies() {
 				continue
 			}
 			atts, _ := c.database.AttachmentsForMessage(row.ID)
-			quote := c.quoteForReply(sessionID, row.ID)
+			quote := c.quoteForReply(row)
 			pending = append(pending, pendingItem{row.ID, row.Content, atts, quote})
 		}
 		sentID := watermark
@@ -735,12 +735,12 @@ func (c *Channel) pushPendingReplies() {
 }
 
 // quoteForReply 钉钉引用回复：取被回复的用户消息原文，返回引用块内容。
-func (c *Channel) quoteForReply(sessionID string, replyMessageID int64) string {
-	if !c.cfg.DingtalkQuoteReply {
+func (c *Channel) quoteForReply(reply db.Message) string {
+	if !c.cfg.DingtalkQuoteReply || reply.ReplyToMessageID == nil || *reply.ReplyToMessageID >= reply.ID {
 		return ""
 	}
-	prev, err := c.database.GetPrevUserMessage(sessionID, replyMessageID, "")
-	if err != nil || prev == nil {
+	prev, err := c.database.GetMessage(*reply.ReplyToMessageID)
+	if err != nil || prev == nil || prev.SessionID != reply.SessionID || prev.Role != "user" {
 		return ""
 	}
 	content := strings.TrimSpace(prev.Content)

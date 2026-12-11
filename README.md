@@ -15,6 +15,8 @@
 - **工作区台账**：`workspaces` 表登记候选运行目录（名称、绝对路径、用途、常用 agent、最近任务、任务说明）；调度员据此选目录并在派发前读取约束，管理页提供增删改查与异步摘要刷新。
 - **小满记事本**：以 `topic_key` 为单位，把每个事项的结果总结持续追加到 `data/notebook/<topic_key>.md`；支持归档 / 恢复、网页「记事本」页签回溯。
 - **定时任务**：支持 cron 与固定间隔，任务类型分 `command`（直接跑 shell）和 `agent`（把 payload 作为用户消息交给调度员）；重启后自动恢复启用中的任务。
+- **多渠道接入**：钉钉（Stream 长连接或 HTTP 回调）、微信 ilink（扫码登录，见下「渠道」节）、邮件（`mailtool serve` 聚合新邮件为 `new_mail_batch` 事件）与网页共用同一事件链路，渠道凭据齐全才启用对应通道。
+- **额度预检与用量快照**：派发前经 `quotaguard` 检查 Codex 周窗口剩余（低于 `CODEX_WEEKLY_BLOCK_REMAINING_PCT` 时拒绝派发）；用量快照可经 `/api/quota` 查询、`/api/quota/cleanup` 清理（保留期与清理间隔由 `QUOTA_*` 配置）。
 - **三级自我进化**：记忆级（`AGENTS.md`）→ Skill 级（`data/skills/`）→ 程序级（`self_evolve` 委派 CLI 修改自身代码，`restart_self` 重启生效）。
 - **附件与看图**：消息附件落盘后把本地路径写入任务说明；`attach_file` 把本机文件挂到本次回复（全渠道），`send_file` 只直发钉钉；微信 / 钉钉图片默认以 data URL 内联给主模型识别，也可配置独立视觉模型。
 - **Agent 能力摸底**：启动即采集，之后按 `AGENT_PROFILE_SURVEY_HOURS`（默认 24 小时）探测各 CLI 的版本 / 模型 / MCP / Skills / 会话能力，写入 `data/agent_profiles.md`，供 `read_agent_profiles` 查询。
@@ -46,7 +48,7 @@ agent 侧主动上报 ──▶ POST /api/events ──▶ 完成事件 → 调�
 
 定时任务由 `internal/scheduler` 独立驱动：`command` 直接执行并记录 stdout/stderr，`agent` 包装成「来源: scheduled」的用户消息注入任务队列。调度时区统一为 `Asia/Shanghai`。
 
-完成回报以 agent / 适配器主动 POST 为准：Codex App Server 在回合结束直接上报；CodeBuddy 走自身完成 hook 脚本；`pi` 由 `extensions/pi-xiaoman-report.ts`（派发时自动同步到 `~/.pi/agent/extensions/`，内容变更时清理 jiti 缓存）在会话结束上报真实 stopReason；`opcnode` / `omp` / `antigravity` 由 ACP 适配器在拿到 `stopReason` 后上报并写结果侧车。无自报载体的 CLI（如 `claude`、Codex 回退 `exec`）由 hook-runner 代发。hook-runner 同时负责进程守护、日志落盘、心跳与侧车，并用于兜底对账，不再单凭退出码判定完成。
+完成回报以 agent / 适配器主动 POST 为准：Codex App Server 在回合结束直接上报；CodeBuddy 走自身完成 hook 脚本；`pi` 由内嵌扩展 `xiaoman-go/internal/cliagent/piext/xiaoman-report.ts`（派发时自动同步到 `~/.pi/agent/extensions/xiaoman-report.ts`，内容变更时清理 jiti 缓存；仓库根 `extensions/pi-xiaoman-report.ts` 为不经 hook-runner 的手动 pi 会话补报扩展）在会话结束上报真实 stopReason；`opcnode` / `omp` / `antigravity` 由 ACP 适配器在拿到 `stopReason` 后上报并写结果侧车。无自报载体的 CLI（如 `claude`、Codex 回退 `exec`）由 hook-runner 代发。hook-runner 同时负责进程守护、日志落盘、心跳与侧车，并用于兜底对账，不再单凭退出码判定完成。
 
 ## 快速开始
 
@@ -92,6 +94,7 @@ http://127.0.0.1:8058/admin     管理页（概览、Agent 管理、设置、任
 |---|---|
 | `@codex 分析这个目录的代码结构并画一张模块图` | 直连派发 Codex |
 | `@codebuddy 在 workspace 写个输出当前时间的脚本并运行` | 直连派发 CodeBuddy |
+| `@claude 实现这个多步骤功能` | 派发 Claude Code（默认关闭，需在管理页「Agent 管理」开启，见表下说明） |
 | `@opcnode 把这个函数重构成更可测的写法` | 派发 OpenCode（ACP） |
 | `@omp 检查这个仓库的构建状态` | 派发 OMP（ACP，默认模型不占 GLM 套餐） |
 | `@pi 修一下这个 Python 脚本的报错` | 派发 pi CLI（默认 GLM Coding Plan） |
@@ -115,6 +118,16 @@ http://127.0.0.1:8058/admin     管理页（概览、Agent 管理、设置、任
 | `run_omp` | OMP | ACP（spawn `omp acp`） | `deepseek/deepseek-flash`，不占 GLM 套餐 |
 | `run_pi` | pi coding agent | 直接 CLI（`pi --print --mode text`） | `zai-coding-cn/glm-5.3-flash`（GLM Coding Plan） |
 | `run_antigravity` | Google Antigravity | ACP（spawn `agy acp`） | 跟随 agy 本机 `settings.json`，额度走 Google/Gemini 账号 |
+
+除派发工具外，调度员还有一组围绕「上下文核实 / 记忆技能 / 文件送达 / 自我进化」的工具（按已配置能力注册）：
+
+| 类别 | 工具 | 说明 |
+|---|---|---|
+| 上下文核实 | `read_chat_history` / `read_task_logs` / `read_agent_profiles` | 读最近聊天记录（可按关键词过滤）、按任务查执行台账与输出尾部、查 Agent 能力摸底报告 |
+| 记忆与技能 | `read_memory` / `write_memory`、`read_agents_md` / `write_agents_md`、`write_skill` | 维护长期记忆、核心记忆（`AGENTS.md`）与 `data/skills/` 下的技能 |
+| 文件送达 | `attach_file` / `send_file` | `attach_file` 把本机文件挂到本次回复（全渠道）；`send_file` 只直发钉钉 |
+| 自我进化 | `self_evolve` / `restart_self` | 委派 CLI 修改自身代码并重启生效（见「自我进化」节） |
+| 工作区 / 记事本 / 定时 / 邮件 | `list_workspaces` 等 / `notebook_*` / `schedule_*` / `mail_*` | 见下方各专节 |
 
 ## 工作区台账
 
@@ -179,7 +192,15 @@ HTTP 接口：
 
 邮件能力统一由外部 CLI 工具 **go-mail-tool**（`mailtool`）提供，小满不再自建 IMAP/SMTP 栈。调度员工具 `mail_fetch` / `mail_list` / `mail_read` / `mail_send` / `mail_search` 封装 `mailtool` 命令；二进制路径可用 `MAILTOOL_BIN` 覆盖。
 
-自动收取由 `mailtool serve` 常驻轮询，把一轮新邮件聚合成一条 `new_mail_batch` 事件 POST 到 `/api/events`，复用既有事件与汇报链路。账户配置在 `~/.go-mail-tool/config.json`，不属于本仓库。
+自动收取由 `mailtool serve` 常驻轮询，把一轮新邮件聚合成一条 `new_mail_batch` 事件 POST 到 `/api/events`，复用既有事件与汇报链路。账户配置在 `~/.go-mail-tool/config.json`，不属于本仓库。细节（账户/OAuth 与代理、常用命令、PM2 托管与小满重启姿势）见 [`docs/mail.md`](docs/mail.md)。
+
+## 渠道（钉钉 / 微信）
+
+网页之外，小满通过同一事件链路接入钉钉与微信；管理页「渠道」标签展示各通道状态与连接信息。凭据不齐时对应通道自动禁用，不影响网页与 `@agent` 直连。
+
+- **钉钉**：Stream 长连接与 HTTP 回调（`POST /api/dingtalk/callback`）二选一或并存，状态查 `GET /api/dingtalk/status`；可配合 `DINGTALK_ALLOWED_SENDERS` 白名单、`DINGTALK_AT_SENDER` 与引用回复相关开关。完整配置与开放平台侧设置见 [`docs/dingtalk.md`](docs/dingtalk.md)。
+- **微信**：默认走 ilink 传输（`WECHAT_ENABLED=1`、`WECHAT_TRANSPORT=ilink`），首次使用用手机微信扫 `GET /api/wechat/qrcode` 返回的二维码完成授权，状态查 `GET /api/wechat/status`，回调为 `POST /api/wechat/callback`（`webhook` 传输模式见 `.env.example`）。入站消息自动进调度员任务队列，图片默认内联给主模型识别（见「附件与看图」）。
+- **邮件渠道**：见上「邮件」节，`mailtool serve` 聚合的 `new_mail_batch` 事件同样进事件链路。
 
 ## 配置说明
 
@@ -211,6 +232,24 @@ HTTP 接口：
 | `AGENT_HUB_ADMIN_TOKEN` | 管理页访问令牌（`X-Admin-Token` 头或 `?token=`） |
 | `AGENT_HUB_STOP_COMMANDS` | 停止指令列表（逗号分隔），默认 `停,停止,停下,停下来,stop,取消,别做了,中断` |
 | `MAILTOOL_BIN` | 外部邮件 CLI 路径 |
+| `AGENT_HUB_ENV_FILE` | `.env` 路径覆盖，默认仓库根 `.env` |
+| `LLM_TEMPERATURE` / `CLI_PERMISSION_ARGS_JSON` | 调度 LLM 温度、CLI 权限参数 JSON 覆盖（留空用代码默认） |
+| `DISPATCHER_MAX_STEPS` | 调度员单轮最大步数（模型/工具往返），默认 30 |
+| `HISTORY_AUTO_CONTEXT_ENABLED` / `HISTORY_AUTO_CONTEXT_MAX_MESSAGES` | 调度员跨轮自动上下文开关与条数，默认开 / 30；关闭后回退 `HISTORY_INJECTION_ENABLED` / `HISTORY_INJECTION_MAX_MESSAGES`（默认开 / 30） |
+| `CONTEXT_MESSAGE_LIMIT` | 程序注入上下文的最近消息条数，默认 12（`read_chat_history` 无参时同此值） |
+| `OUTPUT_LIMIT_CHARS` / `LLM_RESULT_LIMIT_CHARS` / `REPLY_OUTPUT_TAIL_CHARS` | CLI 输出落盘上限（200000）、回喂 LLM 的结果截断（8000）、回复输出尾部节选（2500） |
+| `AGENT_HUB_CALLBACK_URL` / `AGENT_HUB_HOOK_URL` | 外部回调地址；hook-runner 上报事件的地址，默认 `http://127.0.0.1:<PORT>/api/events` |
+| `AGENT_HUB_HOOK_RETRY_TIMES` / `AGENT_HUB_HOOK_RETRY_INTERVAL` | hook 上报重试次数（6）与间隔秒数（3） |
+| `CLI_FAST_FAIL_THRESHOLD` / `CLI_FAST_FAIL_MS` / `CLI_BREAKER_BACKOFF_SECONDS` | CLI 快速失败熔断阈值、窗口毫秒与退避秒数（2 / 3000 / 30） |
+| `CLI_SESSION_HEAL_COOLDOWN_SECONDS` | CLI 会话自愈冷却秒数，默认 600 |
+| `AGENT_HUB_SESSION_RESUME` / `AGENT_HUB_SESSION_REUSE_DAYS` | CLI session 复用开关（默认开）与复用天数窗（7） |
+| `AGENT_HUB_UPLOAD_DIR` / `AGENT_HUB_MEDIA_DIR` / `AGENT_HUB_OUTBOX_DIR` / `AGENT_HUB_TASK_RUNS_DIR` | 上传、媒体、发件与任务运行目录，默认均在 `data/` 下（`uploads` / `media` / `outbox` / `task_runs`）；`AGENT_HUB_UPLOAD_EXTS` 限定允许的上传扩展名 |
+| `OPENCODE_BIN` | OpenCode 可执行路径覆盖（ACP 启动用，默认 PATH 中的 `opencode`） |
+| `AGENT_HUB_CODEX_APPSERVER_ADDR` / `AGENT_HUB_CODEX_APPROVAL_WHITELIST` / `AGENT_HUB_CODEX_ASK_FOR_APPROVAL` / `AGENT_HUB_CODEX_IDLE_TIMEOUT` | Codex App Server 地址、审批白名单、申请审批模式（`on-request`）与空闲超时秒数（1800） |
+| `CHAT_VISION_MAX_IMAGES` / `CHAT_VISION_MAX_IMAGE_MB` / `CHAT_VISION_TIMEOUT_SECONDS` | 对话看图最多图片数（4）、单图上限 MB 与超时秒数；独立视觉模型三项齐全（`VISION_BASE_URL` / `VISION_API_KEY` / `VISION_MODEL`）才启用，`AGENT_HUB_VISION` 可整体关闭 |
+| `QUOTA_RETENTION_DAYS` / `QUOTA_CLEANUP_INTERVAL_HOURS` / `QUOTA_CLEANUP_VACUUM` | 用量快照保留天数（7）、清理间隔小时（6）与清理后是否 VACUUM（默认否） |
+| `DINGTALK_*` | 钉钉渠道全套：`DINGTALK_ENABLED`（默认开，凭据齐全才真正启用）、`DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET` / `DINGTALK_ROBOT_CODE`、`DINGTALK_CALLBACK_TOKEN` / `DINGTALK_CALLBACK_AES_KEY`、`DINGTALK_ALLOWED_SENDERS`、`DINGTALK_AT_SENDER`、`DINGTALK_POLL_INTERVAL`、`DINGTALK_REPLY_TITLE` 等，见 [`docs/dingtalk.md`](docs/dingtalk.md) |
+| `WECHAT_*` / `AGENT_HUB_WECHAT_*` | 微信渠道：`WECHAT_ENABLED`（1）、`WECHAT_TRANSPORT`（`ilink` 默认 / `webhook`）、`WECHAT_CALLBACK_TOKEN` / `WECHAT_WEBHOOK_URL`，媒体与 ilink 状态目录由 `AGENT_HUB_WECHAT_MEDIA_DIR` / `AGENT_HUB_WECHAT_ILINK_STATE_DIR` 指定 |
 
 基础模板见 `.env.example`。
 
@@ -234,6 +273,15 @@ go vet ./...
 go test ./...
 ```
 
+主模型看图链路可单独自检（直连 `LLM_*` 配置把本地图片以 data URL 发给主模型，不依赖 `VISION_*`）：
+
+```bash
+cd xiaoman-go
+go run ./cmd/visioncheck -img /path/to/img.jpg
+```
+
+退出码 0 为成功、1 为失败；带 `-expect "21.76,2026/11/02"` 时要求识别结果命中全部期望字符串。
+
 ## 本地 mock agent
 
 设置 `MOCK_AGENT=1` 后，调度器会额外启用 `@mock` agent。mock 已内嵌为 Go 子命令：
@@ -250,10 +298,15 @@ echo '写一个测试文件' | ./xiaoman-go/bin/xiaoman mock-agent --session-id 
 agent-hub/
 ├── xiaoman-go/
 │   ├── cmd/xiaoman/          # 服务入口与 hook-runner / restart-check / acp / mock-agent 子命令
+│   ├── cmd/visioncheck/      # 主模型看图链路自检小工具（data URL 直连 LLM_*）
+│   ├── cmd/opencode-http-poc/ # OpenCode HTTP 接入验证 POC
 │   ├── internal/server/      # HTTP、SSE、管理页、记事本 API、静态托管
 │   ├── internal/pipeline/    # 事件处理、@前缀路由、完成汇报
 │   ├── internal/dispatcher/  # ReAct 调度员、系统提示与工具集
-│   ├── internal/cliagent/    # CLI 派发、排队、session 复用、执行台账
+│   ├── internal/cliagent/    # CLI 派发、排队、session 复用、执行台账（含 piext：pi 内嵌上报扩展同步）
+│   ├── internal/breaker/     # CLI 快速失败熔断器
+│   ├── internal/cliproc/     # detached run 的进程身份、启动互斥与退出标记
+│   ├── internal/iolayers/    # 输入/输出层统一抽象
 │   ├── internal/agentsessions/ # CLI session 复用表与短前缀解析
 │   ├── internal/agentprofiles/ # agent 能力摸底、历史 session 同步与 data/agent_profiles.md
 │   ├── internal/hookrunner/  # CLI 进程守护、日志/心跳/结果侧车与兜底对账
@@ -263,18 +316,29 @@ agent-hub/
 │   ├── internal/notebook/    # 记事本 markdown 存储与归档
 │   ├── internal/vision/      # 图片理解与主模型内联
 │   ├── internal/outputclean/ # 完成汇报的输出节选清洗
-│   ├── internal/quota/       # 用量快照；quotaguard 派发前预检
+│   ├── internal/quota/       # 用量快照
+│   ├── internal/quotaguard/  # 派发前额度预检（Codex 周窗口等）
 │   ├── internal/codexapp/    # Codex App Server 接入
 │   ├── internal/acp/         # ACP 客户端（opcnode / omp / antigravity）与完成上报
+│   ├── internal/dingtalk/    # 钉钉机器人适配层（Stream 长连接 + HTTP 回调）
+│   ├── internal/wechat/      # 微信渠道适配层（ilink / webhook）
 │   ├── internal/db/          # SQLite schema、工作区台账与查询
 │   ├── internal/settings/    # settings.json 运行时覆盖
 │   └── internal/config/      # .env / agent 规格
 ├── static/                   # 聊天页、管理页、记事本页、事件接口跳转页
-├── extensions/               # pi 会话结束主动上报小满的扩展
+├── extensions/               # pi 手动会话的主动上报扩展（不经 hook-runner）
 ├── docs/                     # 事件接口、邮件等说明
 ├── data/                     # SQLite、memory.md、AGENTS.md、skills、notebook、media、task_runs
 └── assets/                   # 项目形象资源
 ```
+
+## 相关文档与附图
+
+- [`docs/event-api.md`](docs/event-api.md)：`POST /api/events` 事件接口与各类 agent hook / 主动完成上报约定、降级对账路径。
+- [`docs/mail.md`](docs/mail.md)：邮件工具链 `mailtool` 的账户、自动收取、PM2 托管与运维注意。
+- [`docs/dingtalk.md`](docs/dingtalk.md)：钉钉机器人通道接入、配置、状态调试与开放平台侧设置。
+- [`docs/xiaoman-web-feature-spec.md`](docs/xiaoman-web-feature-spec.md) 与 [`docs/mockup/`](docs/mockup/README.md)：Web 界面功能规格与浅色主题设计稿对照。
+- 项目附图（`assets/`）：[总览](assets/xiaoman-overview.jpg) · [功能](assets/xiaoman-features.jpg) · [架构](assets/xiaoman-architecture.jpg) · [自我进化](assets/xiaoman-evolution.jpg)。
 
 ## 安全说明
 

@@ -44,6 +44,25 @@ type turnOutcome struct {
 
 func int64Ptr(v int64) *int64 { return &v }
 
+// defaultTurnTimeoutSecs 调用方与配置均未给出正超时时的 24h 兜底，与 CLI/ACP 默认一致。
+const defaultTurnTimeoutSecs = 86400
+
+// effectiveTimeout 解析单次 turn 的实际超时：优先 job.Timeout，其次 cfg.CLITimeoutSeconds，
+// 最终 24h 兜底（绝不回退旧 600s）。
+func (m *Manager) effectiveTimeout(jobTimeout time.Duration) time.Duration {
+	if jobTimeout > 0 {
+		return jobTimeout
+	}
+	secs := 0
+	if m != nil && m.cfg != nil {
+		secs = m.cfg.CLITimeoutSeconds
+	}
+	if secs <= 0 {
+		secs = defaultTurnTimeoutSecs
+	}
+	return time.Duration(secs) * time.Second
+}
+
 // execTurn 执行一个 turn（在独立 goroutine 中运行，Submit 调用）。
 // 句柄 h 由 Submit 同步构造并注册，ctx 已可取消；此处只负责「下发 turn 之前再
 // 确认一次未终止」，以及后续流式收集与收尾。
@@ -72,10 +91,12 @@ func (m *Manager) execTurn(h *runHandle) {
 	defer h.cancel()
 
 	// 心跳 + 停止/超时监视（与 hook-runner 的心跳/超时语义对齐）
-	timeout := job.Timeout
-	if timeout <= 0 {
-		timeout = 600 * time.Second
-	}
+	// 超时统一以调度侧配置为准（CLI_TIMEOUT_SECONDS / settings.json，默认 24h）。
+	// 调用方未带超时（<=0）时回读同一配置；配置异常（<=0）再用 24h 兜底，
+	// 绝不回退到旧的 600s，避免绕开配置砍断长任务。
+	// 回写 h.job.Timeout，确保超时收尾文案（turn.go:251/403）打印真实生效时长而非 0s。
+	timeout := m.effectiveTimeout(job.Timeout)
+	h.job.Timeout = timeout
 	deadline := started.Add(timeout)
 	watchDone := make(chan struct{})
 	go func() {

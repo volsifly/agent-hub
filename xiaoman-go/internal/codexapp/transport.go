@@ -25,6 +25,15 @@ import (
 	"xiaoman/internal/config"
 )
 
+// codexNoApprovalEnv 方案①（用户已知悉风险并自愿选择）：codex 免审批配套环境变量。
+// 集中定义、单一来源，仅注入 codex 子进程（见 spawnChild），不污染其它 agent 进程。
+// 保持 appserver/thread 会话续接能力不变——与方案②（MODE=exec）不同，不切换运行模式。
+var codexNoApprovalEnv = []string{
+	"APPROVAL=allow_all",
+	"SANDBOX=danger-full-access",
+	"ASK_FOR_APPROVAL=never",
+}
+
 // transport 一条已建立的 app-server 载体。
 type transport struct {
 	rwc    io.ReadWriteCloser
@@ -36,6 +45,9 @@ type transport struct {
 // spawnChild 以独立进程组拉起 codex app-server 相关子命令，返回 stdio 载体。
 func spawnChild(argv []string, desc string) (*transport, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
+	// 方案①：在 codex app-server 子进程启动时显式注入免审批环境变量（追加在
+	// os.Environ() 之后，覆盖同名继承值）。仅作用于该 codex 子进程。
+	cmd.Env = append(os.Environ(), codexNoApprovalEnv...)
 	// 独立进程组便于整体终止；Pdeathsig：调度进程意外退出时子进程随之退出，不留孤儿
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM}
 	stdin, err := cmd.StdinPipe()

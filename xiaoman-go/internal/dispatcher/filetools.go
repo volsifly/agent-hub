@@ -2,7 +2,7 @@
 //
 // 能力边界：
 //   - 仅接受绝对路径；target 必须落在 config.FileToolRoots 白名单根目录内
-//     （默认含 ObsidianNote vault 与 hub 自身 data 目录，可由 AGENT_HUB_FILE_TOOL_ROOTS 追加）。
+//     （默认含 ObsidianNote vault、hub 自身 data 目录和 phone-archive，可由 AGENT_HUB_FILE_TOOL_ROOTS 追加）。
 //   - 系统关键路径（/etc、/proc、/sys、/dev、/root、/usr 等）与越界路径一律拒绝。
 //   - 解析符号链接后再次校验，防止经软链逃逸出白名单。
 //   - 写操作限单次大小（默认 512KB，AGENT_HUB_FILE_TOOL_MAX_WRITE_KB 可配），读操作限 512KB。

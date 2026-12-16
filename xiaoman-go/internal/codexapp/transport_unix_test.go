@@ -3,6 +3,7 @@ package codexapp
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -60,6 +61,25 @@ func TestUnixTransportWebSocketRPC(t *testing.T) {
 	}
 	if err := c.call(ctx, "initialize", map[string]any{}, &result); err != nil || !result.OK {
 		t.Fatalf("result=%+v error=%v", result, err)
+	}
+}
+
+// TestSpawnChildInjectsNoApprovalEnv 无害实测：spawnChild 启动的子进程确实收到
+// 方案①的三个免审批环境变量（不触碰真实 codex / 不写任何文件）。
+func TestSpawnChildInjectsNoApprovalEnv(t *testing.T) {
+	tr, err := spawnChild([]string{"/bin/sh", "-c",
+		`printf '%s|%s|%s' "$APPROVAL" "$SANDBOX" "$ASK_FOR_APPROVAL"`}, "env probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.kill()
+	got, err := io.ReadAll(tr.rwc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "allow_all|danger-full-access|never"
+	if string(got) != want {
+		t.Fatalf("子进程环境 = %q, 期望 %q", got, want)
 	}
 }
 

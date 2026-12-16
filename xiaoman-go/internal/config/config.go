@@ -20,6 +20,10 @@ import (
 // omp 自身改用非 GLM 套餐模型（见 acp.OmpDefaultModel）。
 const PiDefaultModel = "zai-coding-cn/glm-5.3-flash"
 
+// ObsidianVaultDefault 通用文件工具默认放行的 Obsidian 笔记库根目录（用户 2026-12-15 指定）。
+// 仅为绝对路径白名单条目，不含任何隐私内容；可用 AGENT_HUB_FILE_TOOL_ROOTS 追加其他根目录。
+const ObsidianVaultDefault = "/home/volsifly/文档/ObsidianNote"
+
 // AgentSpec 单个 CLI agent 的命令模板（对应 config.AGENT_SPECS 条目）。
 type AgentSpec struct {
 	Label       string
@@ -60,6 +64,12 @@ type Config struct {
 	OutboxDir         string
 	MaxUploadMB       float64
 	UploadAllowedExts map[string]struct{}
+
+	// FileToolRoots 通用本地文件工具（file_read/write/append/list_dir）允许访问的根目录白名单。
+	// 默认含 ObsidianNote vault、hub 自身 data 目录和 phone-archive；AGENT_HUB_FILE_TOOL_ROOTS 可追加更多根目录。
+	FileToolRoots []string
+	// FileToolMaxWriteKB 单次 file_write/file_append 允许写入的最大字节数（KB）。默认 512KB。
+	FileToolMaxWriteKB int
 
 	TaskRunsDir          string
 	HookURL              string
@@ -373,6 +383,18 @@ func extSet(s string) map[string]struct{} {
 	return set
 }
 
+// defaultFileToolRoots 通用文件工具的默认根目录白名单：Obsidian vault、hub 自身 data 目录和 phone-archive。
+// AGENT_HUB_FILE_TOOL_ROOTS（逗号分隔）可追加更多根目录；默认根目录始终保留（"至少含"）。
+func defaultFileToolRoots(dataDir string) []string {
+	roots := []string{ObsidianVaultDefault, dataDir, "/home/volsifly/AI-WORK-SPACE/phone-archive"}
+	for _, r := range strings.Split(os.Getenv("AGENT_HUB_FILE_TOOL_ROOTS"), ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			roots = append(roots, r)
+		}
+	}
+	return roots
+}
+
 // Load 读取 .env（可被 AGENT_HUB_ENV_FILE 覆盖路径）+ 环境变量，构造配置。
 // 加载失败不致命：与 Python 版一致，环境变量本身已够用。
 func Load() *Config {
@@ -388,6 +410,23 @@ func Load() *Config {
 	codexMode, codexModeInvalid := normalizeCodexMode(getenv("AGENT_HUB_CODEX_MODE", "appserver"))
 	// 默认 ACP agent=omp；非法值回退 omp 并保留原值供启动日志明确告警（不静默）。
 	acpDefault, acpDefaultInvalid := normalizeACPDefaultAgent(getenv("ACP_DEFAULT_AGENT", "omp"))
+
+	// 方案①：codex 免审批配套环境变量（APPROVAL / SANDBOX / ASK_FOR_APPROVAL）。
+	// 这三个变量在 codex 派发时配套注入到 codex 子进程；这里同步作为 codex thread 层
+	// 审批/沙箱的权威取值，使 appserver 模式不再下发 on-request / workspace-write，
+	// 真正实现全放行、免审批。仅作用于 codex 相关字段，不影响其它 agent。
+	codexApproval := strings.ToLower(getenv("AGENT_HUB_CODEX_APPROVAL", "whitelist"))
+	if v := strings.TrimSpace(os.Getenv("APPROVAL")); v != "" {
+		codexApproval = strings.ToLower(v)
+	}
+	codexSandbox := strings.TrimSpace(getenv("AGENT_HUB_CODEX_SANDBOX", "workspace-write"))
+	if v := strings.TrimSpace(os.Getenv("SANDBOX")); v != "" {
+		codexSandbox = v
+	}
+	codexAskForApproval := strings.TrimSpace(getenv("AGENT_HUB_CODEX_ASK_FOR_APPROVAL", "on-request"))
+	if v := strings.TrimSpace(os.Getenv("ASK_FOR_APPROVAL")); v != "" {
+		codexAskForApproval = v
+	}
 
 	cfg := &Config{
 		SharedSessionID: "default",
@@ -411,6 +450,9 @@ func Load() *Config {
 		MaxUploadMB:       getenvFloat("AGENT_HUB_MAX_UPLOAD_MB", 20),
 		UploadAllowedExts: extSet(getenv("AGENT_HUB_UPLOAD_EXTS", "")),
 
+		FileToolRoots:      defaultFileToolRoots(dataDir),
+		FileToolMaxWriteKB: getenvInt("AGENT_HUB_FILE_TOOL_MAX_WRITE_KB", 512),
+
 		TaskRunsDir:          getenv("AGENT_HUB_TASK_RUNS_DIR", dataDir+"/task_runs"),
 		HookURL:              getenv("AGENT_HUB_HOOK_URL", fmt.Sprintf("http://127.0.0.1:%d/api/events", getenvInt("AGENT_HUB_PORT", 8058))),
 		HookRetryTimes:       getenvInt("AGENT_HUB_HOOK_RETRY_TIMES", 6),
@@ -429,7 +471,7 @@ func Load() *Config {
 		HistoryInjectionMaxMessages:   getenvInt("HISTORY_INJECTION_MAX_MESSAGES", 30),
 
 		ContextMessageLimit:       getenvInt("CONTEXT_MESSAGE_LIMIT", 12),
-		CLITimeoutSeconds:         getenvInt("CLI_TIMEOUT_SECONDS", 600),
+		CLITimeoutSeconds:         getenvInt("CLI_TIMEOUT_SECONDS", 86400),
 		OutputLimitChars:          getenvInt("OUTPUT_LIMIT_CHARS", 200000),
 		LLMResultLimitChars:       getenvInt("LLM_RESULT_LIMIT_CHARS", 8000),
 		ReplyOutputTailChars:      getenvInt("REPLY_OUTPUT_TAIL_CHARS", 2500),
@@ -463,9 +505,9 @@ func Load() *Config {
 		CodexMode:              codexMode,
 		CodexModeInvalid:       codexModeInvalid,
 		CodexAppServerAddr:     strings.TrimSpace(os.Getenv("AGENT_HUB_CODEX_APPSERVER_ADDR")),
-		CodexApproval:          strings.ToLower(getenv("AGENT_HUB_CODEX_APPROVAL", "whitelist")),
-		CodexSandbox:           strings.TrimSpace(getenv("AGENT_HUB_CODEX_SANDBOX", "workspace-write")),
-		CodexAskForApproval:    strings.TrimSpace(getenv("AGENT_HUB_CODEX_ASK_FOR_APPROVAL", "on-request")),
+		CodexApproval:          codexApproval,
+		CodexSandbox:           codexSandbox,
+		CodexAskForApproval:    codexAskForApproval,
 		CodexIdleTimeoutSecs:   getenvFloat("AGENT_HUB_CODEX_IDLE_TIMEOUT", 1800),
 		CodexMaxConcurrent:     getenvInt("AGENT_HUB_CODEX_MAX_CONCURRENT", 4),
 		CodexApprovalWhitelist: splitCSV(os.Getenv("AGENT_HUB_CODEX_APPROVAL_WHITELIST")),
@@ -612,6 +654,28 @@ func (c *Config) AgentInfo(name string) string {
 		return spec.Description
 	}
 	return ""
+}
+
+// DispatchAgentNames 可派发 CLI agent 的规范顺序，也是 run_* 工具注册顺序。
+// 这是 agent 白名单的唯一来源：self_evolve 的可选 agent 与 run_* 工具注册都从它派生，
+// 新增 agent 只需在此追加并补 AgentSpecs/toolDoc 即自动对两条路径同时生效。
+var DispatchAgentNames = []string{"codex", "claude", "codebuddy", "opcnode", "omp", "pi", "antigravity"}
+
+// ActiveRunAgents 返回当前实际有 run_* 工具注册的 agent 名（在 AgentSpecs 中且已启用）。
+// 顺序与 DispatchAgentNames 一致；settings.json 的 agents.<name>=false 会被 AgentEnabled 过滤掉。
+func (c *Config) ActiveRunAgents() []string {
+	specs := c.AgentSpecs()
+	out := make([]string, 0, len(DispatchAgentNames))
+	for _, name := range DispatchAgentNames {
+		if _, ok := specs[name]; !ok {
+			continue
+		}
+		if !c.AgentEnabled(name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 // IsACPAgent 是否为经 ACP（stdio JSON-RPC）接入的编码 agent。

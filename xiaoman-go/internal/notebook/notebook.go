@@ -442,18 +442,7 @@ func (s *Store) parse(key, path, content string, archived bool) (Topic, error) {
 	if err == nil {
 		modTime = st.ModTime()
 	}
-	t := Topic{Key: key, Title: key, Path: path, UpdatedAt: modTime.Format(timeLayout), Archived: archived}
-	for _, line := range strings.Split(content, "\n") {
-		if strings.HasPrefix(line, "# ") {
-			if title := strings.TrimSpace(strings.TrimPrefix(line, "#")); title != "" {
-				t.Title = title
-			}
-			break
-		}
-		if strings.TrimSpace(line) != "" {
-			break // 首个非空行不是标题行则保持缺省
-		}
-	}
+	t := Topic{Key: key, Title: readTopicTitle(content), Path: path, UpdatedAt: modTime.Format(timeLayout), Archived: archived}
 	if fm := yamlFrontmatterRe.FindStringSubmatch(content); fm != nil {
 		if sm := yamlStatusLineRe.FindStringSubmatch(fm[1]); sm != nil {
 			t.Status = NormalizeStatus(sm[1])
@@ -471,6 +460,27 @@ func (s *Store) parse(key, path, content string, archived bool) (Topic, error) {
 		}
 	}
 	return t, nil
+}
+
+// readTopicTitle ignores leading metadata and returns the first nonempty H1.
+func readTopicTitle(content string) string {
+	content = strings.TrimPrefix(strings.ReplaceAll(content, "\r\n", "\n"), "\ufeff")
+	for {
+		content = strings.TrimLeft(content, " \t\n")
+		header := yamlFrontmatterRe.FindStringIndex(content)
+		if header == nil {
+			break
+		}
+		content = content[header[1]:]
+	}
+	for _, line := range strings.Split(content, "\n") {
+		if text, ok := strings.CutPrefix(line, "# "); ok {
+			if title := strings.TrimSpace(text); title != "" {
+				return title
+			}
+		}
+	}
+	return "未命名主题"
 }
 
 // section 单条记录段。

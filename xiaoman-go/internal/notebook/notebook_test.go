@@ -164,3 +164,25 @@ func TestSetTitleGetDelete(t *testing.T) {
 		t.Fatal("empty summary should error")
 	}
 }
+
+func TestParseTopicTitle(t *testing.T) {
+	const key = "notebook-display-optimization"
+	const title = "记事本展示优化"
+	const header = "---\nstatus: done\n---\n"
+	for _, tc := range []struct {
+		name, content, want string
+	}{
+		{"frontmatter", header + "#  " + title + "  \n", title},
+		{"legacy", "# " + title + "\n<!-- status: done -->\n", title},
+		{"repeated blocks", header + header + "# " + title + "\n" + header + "# 重复标题\n", title},
+		{"no heading", header + "## 只有二级标题\n", "未命名主题"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			topic, err := store.parse(key, "", tc.content, false)
+			if err != nil || topic.Title != tc.want {
+				t.Fatalf("title = %q, err = %v; want %q", topic.Title, err, tc.want)
+			}
+		})
+	}
+}

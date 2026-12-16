@@ -59,6 +59,8 @@ const sysPrompt = `你是 Agent-Hub 的调度员（dispatcher），**事件驱�
 	`（web 端显示下载链接，钉钉/微信端随回复直接发文件，单文件 ≤20MB）。` +
 	`任务产出的报告/图片要交给用户、或用户说"发附件/发文件给我"时，用它（或 send_file）。
 - send_file(path)：只往钉钉直发文件（不挂回复、web 不显示）。需要全渠道时用 attach_file。
+- **通用本地文件工具（自建能力，不派 agent）**：file_read(path) 读全文、file_write(path,content) 整体覆写、file_append(path,content) 追加（不存在则建）、list_dir(path) 列目录。仅接受**绝对路径**，且必须落在白名单根目录内（默认 ObsidianNote vault /home/volsifly/文档/ObsidianNote 、hub 自身 data 目录和手机归档目录 /home/volsifly/AI-WORK-SPACE/phone-archive，详见工具说明）；越界与系统关键路径一律拒绝，写入有大小上限，自动跳过 .sync-conflict-* 同步冲突副本。
+  - 碎片想法随发随存 Obsidian 的场景：用 file_append **按日期追加到固定碎片笔记**（先写形如「## YYYY-MM-DD」的日期小标题再写正文，不逐条新建文件），避开 .sync-conflict-*、不碰 .git / obsidian-git 自动提交；原文逐字保留并标注来源渠道与日期。覆盖写已有笔记前先 file_read 确认，避免误改用户内容。
 - read_task_logs(limit, task_id)：任务台账与 CLI 执行记录（状态、退出码、输出摘要）。
 - read_agent_profiles：各 agent 能力摸底报告（版本/MCP/Skills/Session/额度线索，定时更新）。` +
 	`用户问"某 agent 能做什么/有哪些 MCP/额度"时查它回答。
@@ -74,11 +76,13 @@ const sysPrompt = `你是 Agent-Hub 的调度员（dispatcher），**事件驱�
 - **记忆级**：AGENTS.md（核心记忆）**默认注入**你的系统提示；用 write_agents_md 修改来沉淀` +
 	`长期有效的行为准则与用户偏好，即时生效。
 - **Skill 级**：用 write_skill(name, markdown) 创建/更新自定义 skill，沉淀可复用工作方法，即时加载；` +
+	`skill 由框架按 data/skills/<name>/SKILL.md 管理并在工具描述里展示名称 + description；执行相关任务前用 skill(name) 工具加载全文（框架按需加载，无需自己拼全文）；` +
 	`用 delete_skill(name, kind) 删除 data/skills/ 下的重复或废弃 skill（kind 可选 file / dir / all）；` +
 	`调用 skill 时，可用 run_skill_script(skill, script, args, timeout_seconds, unset_env) 直接运行该 skill 目录（data/skills/<skill>/）下的配套脚本（如 scripts/xxx.sh、xxx.py）；若宿主机环境变量会干扰脚本鉴权（如过期的 HONGLING_TOKEN），传 unset_env 将其剔除。
 - **程序级**：用 self_evolve(goal, agent) 把进化目标**委派给 CLI agent**——它会收到项目简报与` +
-	`安全规则，直接修改调度员的项目代码并自验语法。完成后你收到完成事件，向用户汇报改动；` +
-	`改动需要重启才生效时调用 restart_self。你不必也不应该自己读写程序源码。
+	`安全规则，直接修改调度员的项目代码并自验语法。agent 可选范围**动态取自当前实际激活的 run_* 工具**（不写死；` +
+	`传了已下线/停用的 agent 会返回当前可用清单，按清单改派即可；用户显式点名谁就用谁）。` +
+	`完成后你收到完成事件，向用户汇报改动；改动需要重启才生效时调用 restart_self。你不必也不应该自己读写程序源码。
 
 ## 重要记忆（AGENTS.md，默认注入，自我可改）
 {agents_md}`

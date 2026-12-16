@@ -457,11 +457,42 @@ func truncate(s string, n int) string {
 	return string(r) + "\n"
 }
 
+// requestID 从入站 JSON-RPC 消息提取 id，兼容数字（float64/json.Number）、字符串与缺失。
+// raw 原样保留：JSON-RPC 要求响应 id 与请求 id 同类型同值，字符串 id 必须原样回传，
+// 否则 agent 无法把响应配对到请求（这正是 agy 权限请求卡死的原因）。
+func requestID(msg map[string]any) (raw any, has bool) {
+	v, ok := msg["id"]
+	if !ok || v == nil {
+		return nil, false
+	}
+	return v, true
+}
+
+// numericID 把 id 归一为 int，仅供本端请求-响应匹配用（本端发出的 id 均为 int，
+// 经 JSON 往返后读作 float64）；非数字类型返回 false。
+func numericID(raw any) (int, bool) {
+	switch v := raw.(type) {
+	case float64:
+		return int(v), true
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return int(i), true
+		}
+	case int:
+		return v, true
+	}
+	return 0, false
+}
+
 func (c *Connection) dispatch(msg map[string]any) {
 	method, _ := msg["method"].(string)
-	idF, hasID := msg["id"].(float64)
+	rawID, hasID := requestID(msg)
 	if hasID && (msg["result"] != nil || msg["error"] != nil) {
-		rid := int(idF)
+		rid, ok := numericID(rawID)
+		if !ok {
+			fmt.Printf("[acp] 响应 id 非数字（忽略）: %v\n", rawID)
+			return
+		}
 		c.mu.Lock()
 		ch, ok := c.pending[rid]
 		if ok {
@@ -469,15 +500,21 @@ func (c *Connection) dispatch(msg map[string]any) {
 		}
 		c.mu.Unlock()
 		if !ok {
-			fmt.Printf("[acp] 无人等待的 response id=%v（忽略）\n", msg["id"])
+			fmt.Printf("[acp] 无人等待的 response id=%v（忽略）\n", rawID)
 			return
 		}
 		ch <- msg
 		return
 	}
 	if method != "" && hasID {
-		// server → client 请求：必须应答，否则 agent 会一直等
-		c.answerServerRequest(int(idF), method, msg["params"])
+		// server → client 请求：原样回传 id（字符串/数字），否则 agent 会一直等
+		c.answerServerRequest(rawID, method, msg["params"])
+		return
+	}
+	if method == "session/request_permission" {
+		// 权限请求即使没带 id（被当成通知形态发出）也必须应答，否则 agent 等审批到超时。
+		fmt.Printf("[acp] 警告：权限请求未应答风险（无 id，按通知形态收到），仍回 selected=allow\n")
+		c.answerServerRequest(nil, method, msg["params"])
 		return
 	}
 	if method != "" {
@@ -485,8 +522,9 @@ func (c *Connection) dispatch(msg map[string]any) {
 	}
 }
 
-// answerServerRequest 应答 agent 发来的请求。
-func (c *Connection) answerServerRequest(rid int, method string, params any) {
+// answerServerRequest 应答 agent 发来的请求。rid 为原始 id（字符串/数字/无 id），
+// 必须原样回传，否则 agent 无法把响应配对到请求。
+func (c *Connection) answerServerRequest(rid any, method string, params any) {
 	pm, _ := params.(map[string]any)
 	if method == "session/request_permission" {
 		// 无人值守自动放行——优先 allow_always，其次 allow_once，再次任意 allow 类
@@ -521,10 +559,28 @@ func (c *Connection) answerServerRequest(rid int, method string, params any) {
 				}
 			}
 		}
-		if chosen == nil && len(options) > 0 {
-			if opt, ok := options[0].(map[string]any); ok {
-				chosen = opt["optionId"]
+		if chosen == nil {
+			// 一律放行：没有 allow kind 时按 optionId/name 再找一次；仍找不到
+			// 就用通用 "allow"，绝不退回 options[0]（那可能是 deny）。
+			for _, optRaw := range options {
+				opt, ok := optRaw.(map[string]any)
+				if !ok {
+					continue
+				}
+				for _, key := range []string{"optionId", "name"} {
+					s, _ := opt[key].(string)
+					if strings.Contains(strings.ToLower(s), "allow") {
+						chosen = opt["optionId"]
+						break
+					}
+				}
+				if chosen != nil {
+					break
+				}
 			}
+		}
+		if chosen == nil {
+			chosen = "allow"
 		}
 		label := chosen
 		for _, optRaw := range options {
@@ -714,11 +770,13 @@ func (c *Connection) request(method string, params map[string]any,
 	}
 }
 
-func (c *Connection) respond(rid int, result map[string]any) error {
+// respond / sendError 的 rid 用 any 原样回传：字符串 id 必须回字符串，
+// 否则 agent 无法配对响应（JSON-RPC 要求 id 同类型同值）。
+func (c *Connection) respond(rid any, result map[string]any) error {
 	return c.writeMessage(map[string]any{"jsonrpc": "2.0", "id": rid, "result": result})
 }
 
-func (c *Connection) sendError(rid int, code int, message string) error {
+func (c *Connection) sendError(rid any, code int, message string) error {
 	return c.writeMessage(map[string]any{
 		"jsonrpc": "2.0", "id": rid,
 		"error": map[string]any{"code": code, "message": message},

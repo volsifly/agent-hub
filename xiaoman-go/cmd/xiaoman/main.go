@@ -7,6 +7,7 @@
 //	xiaoman restart-check --session …  重启后自检守护进程
 //	xiaoman acp --cwd … [--agent omp|antigravity] [--resume …]   ACP 适配器（opcnode / omp / antigravity 的 argv 模板）
 //	xiaoman mock-agent [--session-id …|--resume …]   本地 mock agent（MOCK_AGENT=1 联调用）
+//	xiaoman tools-list    打印调度员当前注册的工具名清单（部署验收用）
 package main
 
 import (
@@ -58,9 +59,26 @@ func main() {
 			os.Exit(acpMain(args[1:]))
 		case "mock-agent":
 			os.Exit(mockAgentMain(args[1:]))
+		case "tools-list":
+			os.Exit(toolsListMain())
 		}
 	}
 	runServer()
+}
+
+// toolsListMain 打印调度员本轮实际注册给 LLM 的工具名清单（部署验收用）。
+// 重建 bin/xiaoman 后运行它，确认输出含 file_read/write/append/list_dir。
+func toolsListMain() int {
+	names, err := dispatcher.RegisteredToolNames()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取工具清单失败:", err)
+		return 1
+	}
+	fmt.Println("dispatcher registered tools:")
+	for _, name := range names {
+		fmt.Println(" -", name)
+	}
+	return 0
 }
 
 // runServer 服务主体（对应 server.py lifespan）。

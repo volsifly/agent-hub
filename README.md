@@ -219,7 +219,7 @@ HTTP 接口：
 | `AGENT_HUB_WORKSPACE` | CLI 工作区根目录，默认 `agent_workspace` |
 | `AGENT_HUB_MAX_UPLOAD_MB` | 上传大小上限，默认 20MB |
 | `MOCK_AGENT` | `1` 启用 mock agent |
-| `CLI_TIMEOUT_SECONDS` | CLI 执行超时，默认 600 秒 |
+| `CLI_TIMEOUT_SECONDS` | CLI 执行超时，默认 86400 秒（24h，可被 data/settings.json 覆盖；设 0 在 settings.json 会被校验拒绝） |
 | `TASK_WORKERS` / `TASK_MAX_ATTEMPTS` / `TASK_RETRY_BACKOFF_SECONDS` | 任务 worker 数、最大尝试次数、重试退避 |
 | `ACP_DEFAULT_AGENT` | 默认 ACP agent：`omp`（默认）或 `opencode` |
 | `AGENT_HUB_OPENCODE_MODEL` / `AGENT_HUB_OMP_MODEL` / `AGENT_HUB_PI_MODEL` / `AGENT_HUB_ANTIGRAVITY_MODEL` | 各 agent 默认模型覆盖 |

@@ -69,7 +69,7 @@
     transform: scale(1.04);
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
-  .avatar-btn img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .avatar-btn img { width: 100%; height: 100%; object-fit: cover; display: block; transform: scale(1.22); }
   .brand-title { font-size: 16px; font-weight: 700; letter-spacing: .3px; }
   .brand-sub { font-size: 12px; color: var(--muted); }
 
@@ -127,15 +127,35 @@
     color: var(--text);
   }
 
-  /* 主体双栏：左记事本主区 + 右提醒待办侧栏 */
+  /* 主体紧凑居中布局：目录与待办紧靠中间记事本，去掉中间多余白边 */
   #workspace {
     flex: 1;
     min-height: 0;
+    width: 100%;
+    max-width: 1400px;
+    margin: 0 auto;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 340px;
-    gap: 16px;
-    padding: 16px 20px 156px;
+    grid-template-columns: minmax(0, 1fr) 320px;
+    gap: 14px;
+    padding: 14px 18px 10px;
     overflow: hidden;
+  }
+  #workspace.todo-collapsed {
+    grid-template-columns: minmax(0, 1fr) 48px;
+  }
+  #workspace.todo-collapsed #todo-pane .pane-body,
+  #workspace.todo-collapsed #todo-pane .todo-head-extra {
+    display: none;
+  }
+  #workspace.todo-collapsed #todo-pane .pane-head {
+    flex-direction: column;
+    padding: 12px 6px;
+    border-bottom: 0;
+  }
+  #workspace.todo-collapsed #todo-pane .pane-title {
+    writing-mode: vertical-rl;
+    letter-spacing: 3px;
+    font-size: 13px;
   }
   .pane {
     display: flex;
@@ -183,22 +203,22 @@
     padding: 14px 16px;
   }
 
-  /* 记事本双栏：左目录 + 右完整内容纵向流 */
+  /* 记事本双栏：左目录 + 右居中舒适阅读流 */
   .nb-split {
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: 200px minmax(0, 1fr);
+    grid-template-columns: 230px minmax(0, 1fr);
     overflow: hidden;
   }
   .nb-toc {
     border-right: 1px solid var(--border);
     background: #FAF8FF;
     overflow-y: auto;
-    padding: 10px 8px;
+    padding: 12px 10px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
   }
   .toc-item {
     width: 100%;
@@ -206,25 +226,61 @@
     border: 0;
     background: transparent;
     border-radius: 8px;
-    padding: 8px 10px;
+    padding: 9px 10px;
     cursor: pointer;
     color: var(--text);
     font-size: 13px;
-    line-height: 1.35;
+    line-height: 1.4;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
+  }
+  .toc-title-text {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
   .toc-item:hover { background: var(--accent-soft); color: var(--accent2); }
   .toc-item.active { background: var(--accent-soft); color: var(--accent2); font-weight: 600; }
   .toc-time { font-size: 10px; color: var(--muted); }
 
-  /* 记事本纵向滚动流（内容完整展示，不内部滚动） */
+  /* 记事本纵向滚动流：紧贴目录，不再留左右大白边 */
   .nb-grid {
     display: flex;
     flex-direction: column;
     gap: 14px;
   }
+  .nb-body-wrap {
+    position: relative;
+  }
+  .nb-body-wrap.collapsed {
+    max-height: 210px;
+    overflow: hidden;
+  }
+  .nb-body-wrap.collapsed::after {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 44px;
+    background: linear-gradient(transparent, #FCFBFF);
+    pointer-events: none;
+  }
+  .nb-card.fresh .nb-body-wrap.collapsed::after {
+    background: linear-gradient(transparent, #F6F2FF);
+  }
+  .nb-expand-btn {
+    margin-top: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--accent2);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 0;
+    cursor: pointer;
+    align-self: flex-start;
+  }
+  .nb-expand-btn:hover { text-decoration: underline; }
   .nb-card {
     background: #FCFBFF;
     border: 1px solid var(--border);
@@ -260,18 +316,29 @@
     line-height: 1.65;
     word-break: break-word;
   }
-  .md-body h1, .md-body h2, .md-body h3 { margin: 10px 0 6px; color: var(--text); line-height: 1.35; }
-  .md-body h1 { font-size: 17px; }
-  .md-body h2 { font-size: 15px; }
-  .md-body h3 { font-size: 14px; }
-  .md-body p { margin: 4px 0; }
-  .md-body ul, .md-body ol { margin: 4px 0 6px 18px; padding: 0; }
-  .md-body li { margin: 2px 0; }
+  .md-body {
+    font-size: 13.5px;
+    line-height: 1.75;
+    color: #332F42;
+  }
+  .md-body h1, .md-body h2, .md-body h3 {
+    margin: 14px 0 6px;
+    color: #1E1B26;
+    line-height: 1.4;
+    font-weight: 700;
+  }
+  .md-body h1 { font-size: 16px; }
+  .md-body h2 { font-size: 14.5px; color: #4A359C; }
+  .md-body h3 { font-size: 13.5px; }
+  .md-body p { margin: 6px 0; }
+  .md-body ul, .md-body ol { margin: 6px 0 8px 20px; padding: 0; }
+  .md-body li { margin: 4px 0; }
+  .md-body strong { color: #1E1B26; font-weight: 650; }
   .md-body blockquote {
-    margin: 6px 0; padding: 4px 10px;
+    margin: 8px 0; padding: 6px 12px;
     border-left: 3px solid var(--accent);
-    background: var(--accent-soft);
-    border-radius: 0 6px 6px 0;
+    background: #F6F3FF;
+    border-radius: 0 8px 8px 0;
     color: #4A4260;
   }
   .md-body code {
@@ -339,13 +406,13 @@
   .mini-btn.primary { border-color: var(--accent); color: var(--accent2); background: var(--accent-soft); }
   .mini-btn:hover { opacity: .85; }
 
-  /* 底部区：最新一条消息条 + 输入框 */
+  /* 标准底栏（不悬浮遮挡正文） */
   #bottom-dock {
-    position: fixed;
-    left: 50%;
-    transform: translateX(-50%);
-    bottom: 14px;
-    width: min(920px, 94vw);
+    flex-shrink: 0;
+    width: 100%;
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 6px 18px 12px;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -506,6 +573,7 @@
     .pane { min-height: 320px; }
   }
 </style>
+<link rel="stylesheet" href="/notebook-topic.css?v=20261216-work">
 </head>
 <body>
 
@@ -551,11 +619,14 @@
     </div>
   </section>
 
-  <!-- 右侧边栏：提醒待办列表 -->
-  <aside class="pane">
+  <!-- 右侧边栏：可折叠提醒待办列表 -->
+  <aside class="pane" id="todo-pane">
     <div class="pane-head">
       <div class="pane-title">🔔 提醒与待办 <span class="count-badge" id="todo-count">0</span></div>
-      <button class="mini-btn" onclick="loadTodos()">刷新</button>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button class="mini-btn todo-head-extra" onclick="loadTodos()">刷新</button>
+        <button class="mini-btn" id="todo-toggle-btn" onclick="toggleTodoPane()" title="收起/展开">⟩</button>
+      </div>
     </div>
     <div class="pane-body">
       <div class="todo-list" id="todo-list">
@@ -609,6 +680,7 @@
   </div>
 </div>
 
+<script src="/notebook-topic-work-v2.js"></script>
 <script>
 const CH_LABEL = {
   web: "网页", app: "APP", android_phone: "手机同步",
@@ -721,7 +793,32 @@ function renderStatusBadge(status) {
   return "";
 }
 
-// 1. 加载小满记事本（按最新更新倒序，纵向展示完整内容）
+function toggleTodoPane() {
+  const ws = document.getElementById("workspace");
+  const collapsed = ws.classList.toggle("todo-collapsed");
+  document.getElementById("todo-toggle-btn").textContent = collapsed ? "⟨" : "⟩";
+}
+
+function renderNotebookCardBody(md) {
+  let clean = String(md || "").replace(/\r\n/g, "\n");
+  // 只剥离 YAML Frontmatter / status 元数据与重复顶行一级标题，直接完整展示全文
+  clean = clean.replace(/^---\n[\s\S]*?\n---\n?/, "");
+  clean = clean.replace(/^<!--\s*status:.*?-->\s*\n?/gm, "");
+  clean = clean.replace(/^status:\s*(?:in_progress|done|error)\s*\n?/gmi, "");
+  clean = clean.replace(/^(?:\s*#\s+[^\n]+\n?)+/, "").trim();
+  if (!clean) return "<p>(暂无内容)</p>";
+  return `<div class="nb-body-wrap">${renderMarkdown(clean)}</div>`;
+}
+
+function toggleNbExpand(idx) {
+  const wrap = document.getElementById(`nb-wrap-${idx}`);
+  const btn = document.getElementById(`nb-exp-${idx}`);
+  if (!wrap || !btn) return;
+  const collapsed = wrap.classList.toggle("collapsed");
+  btn.textContent = collapsed ? "展开全文 ▾" : "收起 ▴";
+}
+
+// 1. 加载小满记事本（按最新更新倒序，结论前置 + 历史折叠）
 async function loadNotebook() {
   const kw = document.getElementById("nb-search").value.trim();
   const url = `/api/notebook/topics?keyword=${encodeURIComponent(kw)}&archived=${archivedMode}&limit=100`;
@@ -739,14 +836,14 @@ async function loadNotebook() {
     }
     toc.innerHTML = topics.map((t, idx) => `
       <button class="toc-item ${idx === 0 ? "active" : ""}" id="toc-${idx}" onclick="jumpToTopic(${idx})">
-        <span style="display:flex;align-items:center;gap:6px;">${renderStatusBadge(t.status)}<span>${escapeHtml(t.title || t.topic_key)}</span></span>
+        <span style="display:flex;align-items:flex-start;gap:6px;">${renderStatusBadge(t.status)}<span class="toc-title-text">${escapeHtml(t.title)}</span></span>
         <span class="toc-time">${escapeHtml((t.updated_at || "").slice(5, 16))}</span>
       </button>
     `).join("");
-    // 并发拉取前 20 条主题的完整 Markdown 正文以便直接纵向阅读
+    // 并发拉取前 20 条主题及其余进行中主题的完整 Markdown 正文以便直接纵向阅读
     const details = await Promise.all(
       topics.map((t, idx) =>
-        idx < 20
+        idx < 20 || t.status === "in_progress"
           ? fetch(`/api/notebook/topic?key=${encodeURIComponent(t.topic_key)}`)
               .then(r => r.json()).then(d => d.markdown || t.latest || "").catch(() => t.latest || "")
           : Promise.resolve(t.latest || "")
@@ -755,10 +852,10 @@ async function loadNotebook() {
     grid.innerHTML = topics.map((t, idx) => `
       <div class="nb-card ${idx === 0 && !archivedMode ? "fresh" : ""}" id="nb-card-${idx}" onclick="openNbModal('${escapeHtml(t.topic_key)}')">
         <div class="nb-card-head">
-          <div class="nb-title">${renderStatusBadge(t.status)}<span>${escapeHtml(t.title || t.topic_key)}</span></div>
+          <div class="nb-title">${renderStatusBadge(t.status)}<span>${escapeHtml(t.title)}</span></div>
           <div class="nb-time">更新于 ${escapeHtml((t.updated_at || "").slice(5, 16))}</div>
         </div>
-        <div class="nb-latest md-body">${renderMarkdown(details[idx] || "暂无内容")}</div>
+        <div class="nb-latest md-body">${typeof renderNotebookWork === "function" ? renderNotebookWork(t.status, details[idx], escapeHtml) : ""}${renderNotebookCardBody(details[idx] || "暂无内容", idx)}</div>
         <div class="nb-meta">
           <span>#${escapeHtml(t.topic_key)}</span>
           <span>点击查看/归档 →</span>
@@ -792,10 +889,12 @@ async function openNbModal(key) {
   const data = await resp.json();
   if (!data.ok) return;
   currentModalTopic = data.topic;
-  document.getElementById("modal-title").textContent = data.topic.title || data.topic.topic_key;
+  document.getElementById("modal-title").innerHTML = notebookStatusDot(data.topic.status) + escapeHtml(data.topic.title);
   const mb = document.getElementById("modal-body");
   mb.classList.add("md-body");
-  mb.innerHTML = renderMarkdown(data.markdown || "(暂无内容)");
+  mb.innerHTML = renderNotebookConclusion(data.topic.latest, escapeHtml)
+    + (typeof renderNotebookWork === "function" ? renderNotebookWork(data.topic.status, data.markdown || "", escapeHtml) : "")
+    + renderMarkdown(orderNotebookEntries(data.markdown || "(暂无内容)"));
   const btn = document.getElementById("modal-archive-btn");
   btn.textContent = data.topic.archived ? "恢复事项" : "归档事项";
   btn.onclick = async () => {
@@ -814,7 +913,7 @@ function closeNbModal() { document.getElementById("nb-modal").classList.remove("
 function askAboutCurrentTopic() {
   if (!currentModalTopic) return;
   const input = document.getElementById("input");
-  input.value = `关于「${currentModalTopic.title || currentModalTopic.topic_key}」，`;
+  input.value = `关于「${currentModalTopic.title}」，`;
   input.focus();
   updateSendState();
   closeNbModal();

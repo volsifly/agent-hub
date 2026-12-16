@@ -252,3 +252,19 @@ func TestWorkspaceDirAbsolute(t *testing.T) {
 		t.Fatalf("绝对 AGENT_HUB_WORKSPACE 应原样保留，实际 %q", cfg.WorkspaceDir)
 	}
 }
+
+// TestCLITimeoutDefaultIs24Hours 回归校验：CLI 默认超时已从 600s 放宽为 86400s（24h），
+// 避免长任务在 10 分钟处被硬超时终止；环境变量覆盖仍正常生效。
+func TestCLITimeoutDefaultIs24Hours(t *testing.T) {
+	t.Setenv("AGENT_HUB_ENV_FILE", t.TempDir()+"/missing.env")
+	t.Setenv("CLI_TIMEOUT_SECONDS", "")
+	cfg := Load()
+	if cfg.CLITimeoutSeconds != 86400 {
+		t.Fatalf("默认 CLITimeoutSeconds=%d，期望 86400（不得回退 600）", cfg.CLITimeoutSeconds)
+	}
+	t.Setenv("CLI_TIMEOUT_SECONDS", "3600")
+	cfg = Load()
+	if cfg.CLITimeoutSeconds != 3600 {
+		t.Fatalf("CLI_TIMEOUT_SECONDS 覆盖失败：实得 %d，期望 3600", cfg.CLITimeoutSeconds)
+	}
+}

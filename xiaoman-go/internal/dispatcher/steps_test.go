@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
+	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/compose"
 
 	"xiaoman/internal/config"
@@ -58,8 +59,10 @@ func TestDispatcherStepLimit(t *testing.T) {
 			d.model = model
 			reply, err := d.Handle(t.Context(), HandleRequest{SessionID: "test", UserText: "执行长链路"})
 			if tc.wantErr {
-				if !errors.Is(err, compose.ErrExceedMaxSteps) {
-					t.Fatalf("应达到图步数上限，调用 %d 次，得到 %v", calls, err)
+				// 迁移到 adk.ChatModelAgent 后，迭代上限由 adk 抛出 ErrExceedMaxIterations；
+				// 保留对旧 compose.ErrExceedMaxSteps 的兼容判断以防回退测试。
+				if !errors.Is(err, adk.ErrExceedMaxIterations) && !errors.Is(err, compose.ErrExceedMaxSteps) {
+					t.Fatalf("应达到步数/迭代上限，调用 %d 次，得到 %v", calls, err)
 				}
 			} else if err != nil || reply.Text != "完成" || calls != tc.rounds+1 {
 				t.Fatalf("长链路应完整执行，调用 %d 次，回复 %q，错误 %v", calls, reply.Text, err)

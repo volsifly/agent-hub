@@ -35,13 +35,15 @@ type LaunchConfig struct {
 //   - opencode / opcnode：默认项，Command 留空以兼容 OPENCODE_BIN；不强制默认模型
 //     （沿用 OpenCode 自身默认，保持现有行为）。
 //   - omp：命令 omp，参数 acp，默认模型 deepseek/deepseek-flash（不占 GLM 套餐）。
-//   - antigravity：命令 agy（Google Antigravity CLI），参数 acp；不强制默认模型
+//   - antigravity：命令 agy（Google Antigravity CLI），参数 acp + --dangerously-skip-permissions
+//     （`agy acp --help` 确认该 flag 作用为 "Auto-approve all tool permission requests"，
+//     从启动侧跳过权限审批，避免权限请求无人应答导致任务卡死）；不强制默认模型
 //     （沿用 agy 自身 settings.json 的默认模型，当前本机为 Gemini 4 Neon (Low)；
 //     2026-11-25 实测 `agy acp` 为 ACP v1 stdio 服务，支持 session/load 续接）。
 var builtinLaunches = map[string]LaunchConfig{
 	"opencode":    {Args: []string{"acp"}},
 	"omp":         {Command: "omp", Args: []string{"acp"}, Model: OmpDefaultModel},
-	"antigravity": {Command: "agy", Args: []string{"acp"}},
+	"antigravity": {Command: "agy", Args: []string{"acp", "--dangerously-skip-permissions"}},
 }
 
 // BuiltinLaunch 返回命名启动配置；name 为空或未知时回退到 opencode（默认项），

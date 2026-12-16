@@ -579,3 +579,22 @@ func TestCriticalNotificationNotDroppedWhenQueueFull(t *testing.T) {
 		t.Fatal("关键通知路由协程未完成（背压未解除）")
 	}
 }
+
+// TestEffectiveTimeoutUsesConfigOr24hFallback 回归校验：turn 超时优先取 job.Timeout，
+// 未传时读 cfg.CLITimeoutSeconds，异常/<=0 时以 24h 兜底，绝不回退旧 600s。
+func TestEffectiveTimeoutUsesConfigOr24hFallback(t *testing.T) {
+	cfg := newTestConfig(t, "")
+	cfg.CLITimeoutSeconds = 7200
+	mgr := NewManager(cfg)
+
+	if got := mgr.effectiveTimeout(45 * time.Second); got != 45*time.Second {
+		t.Fatalf("显式 job.Timeout 应优先，实得 %v", got)
+	}
+	if got := mgr.effectiveTimeout(0); got != 7200*time.Second {
+		t.Fatalf("job.Timeout<=0 应回读 cfg.CLITimeoutSeconds=7200s，实得 %v", got)
+	}
+	cfg.CLITimeoutSeconds = 0
+	if got := mgr.effectiveTimeout(0); got != 24*time.Hour {
+		t.Fatalf("配置 <=0 应兜底 24h（不得回退 600s），实得 %v", got)
+	}
+}

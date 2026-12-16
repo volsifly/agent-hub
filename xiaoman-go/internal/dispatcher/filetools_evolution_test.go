@@ -37,6 +37,19 @@ func TestSelfEvolveAgentsDynamic(t *testing.T) {
 	}
 }
 
+// TestFileToolsRegisteredInToolList 验证四个文件工具确实进入 buildTools 产物（即 dispatcher
+// 每轮发给 LLM 的工具清单）。此前一次 self_evolve 只验证了 handler，没验证注册，
+// 导致"build/vet/test 全过但工具清单里根本没有这四个工具"的假成功。此用例堵住该缺口。
+func TestFileToolsRegisteredInToolList(t *testing.T) {
+	d := newOmpTestDispatcher(t, &config.Config{})
+	_, names := d.buildTools(HandleRequest{SessionID: "test"})
+	for _, name := range []string{"file_read", "file_write", "file_append", "list_dir"} {
+		if !slices.Contains(names, name) {
+			t.Fatalf("工具 %q 未出现在 dispatcher 工具清单：%v", name, names)
+		}
+	}
+}
+
 // TestFileToolsWhitelistAndGuards 验证文件工具的绝对路径、白名单、系统关键路径、
 // .sync-conflict-* 与写入大小限制。
 func TestFileToolsWhitelistAndGuards(t *testing.T) {

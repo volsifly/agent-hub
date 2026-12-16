@@ -82,13 +82,19 @@ func TestNotebookAPIFullFlow(t *testing.T) {
 		t.Fatalf("legacy-field entry should be accepted: code=%d resp=%v", code, resp)
 	}
 
-	// 3. 落盘断言：md 文件结构 = 首行 # 标题 + 每条 ## 时间戳 + 正文
+	// 3. 落盘断言：可选 YAML frontmatter 后是 # 标题、## 时间戳和正文。
 	mdBytes, err := os.ReadFile(firstPath)
 	if err != nil {
 		t.Fatalf("md file should exist: %v", err)
 	}
 	md := string(mdBytes)
-	if !strings.HasPrefix(md, "# agent-hub UI 改版\n") {
+	body := md
+	if header, ok := strings.CutPrefix(md, "---\n"); ok {
+		if _, rest, closed := strings.Cut(header, "\n---\n"); closed {
+			body = rest
+		}
+	}
+	if !strings.HasPrefix(body, "# agent-hub UI 改版\n") {
 		t.Fatalf("md should start with title line, got:\n%s", md)
 	}
 	if strings.Count(md, "## ") != 2 {
@@ -108,8 +114,11 @@ func TestNotebookAPIFullFlow(t *testing.T) {
 		t.Fatalf("expected 1 topic in list, got %d", len(list))
 	}
 	view := list[0].(map[string]any)
-	if view["entry_count"] != nil || view["status"] != nil || view["last_entry"] != nil {
-		t.Fatalf("v2 view should not expose structured fields: %v", view)
+	if view["entry_count"] != nil || view["last_entry"] != nil {
+		t.Fatalf("v2 view should not expose legacy entry fields: %v", view)
+	}
+	if view["status"] != "done" {
+		t.Fatalf("expected topic status done, got: %v", view["status"])
 	}
 	if !strings.Contains(view["latest"].(string), "验收通过") {
 		t.Fatalf("latest should be newest summary line: %v", view["latest"])

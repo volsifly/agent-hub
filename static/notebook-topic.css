@@ -1,0 +1,29 @@
+.nb-conclusion {
+  white-space: normal;
+  background: #F6F3FF;
+  border: 1px solid #E9E2FF;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #2B2638;
+  overflow-wrap: anywhere;
+}
+.nb-conclusion > strong {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 700;
+  color: #5B3FD0;
+  margin-bottom: 4px;
+}
+.nb-conclusion > div {
+  margin: 0;
+}
+.nb-conclusion.nb-work {
+  background: #FFFBEB;
+  border-color: #FDE68A;
+}
+.nb-conclusion.nb-work > strong {
+  color: #B45309;
+}

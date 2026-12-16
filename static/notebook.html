@@ -115,6 +115,7 @@ main { flex:1; min-height:0; display:flex; gap:16px; padding:16px 24px; }
   header { padding:0 16px; }
 }
 </style>
+<link rel="stylesheet" href="/notebook-topic.css?v=20261216-work">
 </head>
 <body>
 <header>
@@ -140,11 +141,14 @@ main { flex:1; min-height:0; display:flex; gap:16px; padding:16px 24px; }
     <div class="panel-body" id="detail"><div class="empty"><div class="big">尚未选择主题</div>从左侧选择一个主题，查看 markdown 内容</div></div>
   </section>
 </main>
+<script src="/notebook-topic-work-v2.js"></script>
 <script>
 const $ = s => document.querySelector(s);
 let topics = [];
 let currentKey = null;
 let currentMd = "";
+let currentLatest = "";
+let currentStatus = "";
 let curView = "render"; // render | source
 let curQ = "";
 let qTimer = null;
@@ -264,7 +268,7 @@ function renderTopics() {
   }
   box.innerHTML = topics.map(t => `
     <div class="topic${t.topic_key === currentKey ? " active" : ""}" data-key="${esc(t.topic_key)}">
-      <div class="t-title" title="${esc(t.title)}">${esc(t.title)}</div>
+      <div class="t-title" title="${esc(t.title)}">${notebookStatusDot(t.status)}${esc(t.title)}</div>
       <div class="t-key">${esc(t.topic_key)}</div>
       <div class="t-meta">更新 ${esc(t.updated_at)}${t.archived ? '<span class="t-archived-tag">已归档</span>' : ""}</div>
       ${t.latest ? `<div class="t-last" title="${esc(t.latest)}">最新：${esc(t.latest)}</div>` : ""}
@@ -290,8 +294,10 @@ async function selectTopic(key) {
     const data = await r.json();
     currentMd = data.markdown || "";
     const t = data.topic || {};
+    currentLatest = t.latest || "";
+    currentStatus = t.status;
     $("#detail-head").innerHTML =
-      `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.title || key)}${t.archived ? '<span class="t-archived-tag">已归档</span>' : ""}</span>
+      `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${notebookStatusDot(t.status)}${esc(t.title)}${t.archived ? '<span class="t-archived-tag">已归档</span>' : ""}</span>
        <span class="view-seg" id="view-seg">
          <button data-v="render" class="${curView === "render" ? "active" : ""}">渲染</button>
          <button data-v="source" class="${curView === "source" ? "active" : ""}">源码</button>
@@ -319,7 +325,9 @@ function renderDetailBody() {
   if (curView === "source") {
     box.innerHTML = `<pre class="src">${esc(currentMd)}</pre>`;
   } else {
-    box.innerHTML = `<div class="md">${mdToHtml(currentMd)}</div>`;
+    box.innerHTML = renderNotebookConclusion(currentLatest, esc)
+      + (typeof renderNotebookWork === "function" ? renderNotebookWork(currentStatus, currentMd, esc) : "")
+      + `<div class="md">${mdToHtml(orderNotebookEntries(currentMd))}</div>`;
   }
 }
 

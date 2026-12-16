@@ -2,6 +2,7 @@ package acp
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -161,5 +162,56 @@ func TestAbsPathSingleResolution(t *testing.T) {
 	}
 	if got != filepath.Join(home, "agent_workspace") {
 		t.Fatalf("~/ 展开=%q，期望 %q", got, filepath.Join(home, "agent_workspace"))
+	}
+}
+
+// testWriteCloser 用内存缓冲承接 writeMessage 的输出，避免 io.Pipe 同步写阻塞。
+type testWriteCloser struct{ *bytes.Buffer }
+
+func (testWriteCloser) Close() error { return nil }
+
+// TestPermissionRequestIDCompatibility 验证权限请求 id 为字符串/数字/缺失时都能回
+// selected=allow，且字符串 id 原样回传（JSON-RPC 要求响应 id 与请求 id 同类型同值）。
+func TestPermissionRequestIDCompatibility(t *testing.T) {
+	params := map[string]any{
+		"options": []any{
+			map[string]any{"kind": "allow_once", "name": "Allow", "optionId": "allow"},
+			map[string]any{"kind": "reject_once", "name": "Deny", "optionId": "deny"},
+		},
+	}
+	cases := []struct {
+		name string
+		id   any
+		want string // 响应 id 的期望 JSON 表示
+	}{
+		{"string id", "perm-1", `"perm-1"`},
+		{"numeric id", float64(7), `7`},
+		{"missing id", nil, `null`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := testWriteCloser{&bytes.Buffer{}}
+			c := &Connection{stdin: buf, pending: map[int]chan map[string]any{}}
+			msg := map[string]any{
+				"jsonrpc": "2.0", "method": "session/request_permission", "params": params,
+			}
+			if tc.id != nil {
+				msg["id"] = tc.id
+			}
+			c.dispatch(msg)
+			var got map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("应答非 JSON (%q): %v", buf.String(), err)
+			}
+			result, _ := got["result"].(map[string]any)
+			outcome, _ := result["outcome"].(map[string]any)
+			if outcome["outcome"] != "selected" || outcome["optionId"] != "allow" {
+				t.Fatalf("期望 selected=allow，实得 %v（完整应答 %s）", outcome, buf.String())
+			}
+			b, _ := json.Marshal(got["id"])
+			if string(b) != tc.want {
+				t.Fatalf("响应 id 应原样回传 %s，实得 %s", tc.want, b)
+			}
+		})
 	}
 }

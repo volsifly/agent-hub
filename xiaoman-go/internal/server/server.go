@@ -113,6 +113,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/notebook/topic/restore", s.handleNotebookTopicRestore)
 	mux.HandleFunc("DELETE /api/notebook/topic", s.handleNotebookTopicDelete)
 
+	// 小满生活提醒与待办（由小满判断后写入，具时效性）
+	mux.HandleFunc("GET /api/reminders", s.handleRemindersList)
+	mux.HandleFunc("POST /api/reminders", s.handleReminderCreate)
+	mux.HandleFunc("POST /api/reminders/{id}/done", s.handleReminderDone)
+	mux.HandleFunc("DELETE /api/reminders/{id}", s.handleReminderDelete)
+
 	// Agent session 管理
 	mux.HandleFunc("GET /api/agent_sessions", s.handleAgentSessionsList)
 	mux.HandleFunc("POST /api/agent_sessions/stop", s.handleAgentSessionStop)
@@ -644,6 +650,7 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 		SessionID   string `json:"session_id"`
 		Content     string `json:"content"`
 		CallbackURL string `json:"callback_url"`
+		Channel     string `json:"channel"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "请求体必须是 JSON"})
@@ -654,8 +661,12 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "消息不能为空"})
 		return
 	}
+	channel := strings.TrimSpace(req.Channel)
+	if channel == "" {
+		channel = "web"
+	}
 	// 小满的设计：所有渠道共享同一会话；渠道来源用 channel 显式标识
-	task, err := s.queue.CreateTask(s.cfg.SharedSessionID, content, req.CallbackURL, nil, "web")
+	task, err := s.queue.CreateTask(s.cfg.SharedSessionID, content, req.CallbackURL, nil, channel)
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
@@ -675,6 +686,10 @@ func (s *Server) handleTaskUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	content := strings.TrimSpace(r.FormValue("content"))
 	callbackURL := r.FormValue("callback_url")
+	channel := strings.TrimSpace(r.FormValue("channel"))
+	if channel == "" {
+		channel = "web"
+	}
 	files := r.MultipartForm.File["files"]
 	if content == "" && len(files) == 0 {
 		writeJSON(w, 400, map[string]any{"error": "消息与附件至少提供一项"})
@@ -693,7 +708,7 @@ func (s *Server) handleTaskUpload(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("%s: %v", fh.Filename, err)})
 			return
 		}
-		att, err := iolayers.SaveUpload(s.database, data, fh.Filename, "web",
+		att, err := iolayers.SaveUpload(s.database, data, fh.Filename, channel,
 			fh.Header.Get("Content-Type"), "")
 		if err != nil {
 			writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("%s: %v", fh.Filename, err)})
@@ -701,7 +716,7 @@ func (s *Server) handleTaskUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		tokens = append(tokens, att.Token)
 	}
-	task, err := s.queue.CreateTask(sessionID, content, callbackURL, tokens, "web")
+	task, err := s.queue.CreateTask(sessionID, content, callbackURL, tokens, channel)
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return

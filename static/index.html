@@ -1,750 +1,1017 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>小满（Xiaoman）— CLI Agent 调度系统</title>
-<link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png">
-<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
-<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 64x64">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>小满</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png" />
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
 <style>
   :root {
-    --bg: #F5F7FB; --panel: #FFFFFF; --panel2: #F1F5F9; --border: #E2E8F0;
-    --text: #1E293B; --muted: #64748B; --accent: #3B82F6; --accent-deep: #2563EB;
-    --accent2: #7C6CEF; --user-bubble: #3B82F6;
-    --ok: #16A34A; --ok-bg: #DCFCE7; --bad: #DC2626; --bad-bg: #FEE2E2;
-    --warn: #D97706; --warn-bg: #FEF3C7; --code: #F1F5F9; --slate: #475569;
-    --shadow: 0 1px 2px rgba(15,23,42,.05);
-    --mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+    --bg: #F7F5FF;
+    --panel: #FFFFFF;
+    --surface: #EFEBF9;
+    --border: #E5DFF5;
+    --text: #1E1B26;
+    --muted: #6E6782;
+    --accent: #7C5CE6;
+    --accent2: #5B3FD0;
+    --accent-soft: #EDE7FF;
+    --ok: #16A34A;
+    --warn: #D97706;
+    --bad: #DC2626;
+    --shadow: 0 2px 12px rgba(124, 92, 230, 0.06);
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--text); font: 14px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; height: 100vh; display: flex; flex-direction: column; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
 
-  #chat { flex: 1; overflow-y: auto; padding: 10px 156px 160px 14px; overflow-anchor: none; background:#FBFCFE; }
-  #chat .inner { max-width: none; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  /* 极简顶栏：头像点击展开菜单，无 agent 状态标签 */
+  #appbar {
+    height: 56px;
+    padding: 0 20px;
+    background: rgba(255, 255, 255, 0.88);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    z-index: 30;
+    flex-shrink: 0;
+  }
+  .brand-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .avatar-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    border: 2px solid var(--accent-soft);
+    padding: 0;
+    overflow: hidden;
+    cursor: pointer;
+    background: #fff;
+    transition: transform .15s ease, box-shadow .15s ease;
+  }
+  .avatar-btn:hover {
+    transform: scale(1.04);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .avatar-btn img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .brand-title { font-size: 16px; font-weight: 700; letter-spacing: .3px; }
+  .brand-sub { font-size: 12px; color: var(--muted); }
 
-  /* 顶栏：品牌 + 视图切换居左，agent 状态组内联在头部同一行右侧（不另起一行） */
-  #appbar { min-height:64px; flex-shrink:0; background:#fff; border-bottom:1px solid var(--border);
-            padding:0 24px; display:flex; align-items:center; justify-content:space-between;
-            gap:12px; flex-wrap:wrap; z-index:10; }
-  .appbar-left { display:flex; align-items:center; }
-  .mark { height:32px; width:32px; border-radius:10px; overflow:hidden; display:inline-block;
-          box-shadow:0 4px 10px #3B82F625; }
-  .mark img { width:100%; height:100%; display:block; }
-  .brand-name { font-size:17px; font-weight:700; margin-left:10px; }
-  #view-tabs { display:flex; gap:4px; background:var(--panel2); border-radius:9px;
-               padding:4px; margin-left:26px; }
-  #view-tabs button { font-size:13px; background:transparent; color:var(--muted);
-                      border:0; border-radius:6px; padding:5px 18px; cursor:pointer; }
-  #view-tabs button.active { background:var(--accent); color:#fff; box-shadow:0 2px 4px #3B82F625; }
-  /* agent 状态组：header 右上角内联；窄屏在 header 内折行，不遮挡输入区、不出横向滚动 */
-  .appbar-status { margin-left:auto; display:flex; align-items:center; gap:8px;
-                   min-width:0; max-width:100%; flex-wrap:wrap; justify-content:flex-end;
-                   padding:6px 0; }
-  #agent-chips { display:flex; gap:8px; align-items:center; flex-wrap:wrap; min-width:0; }
+  /* 头像下拉菜单 */
+  #avatar-menu {
+    position: absolute;
+    top: 46px;
+    left: 0;
+    min-width: 180px;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 10px 28px rgba(30, 27, 38, 0.12);
+    padding: 6px;
+    display: none;
+    z-index: 60;
+  }
+  #avatar-menu.open { display: block; }
+  .menu-item {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    padding: 9px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    color: var(--text);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .menu-item:hover { background: var(--accent-soft); color: var(--accent2); }
+  .menu-divider { height: 1px; background: var(--border); margin: 4px 6px; }
 
-  /* Agent 状态片（白底描边小片 + 状态圆点；停用灰化；位于头部右侧状态组内） */
-  .chip { font-size:11px; padding:3px 8px; border-radius:6px; border:1px solid var(--border);
-          color:var(--muted); white-space:nowrap; background:#fff;
-          display:inline-flex; align-items:center; gap:6px; }
-  #agent-chips .chip::before { content:""; width:6px; height:6px; border-radius:100%;
-                               background:var(--ok); flex-shrink:0; }
-  #agent-chips .chip:not(.on) { color:var(--muted); background:var(--bg); }
-  #agent-chips .chip:not(.on)::before { background:var(--muted); }
-  /* LLM 状态（照设计图：无框文字 + 左分隔线，主色深） */
-  .chip.llm { border:0; border-left:1px solid var(--border); border-radius:0;
-              background:transparent; padding:3px 0 3px 13px; margin-left:5px; color:var(--muted); }
-  .chip.llm.on { color:var(--accent-deep); }
-  .session-tag { margin-left:4px; font-size:11px; color:var(--muted); font-family:var(--mono); }
+  .search-box {
+    flex: 1;
+    max-width: 380px;
+    display: flex;
+    align-items: center;
+    background: var(--surface);
+    border: 1px solid transparent;
+    border-radius: 20px;
+    padding: 0 12px;
+    height: 36px;
+    transition: border-color .15s, background .15s;
+  }
+  .search-box:focus-within { background: #fff; border-color: var(--accent); }
+  .search-box input {
+    flex: 1;
+    border: 0;
+    background: transparent;
+    outline: none;
+    font-size: 13px;
+    color: var(--text);
+  }
 
-  .msg { display: flex; flex-direction: column; }
-  .msg .who { font-size: 11px; color: var(--muted); margin-bottom: 5px; }
-  .msg .who img { width: 16px; height: 16px; border-radius: 50%; vertical-align: -3px; margin-right: 4px; }
-  .msg .who .ch { display: inline-block; margin-left: 6px; padding: 1px 6px;
-    border: 1px solid var(--border); border-radius: 4px; font-size: 10px; color: var(--muted); background: #fff; }
-  .msg .who .time { font-family: var(--mono); font-size: 10px; color: var(--muted); }
-  /* 气泡（照设计图：assistant 白底描边、左上角 3px 直角；user 实心主色、右上角 3px 直角） */
-  .msg .bubble { padding: 13px 16px; border-radius: 13px; max-width: 720px; overflow-wrap: anywhere; font-size: 13px; }
-  .msg.user { align-items: flex-end; }
-  .msg.user .bubble { background: var(--accent); color: #fff; border: 1px solid var(--accent);
-    border-radius: 13px 3px 13px 13px; box-shadow: 0 4px 9px #3B82F615; }
-  .msg.assistant .bubble { background: #fff; border: 1px solid var(--border); border-radius: 3px 13px 13px 13px; box-shadow: var(--shadow); }
-  .bubble code { font-family: var(--mono); font-size: 12px; background: var(--code); color: var(--slate); padding: 2px 6px; border-radius: 4px; }
-  .msg.user .bubble code { background: rgba(255,255,255,.2); color: #fff; }
-  .bubble pre { background: var(--code); color: var(--slate); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-x: auto; margin: 8px 0; }
-  .bubble pre code { background: none; color: inherit; padding: 0; font-size: 12px; line-height: 1.6; }
-  .bubble p + p { margin-top: 8px; }
+  /* 主体双栏：左记事本主区 + 右提醒待办侧栏 */
+  #workspace {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 340px;
+    gap: 16px;
+    padding: 16px 20px 156px;
+    overflow: hidden;
+  }
+  .pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .pane-head {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .pane-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .count-badge {
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--accent-soft);
+    color: var(--accent2);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .pill-tabs { display: flex; gap: 6px; }
+  .pill-tab {
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--muted);
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  .pill-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
 
-  .run-card { border: 1px solid var(--border); border-radius: 9px; background: #fff; max-width: 720px; align-self: flex-start; overflow: hidden; box-shadow: var(--shadow); }
-  .run-card .head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 12px; font-size: 12px; }
-  .run-card .head .name { font-weight: 600; font-size: 12px; color: var(--text); }
-  .run-card .head .cmd { color: var(--slate); font-family: var(--mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; background: var(--code); padding: 3px 6px; border-radius: 4px; }
-  /* 状态徽章（照设计图 badge：圆点胶囊 11px/600，浅底深字） */
-  .run-card .status, .task-card .status { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; white-space: nowrap; }
-  .run-card .status::before, .task-card .status::before { content: ""; width: 6px; height: 6px; border-radius: 100%; background: currentColor; flex-shrink: 0; }
-  .st-running { background: #DBEAFE; color: var(--accent-deep); }
-  .st-done { background: var(--ok-bg); color: var(--ok); }
-  .st-failed, .st-timeout { background: var(--bad-bg); color: var(--bad); }
-  .run-card pre { background: var(--code); border-top: 1px solid var(--border); padding: 8px 12px; max-height: 220px; overflow: auto; font-family: var(--mono); font-size: 12px; color: var(--slate); white-space: pre-wrap; }
-  .run-card details summary { cursor: pointer; padding: 6px 12px; font-size: 12px; color: var(--muted); user-select: none; }
+  .pane-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 16px;
+  }
 
-  /* 异步任务卡片：提交即返回 task_id，轮询更新状态（照设计图 exec 卡样式） */
-  .task-card { border: 1px solid var(--border); border-radius: 12px; background: #fff; max-width: 720px; align-self: flex-start; padding: 10px 14px; font-size: 12px; box-shadow: var(--shadow); }
-  .task-card .head { display: flex; align-items: center; gap: 10px; }
-  .task-card .name { font-weight: 600; color: var(--fg, #1e293b); }
-  .task-card .tid { color: var(--muted); font-family: var(--mono); font-size: 11px; cursor: pointer; padding: 1px 6px; border-radius: 5px; transition: background .15s; }
-  .task-card .tid:hover { background: rgba(15, 23, 42, .05); }
-  .task-card .st-retrying { background: var(--warn-bg); color: var(--warn); }
-  .st-pending { background: #DBEAFE; color: var(--accent-deep); }
-  .st-cancelled { background: var(--panel2); color: var(--muted); }
-  .task-card details { margin-top: 7px; padding-top: 6px; border-top: 1px dashed var(--border); }
-  .task-card details summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; list-style: none; display: inline-flex; align-items: center; gap: 5px; transition: color .15s; }
-  .task-card details summary::-webkit-details-marker { display: none; }
-  .task-card details summary::before { content: "▸"; font-size: 11px; transition: transform .15s; display: inline-block; }
-  .task-card details[open] summary::before { transform: rotate(90deg); }
-  .task-card details summary:hover { color: var(--fg, #1e293b); }
-  .task-card .task-body { display: flex; flex-direction: column; gap: 8px; padding: 8px 0 2px; }
-  .task-card .task-err { color: var(--bad); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; background: rgba(239, 68, 68, .06); border-radius: 7px; padding: 6px 10px; }
-  .task-card .task-err:empty { display: none; }
-  .task-card .cancel-btn { align-self: flex-start; appearance: none; border: 1px solid rgba(220, 38, 38, .28); background: rgba(239, 68, 68, .06); color: var(--bad, #dc2626); font-size: 12px; font-weight: 500; padding: 5px 12px; border-radius: 7px; cursor: pointer; transition: background .15s, border-color .15s, opacity .15s; }
-  .task-card .cancel-btn:hover:not(:disabled) { background: rgba(239, 68, 68, .12); border-color: rgba(220, 38, 38, .48); }
-  .task-card .cancel-btn:active:not(:disabled) { transform: translateY(0.5px); }
-  .task-card .cancel-btn:disabled { opacity: .45; cursor: not-allowed; border-color: var(--border); background: rgba(15, 23, 42, .04); color: var(--muted); }
+  /* 记事本双栏：左目录 + 右完整内容纵向流 */
+  .nb-split {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr);
+    overflow: hidden;
+  }
+  .nb-toc {
+    border-right: 1px solid var(--border);
+    background: #FAF8FF;
+    overflow-y: auto;
+    padding: 10px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .toc-item {
+    width: 100%;
+    text-align: left;
+    border: 0;
+    background: transparent;
+    border-radius: 8px;
+    padding: 8px 10px;
+    cursor: pointer;
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.35;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .toc-item:hover { background: var(--accent-soft); color: var(--accent2); }
+  .toc-item.active { background: var(--accent-soft); color: var(--accent2); font-weight: 600; }
+  .toc-time { font-size: 10px; color: var(--muted); }
 
-  /* 分隔提示（照设计图 day 胶囊：浅灰底、居中小字） */
-  .sysnote { align-self: center; font-size: 10px; color: var(--muted); background: var(--code); border: 0; padding: 3px 11px; border-radius: 20px; }
-  #history-status:not(:disabled) { cursor: pointer; }
-  .error-bubble { align-self: center; color: var(--bad); font-size: 13px; background: var(--bad-bg); border: 1px solid #FECACA; padding: 8px 16px; border-radius: 9px; max-width: 92%; }
+  /* 记事本纵向滚动流（内容完整展示，不内部滚动） */
+  .nb-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .nb-card {
+    background: #FCFBFF;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    cursor: pointer;
+    transition: transform .12s ease, border-color .15s, box-shadow .15s;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .nb-card:hover {
+    transform: translateY(-1px);
+    border-color: var(--accent);
+    box-shadow: 0 6px 18px rgba(124, 92, 230, 0.10);
+  }
+  .nb-card.fresh {
+    border-color: var(--accent);
+    background: #F6F2FF;
+  }
+  .nb-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .nb-title { font-size: 15px; font-weight: 700; color: var(--text); line-height: 1.4; }
+  .nb-time { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .nb-latest {
+    font-size: 13px;
+    color: #3A3548;
+    line-height: 1.65;
+    word-break: break-word;
+  }
+  .md-body h1, .md-body h2, .md-body h3 { margin: 10px 0 6px; color: var(--text); line-height: 1.35; }
+  .md-body h1 { font-size: 17px; }
+  .md-body h2 { font-size: 15px; }
+  .md-body h3 { font-size: 14px; }
+  .md-body p { margin: 4px 0; }
+  .md-body ul, .md-body ol { margin: 4px 0 6px 18px; padding: 0; }
+  .md-body li { margin: 2px 0; }
+  .md-body blockquote {
+    margin: 6px 0; padding: 4px 10px;
+    border-left: 3px solid var(--accent);
+    background: var(--accent-soft);
+    border-radius: 0 6px 6px 0;
+    color: #4A4260;
+  }
+  .md-body code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    background: var(--accent-soft);
+    color: var(--accent2);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .md-body pre {
+    margin: 8px 0; padding: 10px 12px;
+    background: #2B2638; color: #F3EEFF;
+    border-radius: 10px; overflow-x: auto;
+  }
+  .md-body pre code {
+    background: transparent; color: inherit; padding: 0;
+  }
+  .md-body hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
+  .md-body a { color: var(--accent2); text-decoration: none; }
+  .md-body a:hover { text-decoration: underline; }
+  .nb-meta {
+    margin-top: auto;
+    padding-top: 6px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    color: var(--muted);
+  }
 
-  /* 时间轴：右侧固定窄栏，按日期分组，点击时间点平滑滚动到对应消息 */
-  #timeline { position: fixed; right: 10px; top: 76px; bottom: 118px; width: 132px; z-index: 9;
-    display: flex; flex-direction: column; background: rgba(255,255,255,.94);
-    border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
-  #timeline-toggle { flex-shrink: 0; width: 100%; padding: 6px 4px; border: 0;
-    border-bottom: 1px solid var(--border); background: transparent; color: var(--muted);
-    font-size: 11px; font-weight: 600; cursor: pointer; border-radius: 9px 9px 0 0; }
-  #timeline-toggle:hover { color: var(--accent-deep); }
-  .tl-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 8px 12px 10px; }
-  .tl-day { font-size: 10px; font-weight: 600; color: var(--muted); padding: 5px 0 3px; }
-  .tl-node { display: block; width: 100%; text-align: left; padding: 2px 6px;
-    font: 11px/1.5 var(--mono); color: var(--slate); background: transparent;
-    border: 0; border-left: 2px solid var(--border); cursor: pointer; white-space: nowrap; }
-  .tl-node:hover { color: var(--accent-deep); border-left-color: var(--accent); }
-  .tl-node.active { color: var(--accent-deep); font-weight: 700; border-left-color: var(--accent); background: #EFF6FF; }
-  .tl-empty { font-size: 10px; color: var(--muted); padding: 4px 0; }
-  #timeline.collapsed { width: 34px; }
-  #timeline.collapsed #timeline-toggle { height: 120px; border-bottom: 0;
-    writing-mode: vertical-rl; white-space: nowrap; }
-  #timeline.collapsed .tl-body { display: none; }
+  /* 右侧提醒待办列表 */
+  .todo-list { display: flex; flex-direction: column; gap: 10px; }
+  .todo-card {
+    border: 1px solid var(--border);
+    background: #FCFBFF;
+    border-radius: 12px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .todo-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .todo-tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 6px;
+  }
+  .todo-tag.sms { background: #FEF3C7; color: #B45309; }
+  .todo-tag.mail { background: #DBEAFE; color: #1D4ED8; }
+  .todo-tag.task { background: #EDE7FF; color: #5B3FD0; }
+  .todo-tag.call { background: #DCFCE7; color: #15803D; }
+  .todo-text { font-size: 13px; color: var(--text); line-height: 1.45; word-break: break-word; }
+  .todo-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 2px; }
+  .mini-btn {
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--muted);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .mini-btn.primary { border-color: var(--accent); color: var(--accent2); background: var(--accent-soft); }
+  .mini-btn:hover { opacity: .85; }
 
-  /* 输入坞：白底卡片只包输入行；发送说明为 textarea 兄弟节点、绝对定位到卡片外下方 */
-  #input-dock { position: fixed; left: 50%; transform: translateX(-50%); bottom: 38px; z-index: 10;
-    width: min(860px, 94vw); padding: 10px 14px; background: #fff;
-    border-radius: 14px; box-shadow: 0 1px 2px rgba(15,23,42,.04), 0 4px 16px rgba(59,130,246,.08);
-    transition: box-shadow .18s ease;
-    display: flex; gap: 10px; align-items: flex-end; }
-  #input-dock:hover { box-shadow: 0 1px 2px rgba(15,23,42,.05), 0 6px 20px rgba(59,130,246,.13); }
-  #input-dock:focus-within { box-shadow: 0 1px 2px rgba(15,23,42,.05), 0 0 0 3px rgba(59,130,246,.14), 0 6px 20px rgba(59,130,246,.13); }
-  #input { flex: 1; background: transparent; border: 0; color: var(--text);
-    border-radius: 8px; padding: 5px 2px; font-size: 13px; resize: none; max-height: 160px;
-    outline: none; overflow-y: hidden; }
-  #send { background: linear-gradient(105deg, var(--accent), var(--accent2)); color: #fff; border: 0;
-    border-radius: 8px; padding: 6px 14px; font-size: 12px; font-weight: 550; cursor: pointer; white-space: nowrap; }
+  /* 底部区：最新一条消息条 + 输入框 */
+  #bottom-dock {
+    position: fixed;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 14px;
+    width: min(920px, 94vw);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 25;
+  }
+  #latest-bar {
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: blur(8px);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 14px;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    box-shadow: var(--shadow);
+  }
+  .latest-tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent2);
+    white-space: nowrap;
+    margin-top: 2px;
+  }
+  #latest-preview {
+    flex: 1;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--text);
+    word-break: break-word;
+  }
+  #more-msg-btn {
+    border: 0;
+    background: transparent;
+    color: var(--accent2);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  #more-msg-btn:hover { text-decoration: underline; }
+
+  #file-chips { display: none; gap: 6px; flex-wrap: wrap; }
+  .file-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; background: #fff; border: 1px solid var(--border);
+    border-radius: 8px; padding: 4px 10px; color: var(--text);
+  }
+  .file-chip .rm { cursor: pointer; color: var(--bad); font-weight: 700; }
+
+  #input-dock {
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 8px 12px;
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    box-shadow: 0 4px 20px rgba(124, 92, 230, 0.10);
+  }
+  #input-dock:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  #upload-btn {
+    background: transparent; border: 0; color: var(--muted);
+    font-size: 16px; cursor: pointer; padding: 5px 8px; border-radius: 8px;
+  }
+  #upload-btn:hover { background: var(--surface); color: var(--accent); }
+  #input {
+    flex: 1; border: 0; outline: none; resize: none;
+    background: transparent; color: var(--text);
+    font-size: 14px; line-height: 1.45; max-height: 140px; padding: 4px 2px;
+  }
+  #send {
+    background: linear-gradient(105deg, var(--accent), var(--accent2));
+    color: #fff; border: 0; border-radius: 10px;
+    padding: 7px 16px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
   #send:disabled { opacity: .45; cursor: not-allowed; }
-  #upload-btn { background: transparent; border: 1px solid transparent; color: var(--muted);
-    border-radius: 8px; padding: 4px 8px; font-size: 15px; cursor: pointer; white-space: nowrap; }
-  #upload-btn:hover { color: var(--accent); }
-  /* 发送说明：textarea 的兄弟节点（DOM 中紧随其后），渲染在白卡外下方，
-     与输入框左对齐；不占卡片内部空间、不影响卡片高度 */
-  .composer-hint { position: absolute; top: 100%; left: 14px; right: 14px; margin-top: 5px;
-    text-align: left; font-size: 12px; color: #94A3B8; line-height: 1.35; padding-left: 44px; }
-  #file-chips { position: fixed; left: 50%; transform: translateX(-50%); bottom: 96px; z-index: 10;
-    width: min(860px, 94vw); display: none; gap: 6px; flex-wrap: wrap; padding: 0; }
-  .file-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 11px;
-    background: var(--code); border: 1px solid var(--border); border-radius: 5px; padding: 4px 8px; color: var(--slate); }
-  .file-chip .rm { cursor: pointer; color: var(--bad); font-weight: bold; }
-  .att-link { font-size: 12px; margin-top: 4px; }
-  .att-link a { color: var(--accent-deep); text-decoration: none; margin-right: 8px; }
 
-  /* 管理/记事本视图切换时隐藏问答界面元素（对应 iframe 全屏覆盖） */
-  body.admin-mode #chat, body.admin-mode #input-dock, body.admin-mode #file-chips,
-  body.admin-mode #appbar { display: none; }
-  #admin-view { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: none; }
-  #admin-view iframe { width: 100%; height: 100%; border: none; }
-  body.notebook-mode #chat, body.notebook-mode #input-dock, body.notebook-mode #file-chips,
-  body.notebook-mode #appbar { display: none; }
-  #notebook-view { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: none; }
-  #notebook-view iframe { width: 100%; height: 100%; border: none; }
-  /* 窄屏（≤720px）：状态组放不下时在 header 内整行折行（左对齐），不遮挡输入区、无横向滚动 */
-  @media (max-width: 980px) {
-    #chat { padding-right: 14px; }
+  /* 右侧完整消息抽屉 */
+  #drawer-mask {
+    position: fixed; inset: 0; background: rgba(30, 27, 38, 0.28);
+    z-index: 45; display: none;
   }
-  @media (max-width: 720px) {
-    #appbar { padding: 8px 14px; row-gap: 4px; }
-    .appbar-status { flex-basis: 100%; margin-left: 0; justify-content: flex-start; padding: 4px 0 0; }
-    #view-tabs { margin-left: 12px; }
+  #drawer-mask.open { display: block; }
+  #chat-drawer {
+    position: fixed; top: 0; right: 0; bottom: 0;
+    width: min(560px, 94vw);
+    background: var(--bg);
+    border-left: 1px solid var(--border);
+    box-shadow: -8px 0 32px rgba(30, 27, 38, 0.14);
+    z-index: 50;
+    transform: translateX(100%);
+    transition: transform .22s ease;
+    display: flex;
+    flex-direction: column;
+  }
+  #chat-drawer.open { transform: translateX(0); }
+  .drawer-head {
+    height: 56px; padding: 0 16px; background: #fff;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .drawer-body {
+    flex: 1; overflow-y: auto; padding: 14px 16px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .msg-item { display: flex; flex-direction: column; gap: 4px; }
+  .msg-item.user { align-items: flex-end; }
+  .msg-meta { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .ch-pill {
+    background: #fff; border: 1px solid var(--border);
+    padding: 1px 6px; border-radius: 999px; font-size: 10px;
+  }
+  .msg-bubble {
+    max-width: 88%; padding: 10px 14px; border-radius: 14px;
+    font-size: 13px; line-height: 1.55; word-break: break-word;
+    background: #fff; border: 1px solid var(--border);
+  }
+  .msg-item.user .msg-bubble {
+    background: var(--accent); color: #fff; border-color: var(--accent);
+  }
+  .msg-item.user .msg-bubble h1,
+  .msg-item.user .msg-bubble h2,
+  .msg-item.user .msg-bubble h3,
+  .msg-item.user .msg-bubble a { color: #fff; }
+  .msg-item.user .msg-bubble code { background: rgba(255,255,255,0.2); color: #fff; }
+
+  /* 记事本详情弹窗 */
+  #nb-modal {
+    position: fixed; inset: 0; background: rgba(30, 27, 38, 0.35);
+    z-index: 70; display: none; align-items: center; justify-content: center; padding: 20px;
+  }
+  #nb-modal.open { display: flex; }
+  .modal-card {
+    width: min(720px, 96vw); max-height: 84vh;
+    background: #fff; border-radius: 16px; border: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .modal-head {
+    padding: 14px 18px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .modal-body {
+    flex: 1; overflow-y: auto; padding: 16px 18px;
+    font-size: 13px; line-height: 1.65; white-space: pre-wrap;
+  }
+  .modal-foot {
+    padding: 10px 18px; border-top: 1px solid var(--border);
+    display: flex; justify-content: flex-end; gap: 8px;
+  }
+
+  .empty-tip { text-align: center; color: var(--muted); font-size: 13px; padding: 36px 12px; }
+
+  @media (max-width: 900px) {
+    #workspace { grid-template-columns: 1fr; padding-bottom: 160px; overflow-y: auto; }
+    .pane { min-height: 320px; }
   }
 </style>
 </head>
 <body>
+
 <header id="appbar">
-  <div class="appbar-left">
-    <span class="mark"><img src="/favicon-64.png" alt="小满"></span>
-    <span class="brand-name">小满</span>
-    <div id="view-tabs">
-      <button id="tab-qa" class="active" onclick="switchView('qa')">问答</button>
-      <button id="tab-notebook" onclick="switchView('notebook')">记事本</button>
-      <button id="tab-admin" onclick="switchView('admin')">管理</button>
+  <div class="brand-wrap">
+    <button class="avatar-btn" id="avatar-btn" title="点击展开小满菜单">
+      <img src="/favicon-64.png" alt="小满" />
+    </button>
+    <div>
+      <div class="brand-title">小满工作台</div>
+      <div class="brand-sub" id="status-sub">记事本与智能提醒实时同步</div>
+    </div>
+    <div id="avatar-menu">
+      <button class="menu-item" onclick="closeMenu(); openDrawer()">💬 完整对话抽屉</button>
+      <button class="menu-item" onclick="closeMenu(); refreshAll()">🔄 刷新全部数据</button>
+      <div class="menu-divider"></div>
+      <button class="menu-item" onclick="closeMenu(); window.open('/notebook', '_blank')">📒 记事本独立页</button>
+      <button class="menu-item" onclick="closeMenu(); window.open('/admin', '_blank')">⚙️ 管理后台 (/admin)</button>
     </div>
   </div>
-  <div class="appbar-status">
-    <div id="agent-chips"></div>
-    <span class="chip llm" id="llm-chip">LLM 检测中…</span>
-    <span class="session-tag" title="网页、钉钉、微信等所有渠道共用同一会话线程">default</span>
+  <div class="search-box">
+    <input id="nb-search" type="text" placeholder="搜索小满记事本事项…" />
   </div>
 </header>
 
-<div id="chat"><div class="inner" id="msg-list">
-  <button type="button" class="sysnote" id="history-status" aria-live="polite" disabled>加载中…</button>
-</div></div>
+<main id="workspace">
+  <!-- 左侧主区：小满记事本 -->
+  <section class="pane">
+    <div class="pane-head">
+      <div class="pane-title">📒 小满记事本 <span class="count-badge" id="nb-count">0</span></div>
+      <div class="pill-tabs">
+        <button class="pill-tab active" id="tab-active" onclick="setArchivedMode(false)">进行中</button>
+        <button class="pill-tab" id="tab-archived" onclick="setArchivedMode(true)">已归档</button>
+      </div>
+    </div>
+    <div class="nb-split">
+      <nav class="nb-toc" id="nb-toc" aria-label="记事本目录"></nav>
+      <div class="pane-body" id="nb-scroll-body">
+        <div class="nb-grid" id="nb-grid">
+          <div class="empty-tip">正在加载小满记事本…</div>
+        </div>
+      </div>
+    </div>
+  </section>
 
-<aside id="timeline" aria-label="对话时间轴">
-  <button type="button" id="timeline-toggle" title="收起 / 展开时间轴">时间轴</button>
-  <div class="tl-body"><div id="timeline-items"></div></div>
+  <!-- 右侧边栏：提醒待办列表 -->
+  <aside class="pane">
+    <div class="pane-head">
+      <div class="pane-title">🔔 提醒与待办 <span class="count-badge" id="todo-count">0</span></div>
+      <button class="mini-btn" onclick="loadTodos()">刷新</button>
+    </div>
+    <div class="pane-body">
+      <div class="todo-list" id="todo-list">
+        <div class="empty-tip">正在汇总短信、邮件与任务提醒…</div>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<!-- 底部：最近一条消息 + 输入框 -->
+<div id="bottom-dock">
+  <div id="latest-bar">
+    <span class="latest-tag" id="latest-role">小满</span>
+    <div id="latest-preview">暂无消息</div>
+    <button id="more-msg-btn" onclick="openDrawer()">查看更多 →</button>
+  </div>
+  <div id="file-chips"></div>
+  <div id="input-dock">
+    <input type="file" id="file-input" multiple style="display:none" />
+    <button id="upload-btn" title="上传附件">📎</button>
+    <textarea id="input" rows="1" placeholder="告诉小满你想做什么，回答将自动更新上方记事本…"></textarea>
+    <button id="send" disabled>发送</button>
+  </div>
+</div>
+
+<!-- 右侧完整消息抽屉 -->
+<div id="drawer-mask" onclick="closeDrawer()"></div>
+<aside id="chat-drawer">
+  <div class="drawer-head">
+    <strong>💬 完整对话记录</strong>
+    <div style="display:flex;gap:8px;">
+      <button class="mini-btn" id="load-older-btn" onclick="loadOlderMessages()">加载更早</button>
+      <button class="mini-btn" onclick="closeDrawer()">关闭</button>
+    </div>
+  </div>
+  <div class="drawer-body" id="drawer-msg-list"></div>
 </aside>
 
-<div id="file-chips"></div>
-
-<!-- 管理视图：内嵌 /admin 管理页面（概览/任务/日志/Skills/记忆/渠道），首次切入才加载 -->
-<div id="admin-view"><iframe id="admin-frame" src="about:blank" title="小满管理页面"></iframe></div>
-
-<!-- 记事本视图：内嵌 /notebook（主题时间线），首次切入才加载 -->
-<div id="notebook-view"><iframe id="notebook-frame" src="about:blank" title="小满记事本"></iframe></div>
-
-<div id="input-dock">
-  <input type="file" id="file-input" multiple style="display:none" />
-  <button id="upload-btn" title="上传附件（随消息一起派发）">📎</button>
-  <textarea id="input" rows="1" placeholder="告诉小满你想做什么，或用 @ 指定 Agent…"></textarea>
-  <div class="composer-hint">Enter 发送 · Shift+Enter 换行　/　@codex / @codebuddy / @omp / @opcnode 直接派发 · 任务在服务端独立执行，关闭页面不影响进度</div>
-  <button id="send" disabled>发送</button>
+<!-- 记事本详情弹窗 -->
+<div id="nb-modal" onclick="if(event.target===this) closeNbModal()">
+  <div class="modal-card">
+    <div class="modal-head">
+      <strong id="modal-title">事项详情</strong>
+      <button class="mini-btn" onclick="closeNbModal()">关闭</button>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-foot">
+      <button class="mini-btn" id="modal-archive-btn"></button>
+      <button class="mini-btn primary" onclick="askAboutCurrentTopic()">继续和小满聊此事项</button>
+    </div>
+  </div>
 </div>
 
 <script>
-const $ = s => document.querySelector(s);
-const chat = $("#chat");
-const list = $("#msg-list");
-const historyStatus = $("#history-status");
-// 单一会话线程：网页与钉钉所有对话共用 default 线程
-const SESSION = "default";
-let agents = [];
-let polling = false;        // 增量消息轮询防重入
-const pollers = new Map(); // task_id -> setInterval 句柄
-
-function esc(s) { const d = document.createElement("div"); d.textContent = s ?? ""; return d.innerHTML; }
-function mdRender(text) {
-  // 轻量 markdown：围栏代码块 + 行内代码 + 粗体 + 换行
-  let html = "";
-  const parts = esc(text).split(/```/);
-  parts.forEach((p, i) => {
-    if (i % 2 === 1) {
-      const nl = p.indexOf("\n");
-      const body = nl >= 0 ? p.slice(nl + 1) : p;
-      html += `<pre><code>${body}</code></pre>`;
-    } else {
-      html += p.replace(/`([^`]+)`/g, "<code>$1</code>")
-               .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
-               .replace(/\n/g, "<br>");
-    }
-  });
-  return html;
-}
-let lastScrollTop = 0;
-function setScrollTop(top) { chat.scrollTop = top; lastScrollTop = chat.scrollTop; }
-function scroll() { setScrollTop(chat.scrollHeight); }
-function nearBottom() { return chat.scrollHeight - chat.clientHeight - chat.scrollTop < 64; }
-function note(text) { const el = document.createElement("div"); el.className = "sysnote"; el.textContent = text; const follow = nearBottom(); list.appendChild(el); if (follow) scroll(); return el; }
-
-// ---------- 对话时间 + 时间轴 ----------
-// 后端 created_at 是服务端本地时间 "YYYY-MM-DDTHH:MM:SS"，按字符串解析，避免浏览器时区偏移。
-function parseStamp(s) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(s || "");
-  return m ? { date: `${m[1]}-${m[2]}-${m[3]}`, hm: `${m[4]}:${m[5]}`, md: `${m[2]}-${m[3]}` } : null;
-}
-function nowStamp() {
-  const d = new Date(), p = n => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-function timeTag(ts) {
-  const p = parseStamp(ts);
-  return p ? ` · <time class="time" datetime="${esc(ts)}" title="${esc(ts)}">${p.hm}</time>` : "";
-}
-function dayLabel(date) {
-  const d = new Date(), p = n => String(n).padStart(2, "0");
-  const today = `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
-  const y = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1);
-  const yesterday = `${y.getFullYear()}-${p(y.getMonth()+1)}-${p(y.getDate())}`;
-  const md = parseStamp(`${date}T00:00`)?.md || date;
-  return date === today ? `今天 ${md}` : date === yesterday ? `昨天 ${md}` : md;
-}
-const timeline = $("#timeline"), tlItems = $("#timeline-items");
-let tlTargets = [];        // 时间轴节点 -> 对应消息 DOM
-let tlPending = false, tlActivePending = false;
-
-function buildTimeline() {
-  const groups = [];
-  for (const el of list.querySelectorAll(".msg[data-ts]")) {
-    const p = parseStamp(el.dataset.ts);
-    if (!p) continue;
-    let g = groups[groups.length - 1];
-    if (!g || g.date !== p.date) { g = { date: p.date, nodes: [] }; groups.push(g); }
-    const last = g.nodes[g.nodes.length - 1];
-    if (last && last.hm === p.hm) { last.els.push(el); continue; }
-    g.nodes.push({ hm: p.hm, els: [el] });
-  }
-  tlTargets = [];
-  let html = "";
-  for (const g of groups) {
-    html += `<div class="tl-day">${dayLabel(g.date)}</div>`;
-    for (const n of g.nodes) {
-      tlTargets.push(n.els[0]);
-      html += `<button type="button" class="tl-node" data-i="${tlTargets.length - 1}" title="跳转到 ${g.date} ${n.hm}">${n.hm}</button>`;
-    }
-  }
-  tlItems.innerHTML = html || '<div class="tl-empty">暂无消息</div>';
-  updateTimelineActive();
-}
-function scheduleTimeline() {
-  if (tlPending) return;
-  tlPending = true;
-  requestAnimationFrame(() => { tlPending = false; buildTimeline(); });
-}
-function updateTimelineActive() {
-  const buttons = tlItems.querySelectorAll(".tl-node");
-  if (!buttons.length) return;
-  const edge = chat.getBoundingClientRect().top + chat.clientHeight / 2;
-  let active = null;
-  buttons.forEach(btn => {
-    const el = tlTargets[+btn.dataset.i];
-    if (el && el.getBoundingClientRect().top <= edge) active = btn;
-  });
-  buttons.forEach(btn => btn.classList.toggle("active", btn === active));
-  active?.scrollIntoView({ block: "nearest" });
-}
-function scheduleActive() {
-  if (tlActivePending) return;
-  tlActivePending = true;
-  requestAnimationFrame(() => { tlActivePending = false; updateTimelineActive(); });
-}
-tlItems.onclick = e => {
-  const btn = e.target.closest(".tl-node");
-  if (!btn) return;
-  const el = tlTargets[+btn.dataset.i];
-  if (!el) return;
-  tlItems.querySelectorAll(".tl-node").forEach(n => n.classList.toggle("active", n === btn));
-  el.scrollIntoView({ behavior: "smooth", block: "center" });
+const CH_LABEL = {
+  web: "网页", app: "APP", android_phone: "手机同步",
+  dingtalk: "钉钉", wechat: "微信", email: "邮件",
+  scheduled: "定时", api: "事件", system: "系统"
 };
-timeline.querySelector("#timeline-toggle").onclick = () => {
-  timeline.classList.toggle("collapsed");
-  if (!timeline.classList.contains("collapsed")) buildTimeline();
-};
-if (window.innerWidth < 980) timeline.classList.add("collapsed");
 
-// 所有渠道共享同一会话，每条消息显式标注来源渠道
-const CH_LABEL = { web: "网页", dingtalk: "钉钉", wechat: "微信", email: "邮件",
-  api: "事件", agent_hook: "任务钩子", ci: "CI", system: "系统" };
-function chTag(ch) {
-  if (!ch) return "";
-  return ` · <span class="ch" title="来源渠道">${esc(CH_LABEL[ch] || ch)}</span>`;
-}
-function addUserBubble(content, id, ch, target = list, ts = null) {
-  const el = document.createElement("div"); el.className = "msg user";
-  if (id) el.dataset.mid = id;
-  if (ts) el.dataset.ts = ts;
-  el.innerHTML = `<div class="who">你${chTag(ch)}${timeTag(ts)}</div><div class="bubble">${mdRender(content)}</div>`;
-  target.appendChild(el); return el;
-}
-function addAssistantBubble(content, producer, id, ch, target, ts = null) {
-  const el = document.createElement("div"); el.className = "msg assistant";
-  if (id) el.dataset.mid = id;
-  if (ts) el.dataset.ts = ts;
-  const who = producer && producer !== "dispatcher" ? `小满 · ${esc(producer)}` : "小满";
-  el.innerHTML = `<div class="who"><img src="/favicon-64.png" alt="">${who}${chTag(ch)}${timeTag(ts)}</div><div class="bubble">${mdRender(content)}</div>`;
-  target.appendChild(el); return el;
-}
-function addRunCard(ev, target) {
-  const el = document.createElement("div"); el.className = "run-card"; el.dataset.runId = ev.run_id;
-  el.innerHTML = `<div class="head"><span class="name">${esc(ev.label || ev.agent)}</span>
-    <span class="status st-running">运行中</span><span class="cmd" title="${esc(ev.command)}">${esc(ev.command)}</span></div>
-    <details open><summary>输出（实时回流）</summary><pre></pre></details>`;
-  target.appendChild(el); return el;
-}
-function runCard(runId) { return list.querySelector(`.run-card[data-run-id="${runId}"]`); }
-function setRunStatus(el, status, durMs, exitCode) {
-  const badge = el.querySelector(".status");
-  badge.className = "status st-" + status;
-  badge.textContent = status === "done" ? `完成 ${((durMs||0)/1000).toFixed(1)}s`
-    : status === "running" ? "运行中" : `${status}${exitCode != null ? " · exit " + exitCode : ""}`;
-}
-
-async function loadAgents() {
-  const r = await fetch("/api/agents"); const data = await r.json();
-  agents = data.agents;
-  $("#agent-chips").innerHTML = agents.map(a => `<span class="chip ${a.enabled ? 'on' : ''}" title="${esc(a.description)}">${esc(a.label)}${a.enabled ? '' : '（已停用）'}</span>`).join("");
-  const chip = $("#llm-chip");
-  chip.classList.toggle("on", data.llm_configured);
-  chip.textContent = data.llm_configured ? `LLM: ${data.llm_model}` : "LLM 未配置（@前缀模式）";
-}
-
-let lastMsgId = 0;  // 增量轮询水位：只拉取比这更新的消息（含事件产出）
-let lastLocal = null;  // 刚发送的本地用户气泡：{bubble, raw}，用于轮询绑定落库 id 防重复渲染
-const HISTORY_PAGE_SIZE = 30;
+let archivedMode = false;
+let currentModalTopic = null;
+let allMessages = [];
 let nextBeforeId = null;
-let historyReady = false;
-let historyLoading = false;
+let hasMoreHistory = false;
+let pendingFiles = [];
+let dismissedTodos = new Set(JSON.parse(localStorage.getItem("xm_dismissed_todos") || "[]"));
 
-function renderMessage(m, target = list) {
-  // 先渲染消息气泡，执行卡片跟随其后（"提问 → 执行过程 → 回答"的阅读顺序）
-  const bubble = m.role === "user" ? addUserBubble(m.content, m.id, m.channel, target, m.created_at)
-                                   : addAssistantBubble(m.content, m.agent_name, m.id, m.channel, target, m.created_at);
-  // 输出层：消息带附件时渲染下载链接（/files/<token>）
-  if ((m.attachments || []).length && bubble) {
-    const att = document.createElement("div"); att.className = "att-link";
-    att.innerHTML = "📎 " + m.attachments.map(a =>
-      `<a href="${esc(a.url)}" download="${esc(a.filename)}">${esc(a.filename)}</a>`).join("");
-    bubble.appendChild(att);
-  }
-  for (const run of (m.runs || [])) {
-    const el = addRunCard({ run_id: run.id, agent: run.agent_name, command: run.command, cwd: run.cwd }, target);
-    const pre = el.querySelector("pre"); pre.textContent = run.output || "";
-    setRunStatus(el, run.status, run.duration_ms, run.exit_code);
-    if (run.status === "done") { el.querySelector("details").open = false; }
-  }
+// 头像下拉菜单
+const avatarBtn = document.getElementById("avatar-btn");
+const avatarMenu = document.getElementById("avatar-menu");
+avatarBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  avatarMenu.classList.toggle("open");
+});
+document.addEventListener("click", () => avatarMenu.classList.remove("open"));
+function closeMenu() { avatarMenu.classList.remove("open"); }
+
+// 抽屉控制
+function openDrawer() {
+  document.getElementById("drawer-mask").classList.add("open");
+  document.getElementById("chat-drawer").classList.add("open");
+  const body = document.getElementById("drawer-msg-list");
+  body.scrollTop = body.scrollHeight;
+}
+function closeDrawer() {
+  document.getElementById("drawer-mask").classList.remove("open");
+  document.getElementById("chat-drawer").classList.remove("open");
 }
 
-async function loadHistory() {
-  const firstPage = !historyReady;
-  if (historyLoading || (!firstPage && nextBeforeId === null)) return;
-  historyLoading = true;
-  historyStatus.disabled = true;
-  historyStatus.textContent = "加载中…";
-  try {
-    const cursor = firstPage ? "" : `&before_id=${nextBeforeId}`;
-    const r = await fetch(`/api/history?session_id=${SESSION}&limit=${HISTORY_PAGE_SIZE}${cursor}`);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const data = await r.json();
-    const batch = document.createDocumentFragment();
-    for (const m of data.messages) renderMessage(m, batch);
+function escapeHtml(s) {
+  return String(s || "").replace(/[&<>"']/g, m => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+  }[m]));
+}
 
-    // 等响应回来再记录位置；用户可能已滚动，期间也可能有实时消息到达。
-    const heightBefore = chat.scrollHeight;
-    const topBefore = chat.scrollTop;
-    historyStatus.after(batch);
-    scheduleTimeline();
-    nextBeforeId = data.has_more ? data.next_before_id : null;
-    historyStatus.textContent = nextBeforeId !== null ? "加载更早消息"
-      : data.has_more === undefined ? "服务更新后可加载更早消息" : "已到最早的消息";
-    historyStatus.disabled = nextBeforeId === null;
+function renderInlineMd(text) {
+  let s = escapeHtml(text);
+  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  return s;
+}
 
-    if (firstPage) {
-      lastMsgId = data.messages.at(-1)?.id ?? 0;
-      historyReady = true;
-      $("#send").disabled = false;
-      if (!data.messages.length) note("新对话。试试：@codebuddy 在 workspace 写个输出当前时间的脚本并运行");
-      scroll();
-      restoreTasks();
-      if (!startStream()) setInterval(pollNewMessages, 4000);
-    } else {
-      setScrollTop(topBefore + chat.scrollHeight - heightBefore);
+function renderMarkdown(md) {
+  const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+  let html = "";
+  let inCode = false;
+  let codeBuf = [];
+  let inUl = false;
+  const closeUl = () => { if (inUl) { html += "</ul>"; inUl = false; } };
+
+  for (const raw of lines) {
+    const t = raw.trim();
+    if (t.startsWith("```")) {
+      closeUl();
+      if (!inCode) {
+        inCode = true;
+        codeBuf = [];
+      } else {
+        html += `<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`;
+        inCode = false;
+      }
+      continue;
     }
-  } catch {
-    historyStatus.textContent = "历史消息加载失败，点击重试";
-    historyStatus.disabled = false;
-  } finally {
-    historyLoading = false;
-  }
-}
-
-historyStatus.onclick = loadHistory;
-chat.addEventListener("scroll", () => {
-  const top = chat.scrollTop;
-  if (top < lastScrollTop && top <= 64 && nextBeforeId !== null) loadHistory();
-  lastScrollTop = top;
-  scheduleActive();
-}, { passive: true });
-chat.addEventListener("wheel", e => {
-  // 窗口很高时首屏可能没有滚动条，向上滚轮也应能翻页。
-  if (e.deltaY < 0 && chat.scrollTop === 0 && nextBeforeId !== null) loadHistory();
-}, { passive: true });
-
-// 新消息统一入口：更新水位 → 去重 → 渲染（SSE 与轮询兜底共用）
-function handleIncoming(m) {
-  lastMsgId = Math.max(lastMsgId, m.id);
-  // 去重：该消息已渲染过（按落库 id），或就是刚发送的那条本地气泡（按内容匹配绑定 id）
-  if (m.id && list.querySelector(`.msg[data-mid="${m.id}"]`)) return;
-  if (m.role === "user" && lastLocal && !lastLocal.bubble.dataset.mid
-      && lastLocal.raw === m.content) {
-    lastLocal.bubble.dataset.mid = m.id;
-    return;
-  }
-  const follow = nearBottom();
-  renderMessage(m);
-  scheduleTimeline();
-  if (follow) scroll();
-}
-
-// 事件产出的新消息（任务完成钩子汇报、静默跳过的不存在）经增量轮询进入线程
-async function pollNewMessages() {
-  if (polling) return;
-  polling = true;
-  try {
-    const r = await fetch(`/api/messages?session_id=${SESSION}&after_id=${lastMsgId}`);
-    const data = await r.json();
-    for (const m of (data.messages || [])) handleIncoming(m);
-  } catch {}
-  polling = false;
-}
-
-// SSE 实时推送（优先）：/api/stream 每秒检查服务端增量，新消息即时下发。
-// EventSource 断线自动重连（旧 after_id 重投由 id 去重兜底）；彻底失败退回轮询。
-let sse = null;
-let pollFallback = null;
-function startStream() {
-  if (!window.EventSource) return false;
-  try {
-    sse = new EventSource(`/api/stream?session_id=${SESSION}&after_id=${lastMsgId}`);
-  } catch { return false; }
-  sse.onmessage = (e) => {
-    try { handleIncoming(JSON.parse(e.data)); } catch {}
-  };
-  sse.onerror = () => {
-    if (sse && sse.readyState === EventSource.CLOSED) {  // 重连放弃 → 轮询兜底
-      sse = null;
-      if (!pollFallback) pollFallback = setInterval(pollNewMessages, 4000);
+    if (inCode) { codeBuf.push(raw); continue; }
+    if (t === "---" || t === "***" || t === "___") { closeUl(); html += "<hr/>"; continue; }
+    const hm = t.match(/^(#{1,3})\s+(.*)$/);
+    if (hm) {
+      closeUl();
+      const lvl = hm[1].length;
+      html += `<h${lvl}>${renderInlineMd(hm[2])}</h${lvl}>`;
+      continue;
     }
-  };
-  return true;
+    if (t.startsWith("> ")) {
+      closeUl();
+      html += `<blockquote>${renderInlineMd(t.slice(2))}</blockquote>`;
+      continue;
+    }
+    if (t.startsWith("- ") || t.startsWith("* ")) {
+      if (!inUl) { html += "<ul>"; inUl = true; }
+      html += `<li>${renderInlineMd(t.slice(2))}</li>`;
+      continue;
+    }
+    closeUl();
+    if (t) {
+      html += `<p>${renderInlineMd(raw)}</p>`;
+    }
+  }
+  closeUl();
+  if (inCode) html += `<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`;
+  return html || "<p>(暂无内容)</p>";
 }
 
-function errorNote(text) {
-  const el = document.createElement("div"); el.className = "error-bubble";
-  const follow = nearBottom();
-  el.textContent = text; list.appendChild(el); if (follow) scroll();
-}
-
-// ---------- 异步任务流：POST /api/tasks 即返回，轮询拿状态，刷新可恢复 ----------
-
-const TASK_STATUS_TEXT = { pending: "排队中", running: "执行中", retrying: "失败待重试",
-                           done: "完成", failed: "失败", cancelled: "已取消" };
-
-function addTaskCard(t) {
-  const el = document.createElement("div"); el.className = "task-card"; el.dataset.taskId = t.id;
-  el.innerHTML = `<div class="head"><span class="name">任务</span>
-    <span class="status st-${esc(t.status)}">${TASK_STATUS_TEXT[t.status] || t.status}</span>
-    <span class="tid" title="点击复制完整 task_id">${esc(t.id.slice(0, 8))}…</span>
-    <span class="cmd"></span></div>
-    <details><summary>详情 / 取消</summary>
-      <div class="task-body">
-        <div class="task-err"></div>
-        <button class="mini cancel-btn">取消任务</button>
+// 1. 加载小满记事本（按最新更新倒序，纵向展示完整内容）
+async function loadNotebook() {
+  const kw = document.getElementById("nb-search").value.trim();
+  const url = `/api/notebook/topics?keyword=${encodeURIComponent(kw)}&archived=${archivedMode}&limit=100`;
+  try {
+    const resp = await fetch(url);
+    const data = await resp.json();
+    const topics = data.topics || [];
+    document.getElementById("nb-count").textContent = archivedMode ? (data.archived_count || 0) : (data.active_count || 0);
+    const grid = document.getElementById("nb-grid");
+    const toc = document.getElementById("nb-toc");
+    if (!topics.length) {
+      toc.innerHTML = `<div class="empty-tip" style="padding:16px 6px;">暂无目录</div>`;
+      grid.innerHTML = `<div class="empty-tip">${archivedMode ? "暂无已归档事项" : "暂无进行中的记事本事项，给小满发条消息试试吧"}</div>`;
+      return;
+    }
+    toc.innerHTML = topics.map((t, idx) => `
+      <button class="toc-item ${idx === 0 ? "active" : ""}" id="toc-${idx}" onclick="jumpToTopic(${idx})">
+        <span>${escapeHtml(t.title || t.topic_key)}</span>
+        <span class="toc-time">${escapeHtml((t.updated_at || "").slice(5, 16))}</span>
+      </button>
+    `).join("");
+    // 并发拉取前 20 条主题的完整 Markdown 正文以便直接纵向阅读
+    const details = await Promise.all(
+      topics.map((t, idx) =>
+        idx < 20
+          ? fetch(`/api/notebook/topic?key=${encodeURIComponent(t.topic_key)}`)
+              .then(r => r.json()).then(d => d.markdown || t.latest || "").catch(() => t.latest || "")
+          : Promise.resolve(t.latest || "")
+      )
+    );
+    grid.innerHTML = topics.map((t, idx) => `
+      <div class="nb-card ${idx === 0 && !archivedMode ? "fresh" : ""}" id="nb-card-${idx}" onclick="openNbModal('${escapeHtml(t.topic_key)}')">
+        <div class="nb-card-head">
+          <div class="nb-title">${escapeHtml(t.title || t.topic_key)}</div>
+          <div class="nb-time">更新于 ${escapeHtml((t.updated_at || "").slice(5, 16))}</div>
+        </div>
+        <div class="nb-latest md-body">${renderMarkdown(details[idx] || "暂无内容")}</div>
+        <div class="nb-meta">
+          <span>#${escapeHtml(t.topic_key)}</span>
+          <span>点击查看/归档 →</span>
+        </div>
       </div>
-    </details>`;
-  el.querySelector(".tid").onclick = () => navigator.clipboard?.writeText(t.id);
-  el.querySelector(".cancel-btn").onclick = async () => {
-    try {
-      const r = await fetch(`/api/tasks/${t.id}`, { method: "DELETE" });
-      if (!r.ok) throw new Error((await r.json()).error || `HTTP ${r.status}`);
-    } catch (e) { errorNote("取消失败：" + e.message); }
-  };
-  const follow = nearBottom();
-  list.appendChild(el); if (follow) scroll(); return el;
-}
-function taskCard(taskId) { return list.querySelector(`.task-card[data-task-id="${taskId}"]`); }
-function setTaskStatus(el, t) {
-  const badge = el.querySelector(".status");
-  badge.className = "status st-" + t.status;
-  badge.textContent = TASK_STATUS_TEXT[t.status] || t.status;
-  const errEl = el.querySelector(".task-err");
-  errEl.textContent = t.error ? "错误：" + t.error : "";
-  if (t.status === "done" || t.status === "cancelled") el.querySelector(".cancel-btn").disabled = true;
-}
-
-function pollTask(taskId) {
-  if (pollers.has(taskId)) return;
-  let inFlight = false;   // 上一次轮询请求未返回前跳过本轮，避免重叠回调重复渲染
-  let finished = false;   // 终态只处理一次
-  const timer = setInterval(async () => {
-    if (inFlight || finished) return;
-    inFlight = true;
-    let t;
-    try {
-      const r = await fetch(`/api/tasks/${taskId}`);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      t = await r.json();
-    } catch {
-      inFlight = false;
-      return; // 网络抖动/服务重启期间静默重试
-    }
-    const el = taskCard(taskId);
-    if (el) setTaskStatus(el, t);
-    if (["done", "failed", "cancelled"].includes(t.status)) {
-      finished = true;                       // 先标记终态，防止重叠回调二次渲染
-      clearInterval(timer);
-      pollers.delete(taskId);
-      taskCard(taskId)?.remove();
-      // 回执与完成汇报都不在这里渲染：回执经 pollNewMessages 增量进入线程
-      if (t.status === "failed") {
-        errorNote("任务失败：" + (t.error || "未知错误"));
-      }
-    }
-    inFlight = false;
-  }, 1500);
-  pollers.set(taskId, timer);
-}
-
-let lastSend = { content: "", at: 0 };  // 防重复提交：3 秒内相同内容只发一次
-let pendingFiles = [];  // 待随消息上传的文件（File 对象）
-
-function renderFileChips() {
-  const box = $("#file-chips");
-  box.style.display = pendingFiles.length ? "flex" : "none";
-  box.innerHTML = pendingFiles.map((f, i) =>
-    `<span class="file-chip">📄 ${esc(f.name)}（${(f.size / 1024).toFixed(0)}KB）` +
-    `<span class="rm" data-i="${i}" title="移除">×</span></span>`).join("");
-  box.querySelectorAll(".rm").forEach(el => el.onclick = () => {
-    pendingFiles.splice(+el.dataset.i, 1); renderFileChips();
-  });
-}
-$("#upload-btn").onclick = () => $("#file-input").click();
-$("#file-input").onchange = e => {
-  pendingFiles.push(...e.target.files); e.target.value = ""; renderFileChips();
-};
-
-async function send() {
-  if (!historyReady) return;  // 等首屏水位就绪，避免乐观气泡与刚加载的历史重复
-  if (composing) return;      // IME 合成态防御：无论从哪条路径触发，合成中不发送
-  const input = $("#input");
-  const content = input.value.trim();
-  if (!content && !pendingFiles.length) return;
-  if (content && content === lastSend.content && !pendingFiles.length
-      && Date.now() - lastSend.at < 3000) return;
-  lastSend = { content, at: Date.now() };
-  input.value = ""; input.style.height = "auto"; input.style.overflowY = "hidden";
-  lastLocal = { bubble: addUserBubble(content + (pendingFiles.length
-    ? "\n\n" + pendingFiles.map(f => `📎 ${esc(f.name)}`).join("\n") : ""),
-    null, null, list, nowStamp()),
-    raw: content };
-  scroll();
-  scheduleTimeline();
-  const sendBtn = $("#send");
-  sendBtn.disabled = true;
-  try {
-    let t;
-    if (pendingFiles.length) {
-      // 附件走 multipart：POST /api/tasks/upload（session_id/content/files）
-      const fd = new FormData();
-      fd.append("session_id", SESSION);
-      fd.append("content", content);
-      for (const f of pendingFiles) fd.append("files", f, f.name);
-      const resp = await fetch("/api/tasks/upload", { method: "POST", body: fd });
-      if (!resp.ok) {
-        let msg = `HTTP ${resp.status}`;
-        try { msg = (await resp.json()).error || msg; } catch {}
-        throw new Error(msg);
-      }
-      t = await resp.json();
-    } else {
-      const resp = await fetch("/api/tasks", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: SESSION, content }),
-      });
-      if (!resp.ok) {
-        let msg = `HTTP ${resp.status}`;
-        try { msg = (await resp.json()).error || msg; } catch {}
-        throw new Error(msg);
-      }
-      t = await resp.json();
-    }
-    addTaskCard(t);
-    pollTask(t.id);
+    `).join("");
   } catch (e) {
-    errorNote("派发失败：" + e.message);
+    document.getElementById("nb-grid").innerHTML = `<div class="empty-tip">加载失败：${escapeHtml(e.message)}</div>`;
   }
-  pendingFiles = []; renderFileChips();
-  sendBtn.disabled = false;
-  $("#input").focus();
 }
 
-async function restoreTasks() {
-  let data;
+function jumpToTopic(idx) {
+  document.querySelectorAll(".toc-item").forEach(el => el.classList.remove("active"));
+  const tocEl = document.getElementById(`toc-${idx}`);
+  if (tocEl) tocEl.classList.add("active");
+  const card = document.getElementById(`nb-card-${idx}`);
+  if (card) {
+    card.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+function setArchivedMode(flag) {
+  archivedMode = flag;
+  document.getElementById("tab-active").classList.toggle("active", !flag);
+  document.getElementById("tab-archived").classList.toggle("active", flag);
+  loadNotebook();
+}
+
+async function openNbModal(key) {
+  const resp = await fetch(`/api/notebook/topic?key=${encodeURIComponent(key)}`);
+  const data = await resp.json();
+  if (!data.ok) return;
+  currentModalTopic = data.topic;
+  document.getElementById("modal-title").textContent = data.topic.title || data.topic.topic_key;
+  const mb = document.getElementById("modal-body");
+  mb.classList.add("md-body");
+  mb.innerHTML = renderMarkdown(data.markdown || "(暂无内容)");
+  const btn = document.getElementById("modal-archive-btn");
+  btn.textContent = data.topic.archived ? "恢复事项" : "归档事项";
+  btn.onclick = async () => {
+    const ep = data.topic.archived ? "/api/notebook/topic/restore" : "/api/notebook/topic/archive";
+    await fetch(ep, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic_key: data.topic.topic_key })
+    });
+    closeNbModal();
+    loadNotebook();
+  };
+  document.getElementById("nb-modal").classList.add("open");
+}
+function closeNbModal() { document.getElementById("nb-modal").classList.remove("open"); }
+function askAboutCurrentTopic() {
+  if (!currentModalTopic) return;
+  const input = document.getElementById("input");
+  input.value = `关于「${currentModalTopic.title || currentModalTopic.topic_key}」，`;
+  input.focus();
+  updateSendState();
+  closeNbModal();
+}
+
+// 2. 加载右侧提醒待办（仅展示由小满判断后写入的生活时效性事项 /api/reminders）
+async function loadTodos() {
   try {
-    const r = await fetch(`/api/tasks/unfinished?session_id=${SESSION}`);
-    data = await r.json();
-  } catch { return; }
-  for (const t of (data.tasks || [])) {
-    // pending 任务的用户消息尚未落库（pipeline 在开始执行时才写），需补渲染
-    if (t.status === "pending") addUserBubble(t.content, null, null, list, t.created_at);
-    addTaskCard(t);
-    pollTask(t.id);
-  }
-  scheduleTimeline();
-  if ((data.tasks || []).length) {
-    note(`已恢复 ${data.tasks.length} 个进行中的任务：任务在服务端独立执行，刷新/关闭页面不影响进度`);
+    const resp = await fetch("/api/reminders");
+    const data = await resp.json();
+    const items = data.reminders || [];
+    document.getElementById("todo-count").textContent = items.length;
+    const list = document.getElementById("todo-list");
+    if (!items.length) {
+      list.innerHTML = `<div class="empty-tip">✨ 暂无需要关注的生活时效提醒<br/><span style="font-size:12px;">小满分析短信、邮件与对话后，会将重要且有时效的生活事项自动加入这里</span></div>`;
+      return;
+    }
+    list.innerHTML = items.map(it => {
+      const tagClass = it.priority === "high" ? "sms" : "task";
+      return `
+        <div class="todo-card">
+          <div class="todo-top">
+            <span class="todo-tag ${tagClass}">${escapeHtml(it.source || "小满提醒")}</span>
+            <span class="nb-time">${it.due_at ? "⏰ " + escapeHtml(it.due_at) : escapeHtml((it.created_at || "").slice(5, 16))}</span>
+          </div>
+          <div class="nb-title" style="font-size:13px;">${escapeHtml(it.title)}</div>
+          ${it.detail ? `<div class="todo-text">${escapeHtml(it.detail)}</div>` : ""}
+          <div class="todo-actions">
+            <button class="mini-btn" onclick="completeReminder('${escapeHtml(it.id)}')">已完成</button>
+            <button class="mini-btn primary" onclick="handleTodo('帮我处理一下这个提醒：${escapeHtml(it.title)}')">让小满处理</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+  } catch (e) {
+    document.getElementById("todo-list").innerHTML = `<div class="empty-tip">加载提醒失败</div>`;
   }
 }
 
-$("#send").onclick = send;
-
-// IME 合成态防误发（macOS 拼音/日文等）：候选确认的 Enter 不应发送。
-// 三重判定：e.isComposing（标准）|| keyCode 229（合成期 keydown 的兼容码）||
-// composing 标志（compositionstart/end 维护，兜 Safari 的 isComposing 时序问题）。
-// macOS/部分浏览器里确认候选时事件顺序是 compositionend → keydown（此刻
-// isComposing 已为 false），故 compositionend 后标志位延迟一拍再复位；
-// 延迟期间若又开了新合成（compositionSeq 递增），旧定时器不误清新标志。
-let composing = false;
-let compositionSeq = 0;
-$("#input").addEventListener("compositionstart", () => { composing = true; compositionSeq++; });
-$("#input").addEventListener("compositionend", () => {
-  const seq = compositionSeq;
-  setTimeout(() => { if (seq === compositionSeq) composing = false; }, 0);
-});
-$("#input").addEventListener("keydown", e => {
-  if (e.isComposing || e.keyCode === 229 || composing) return;  // 合成中：Enter 是候选确认，不发送
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }  // Shift+Enter 走浏览器默认换行；Ctrl/Cmd+Enter 无特殊处理，行为不变
-});
-const INPUT_MAX_H = 160;  // 输入框高度上限：未触顶 overflow 隐藏（无框内滚动条），触顶后高度锁定并放开滚动
-$("#input").addEventListener("input", function () {
-  this.style.height = "auto";
-  this.style.height = Math.min(this.scrollHeight, INPUT_MAX_H) + "px";
-  this.style.overflowY = this.scrollHeight > INPUT_MAX_H ? "auto" : "hidden";
-});
-
-loadAgents();
-// 历史水位就绪后再订阅 SSE；不支持/启动失败时退回定时轮询
-// （事件产出：钩子汇报/邮件回复等增量进入线程）
-loadHistory();
-
-// ---------- 视图切换：问答 / 记事本 / 管理（同页切换，对应视图内嵌 iframe，首次切入才加载） ----------
-let adminLoaded = false;
-let notebookLoaded = false;
-function switchView(v) {
-  document.body.classList.toggle("admin-mode", v === "admin");
-  document.body.classList.toggle("notebook-mode", v === "notebook");
-  $("#tab-qa").classList.toggle("active", v === "qa");
-  $("#tab-notebook").classList.toggle("active", v === "notebook");
-  $("#tab-admin").classList.toggle("active", v === "admin");
-  $("#admin-view").style.display = v === "admin" ? "block" : "none";
-  $("#notebook-view").style.display = v === "notebook" ? "block" : "none";
-  if (v === "admin" && !adminLoaded) {
-    $("#admin-frame").src = "/admin";  // 懒加载：不动问答页首屏速度
-    adminLoaded = true;
-  }
-  if (v === "notebook" && !notebookLoaded) {
-    $("#notebook-frame").src = "/notebook";  // 懒加载
-    notebookLoaded = true;
-  }
-  if (v === "qa") { loadAgents(); $("#input").focus(); }
+async function completeReminder(id) {
+  await fetch(`/api/reminders/${encodeURIComponent(id)}/done`, { method: "POST" });
+  loadTodos();
 }
+function handleTodo(prompt) {
+  const input = document.getElementById("input");
+  input.value = prompt;
+  input.focus();
+  updateSendState();
+}
+
+// 3. 消息加载与最新消息条 + 抽屉渲染
+function renderMessages() {
+  const latest = allMessages[allMessages.length - 1];
+  if (latest) {
+    const ch = CH_LABEL[latest.channel] || latest.channel || "";
+    const who = latest.role === "user" ? `你${ch ? " · " + ch : ""}` : (latest.agent_name || "小满");
+    document.getElementById("latest-role").textContent = who;
+    const lp = document.getElementById("latest-preview");
+    lp.classList.add("md-body");
+    lp.innerHTML = renderMarkdown(latest.content || "");
+  }
+  const container = document.getElementById("drawer-msg-list");
+  container.innerHTML = allMessages.map(m => {
+    const isUser = m.role === "user";
+    const ch = CH_LABEL[m.channel] || m.channel || "";
+    const who = isUser ? "你" : (m.agent_name || "小满");
+    const atts = (m.attachments || []).map(a =>
+      `<div style="margin-top:6px;"><a href="/files/${encodeURIComponent(a.token)}" target="_blank" style="color:${isUser ? "#fff" : "#5B3FD0"}">📎 ${escapeHtml(a.orig_name || "附件")}</a></div>`
+    ).join("");
+    return `
+      <div class="msg-item ${isUser ? "user" : "assistant"}">
+        <div class="msg-meta">
+          <span>${escapeHtml(who)}</span>
+          ${ch ? `<span class="ch-pill">${escapeHtml(ch)}</span>` : ""}
+          <span>${escapeHtml((m.created_at || "").slice(11, 16))}</span>
+        </div>
+        <div class="msg-bubble md-body">${renderMarkdown(m.content || "")}${atts}</div>
+      </div>
+    `;
+  }).join("");
+  document.getElementById("load-older-btn").style.display = hasMoreHistory ? "inline-block" : "none";
+}
+
+async function loadInitialMessages() {
+  const resp = await fetch("/api/history?limit=20");
+  const data = await resp.json();
+  allMessages = data.messages || [];
+  hasMoreHistory = !!data.has_more;
+  nextBeforeId = data.next_before_id || null;
+  renderMessages();
+}
+
+async function loadOlderMessages() {
+  if (!hasMoreHistory || !nextBeforeId) return;
+  const resp = await fetch(`/api/history?limit=20&before_id=${nextBeforeId}`);
+  const data = await resp.json();
+  const older = data.messages || [];
+  const exist = new Set(allMessages.map(m => m.id));
+  allMessages = [...older.filter(m => !exist.has(m.id)), ...allMessages];
+  hasMoreHistory = !!data.has_more;
+  nextBeforeId = data.next_before_id || null;
+  renderMessages();
+}
+
+async function fetchIncrementalMessages() {
+  const lastId = allMessages.length ? allMessages[allMessages.length - 1].id : 0;
+  if (!lastId) return loadInitialMessages();
+  const resp = await fetch(`/api/messages?after_id=${lastId}&limit=50`);
+  const data = await resp.json();
+  const newly = data.messages || [];
+  if (newly.length) {
+    const exist = new Set(allMessages.map(m => m.id));
+    allMessages = [...allMessages, ...newly.filter(m => !exist.has(m.id))];
+    renderMessages();
+    // 每次小满回答或有新消息时，自动刷新记事本与提醒待办
+    loadNotebook();
+    loadTodos();
+  }
+}
+
+// 4. 输入与附件发送
+const inputEl = document.getElementById("input");
+const sendBtn = document.getElementById("send");
+const fileInput = document.getElementById("file-input");
+
+function updateSendState() {
+  sendBtn.disabled = !inputEl.value.trim() && pendingFiles.length === 0;
+}
+inputEl.addEventListener("input", () => {
+  inputEl.style.height = "auto";
+  inputEl.style.height = Math.min(inputEl.scrollHeight, 140) + "px";
+  updateSendState();
+});
+inputEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    if (!sendBtn.disabled) sendMessage();
+  }
+});
+
+document.getElementById("upload-btn").addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => {
+  pendingFiles = [...pendingFiles, ...Array.from(fileInput.files || [])];
+  fileInput.value = "";
+  renderFileChips();
+  updateSendState();
+});
+function renderFileChips() {
+  const box = document.getElementById("file-chips");
+  if (!pendingFiles.length) { box.style.display = "none"; box.innerHTML = ""; return; }
+  box.style.display = "flex";
+  box.innerHTML = pendingFiles.map((f, i) => `
+    <span class="file-chip">📎 ${escapeHtml(f.name)} <span class="rm" onclick="removeFile(${i})">×</span></span>
+  `).join("");
+}
+function removeFile(idx) {
+  pendingFiles.splice(idx, 1);
+  renderFileChips();
+  updateSendState();
+}
+
+async function sendMessage() {
+  const content = inputEl.value.trim();
+  const files = [...pendingFiles];
+  if (!content && !files.length) return;
+  inputEl.value = "";
+  inputEl.style.height = "auto";
+  pendingFiles = [];
+  renderFileChips();
+  updateSendState();
+
+  if (files.length) {
+    const fd = new FormData();
+    fd.append("content", content);
+    fd.append("channel", "web");
+    files.forEach(f => fd.append("files", f));
+    await fetch("/api/tasks/upload", { method: "POST", body: fd });
+  } else {
+    await fetch("/api/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content, channel: "web" })
+    });
+  }
+  fetchIncrementalMessages();
+}
+sendBtn.addEventListener("click", sendMessage);
+
+// 搜索防抖
+let searchTimer = null;
+document.getElementById("nb-search").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadNotebook, 250);
+});
+
+// SSE 实时订阅
+function connectStream() {
+  const es = new EventSource("/api/stream");
+  es.onmessage = () => fetchIncrementalMessages();
+  es.onerror = () => {
+    es.close();
+    setTimeout(connectStream, 3000);
+  };
+}
+
+function refreshAll() {
+  loadNotebook();
+  loadTodos();
+  loadInitialMessages();
+}
+
+refreshAll();
+connectStream();
 </script>
 </body>
 </html>

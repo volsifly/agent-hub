@@ -23,10 +23,11 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
+	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/adk/middlewares/skill"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 	"github.com/cloudwego/eino/compose"
-	"github.com/cloudwego/eino/flow/agent/react"
 	"github.com/cloudwego/eino/schema"
 
 	"xiaoman/internal/cliagent"
@@ -133,23 +134,39 @@ func (d *Dispatcher) SaveAgentsMd(content string) string {
 
 var skillNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,39}$`)
 
-// SaveSkill 创建/更新自定义 skill。
+// skill 已改为 eino 原生（adk/middlewares/skill）：skill 作为框架一等对象按
+// <name>/SKILL.md 组织，由框架注入 skill 工具并按描述渐进式展示、按需加载全文。
+// 原自研的 system prompt 手工索引拼接与 read_skill 工具已移除（见 native_skill.go）。
+
+// SaveSkill 创建/更新自定义 skill。原生 skill 要求 <name>/SKILL.md 结构，
+// 且 SKILL.md 必须以 YAML frontmatter（含 name / description）开头。
 func (d *Dispatcher) SaveSkill(name, markdown string) string {
 	if !skillNameRe.MatchString(name) {
 		return fmt.Sprintf("skill 名不合法：%s（需为 2~40 位小写字母/数字/连字符）", name)
 	}
-	if err := os.MkdirAll(d.cfg.CustomSkillsDir, 0o755); err != nil {
+	dir := filepath.Join(d.cfg.CustomSkillsDir, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "skill 目录创建失败：" + err.Error()
 	}
-	path := filepath.Join(d.cfg.CustomSkillsDir, name+".md")
-	if err := os.WriteFile(path, []byte(markdown), 0o644); err != nil {
+	path := filepath.Join(dir, "SKILL.md")
+	if err := os.WriteFile(path, []byte(ensureSkillFrontmatter(name, markdown)), 0o644); err != nil {
 		return "skill 保存失败：" + err.Error()
 	}
-	return fmt.Sprintf("skill「%s」已保存，下次事件处理即加载。", name)
+	return fmt.Sprintf("skill「%s」已保存为 %s/SKILL.md，下次事件处理即由框架按需加载。", name, name)
+}
+
+// ensureSkillFrontmatter 保证 SKILL.md 以 --- frontmatter 开头（原生 skill 的硬性要求）。
+// 模型传入的 markdown 已含 frontmatter 时逐字保留；缺失时补最小 name/description。
+func ensureSkillFrontmatter(name, markdown string) string {
+	markdown = strings.TrimSpace(markdown)
+	if strings.HasPrefix(markdown, "---") {
+		return markdown + "\n"
+	}
+	return "---\nname: " + name + "\ndescription: " + name + "\n---\n\n" + markdown + "\n"
 }
 
 // DeleteSkill 删除 data/skills/ 下的自定义 skill（严格限制在 CustomSkillsDir 内）。
-// kind: "file" 仅删 <name>.md；"dir" 仅删 <name>/ 目录；"all"（默认）删除两者中存在的项。
+// kind: "file" 仅删 <name>/SKILL.md；"dir" 仅删 <name>/ 目录；"all"（默认）删两者中存在的项。
 func (d *Dispatcher) DeleteSkill(name, kind string) string {
 	name = strings.TrimSpace(name)
 	if !skillNameRe.MatchString(name) {
@@ -165,12 +182,15 @@ func (d *Dispatcher) DeleteSkill(name, kind string) string {
 	var removed []string
 	var errs []string
 	if kind == "file" || kind == "all" {
-		filePath := filepath.Join(d.cfg.CustomSkillsDir, name+".md")
-		if _, err := os.Stat(filePath); err == nil {
-			if err := os.Remove(filePath); err != nil {
-				errs = append(errs, filePath+": "+err.Error())
-			} else {
-				removed = append(removed, name+".md")
+		// 新结构：<name>/SKILL.md；同时兼容清理迁移前残留的平铺 <name>.md。
+		for _, rel := range []string{filepath.Join(name, "SKILL.md"), name + ".md"} {
+			filePath := filepath.Join(d.cfg.CustomSkillsDir, rel)
+			if _, err := os.Stat(filePath); err == nil {
+				if err := os.Remove(filePath); err != nil {
+					errs = append(errs, filePath+": "+err.Error())
+				} else {
+					removed = append(removed, rel)
+				}
 			}
 		}
 	}
@@ -373,7 +393,9 @@ func (d *Dispatcher) agentInfoPromptSection() string {
 	return "## 可用 Agent 信息（特点 / 能力 / 用户调用偏好）\n" + strings.Join(lines, "\n")
 }
 
-// systemPrompt 组装系统提示（SYS_PROMPT + AGENTS.md + Agent 信息 + 工作区台账 + skills + 时间提醒）。
+// systemPrompt 组装系统提示（SYS_PROMPT + AGENTS.md + Agent 信息 + 工作区台账 + 时间提醒）。
+// 注意：skill 索引不再在此手工拼接——原生 skill 中间件会把 <available_skills>
+// （名称 + 描述）注入到 skill 工具描述里，由框架负责渐进式展示与按需加载。
 func (d *Dispatcher) systemPrompt() string {
 	d.EnsureCoreFiles()
 	prompt := strings.NewReplacer(
@@ -387,31 +409,6 @@ func (d *Dispatcher) systemPrompt() string {
 	}
 	if section := d.database.PromptSection(1500, d.workspaceTaskDigest); section != "" {
 		prompt += "\n\n" + section
-	}
-	// 自建 skills（data/skills/*.md 与 */SKILL.md，动态加载）
-	var skillSections []string
-	entries, _ := os.ReadDir(d.cfg.CustomSkillsDir)
-	for _, entry := range entries {
-		var path string
-		name := entry.Name()
-		if !entry.IsDir() && strings.HasSuffix(name, ".md") {
-			path = filepath.Join(d.cfg.CustomSkillsDir, name)
-		} else if entry.IsDir() {
-			p := filepath.Join(d.cfg.CustomSkillsDir, name, "SKILL.md")
-			if _, err := os.Stat(p); err == nil {
-				path = p
-			}
-		}
-		if path == "" {
-			continue
-		}
-		if b, err := os.ReadFile(path); err == nil {
-			skillSections = append(skillSections, fmt.Sprintf(
-				"### skill: %s\n\n%s", strings.TrimSuffix(name, ".md"), string(b)))
-		}
-	}
-	if len(skillSections) > 0 {
-		prompt += "\n\n# 可用 Skills（自建，按需遵循）\n\n" + strings.Join(skillSections, "\n\n")
 	}
 	return prompt
 }
@@ -445,13 +442,15 @@ func formatHistoryRow(m db.Message) string {
 	return fmt.Sprintf("[%s | %s | message_id=%d] %s: %s", m.CreatedAt, channel, m.ID, who, content)
 }
 
-// buildInput 组装模型输入：系统提示 + 跨轮记忆（历史）+ 本轮用户输入。
+// buildInput 组装本轮模型输入：跨轮记忆（历史）+ 本轮用户输入。
+// 系统提示改由 adk.ChatModelAgent 的 Instruction 承载（原生 skill 中间件在
+// BeforeAgent 里往 Instruction 追加渐进式展示说明），此处不再手工拼接。
 // excludeMessageID：本轮触发消息自身 id（已落库），排除避免重复注入。
 // imageURLs：本轮随消息附上的图片（data:image/...;base64,...），非空时本轮用户消息
 // 以多模态 content 数组发给主模型，由主模型直接识图。
 func (d *Dispatcher) buildInput(sessionID, userText string, imageURLs []string,
 	excludeMessageID *int64) []*schema.Message {
-	msgs := []*schema.Message{schema.SystemMessage(d.systemPrompt())}
+	var msgs []*schema.Message
 	if d.cfg.HistoryAutoContextEnabled && d.cfg.HistoryAutoContextMaxMessages > 0 {
 		history, err := d.database.GetRecentMessages(sessionID, d.cfg.HistoryAutoContextMaxMessages+1)
 		if err != nil {
@@ -544,27 +543,85 @@ func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (Reply, erro
 	if maxSteps <= 0 {
 		maxSteps = config.DefaultDispatcherMaxSteps
 	}
-	agent, err := react.NewAgent(ctx, &react.AgentConfig{
-		ToolCallingModel: d.model,
-		ToolsConfig:      compose.ToolsNodeConfig{Tools: tools},
-		MaxStep:          maxSteps,
+	// 原生 skill 中间件：skill 是框架一等对象（<name>/SKILL.md），由框架负责按需加载。
+	skillMW, err := skill.NewMiddleware(ctx, &skill.Config{
+		Backend: newNativeSkillBackend(d.cfg.CustomSkillsDir),
+	})
+	if err != nil {
+		return Reply{}, err
+	}
+	// MaxIterations 统计模型生成轮次；原 flow/agent/react 的 MaxStep 统计 pregel 节点
+	// 步数（一轮工具调用≈2 步），折半以保持原有有限预算（见 steps_test.go）。
+	maxIterations := maxSteps / 2
+	if maxIterations <= 0 {
+		maxIterations = 1
+	}
+	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
+		Instruction:   d.systemPrompt(),
+		Model:         d.model,
+		ToolsConfig:   adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: tools}},
+		MaxIterations: maxIterations,
+		// 默认 GenModelInput 在检测到 SessionValues 时会用 FString 格式化 Instruction，
+		// 而系统提示含大量字面量花括号（JSON 示例等）；这里原样拼接，规避误格式化。
+		GenModelInput: func(_ context.Context, instruction string, input *adk.AgentInput) ([]*schema.Message, error) {
+			msgs := make([]*schema.Message, 0, len(input.Messages)+1)
+			if instruction != "" {
+				msgs = append(msgs, schema.SystemMessage(instruction))
+			}
+			return append(msgs, input.Messages...), nil
+		},
+		Handlers: []adk.ChatModelAgentMiddleware{skillMW},
 	})
 	if err != nil {
 		return Reply{}, err
 	}
 	genCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	out, err := agent.Generate(genCtx, d.buildInput(req.SessionID, req.UserText, req.ImageURLs, req.MessageID))
+	iter := agent.Run(genCtx, &adk.AgentInput{
+		Messages: d.buildInput(req.SessionID, req.UserText, req.ImageURLs, req.MessageID),
+	})
+	// 消费完整迭代器：取最后一条非空 assistant 消息作为最终回复，并收集首个错误。
+	// 必须读到迭代器关闭，否则 adk 内部的发送 goroutine 会阻塞。
+	var lastContent string
+	var runErr error
+	for {
+		evt, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if evt == nil {
+			continue
+		}
+		if evt.Err != nil {
+			if runErr == nil {
+				runErr = evt.Err
+			}
+			continue
+		}
+		if evt.Output == nil || evt.Output.MessageOutput == nil {
+			continue
+		}
+		msg, mErr := evt.Output.MessageOutput.GetMessage()
+		if mErr != nil {
+			if runErr == nil {
+				runErr = mErr
+			}
+			continue
+		}
+		if msg != nil && msg.Role == schema.Assistant && msg.Content != "" {
+			lastContent = msg.Content
+		}
+	}
 	if req.dispatched != nil && req.dispatched.Load() {
-		if err != nil {
-			log.Printf("[dispatcher] task_id=%s 已提交定时任务，图执行随后失败: %v", req.TaskID, err)
+		if runErr != nil {
+			log.Printf("[dispatcher] task_id=%s 已提交定时任务，图执行随后失败: %v", req.TaskID, runErr)
 		}
 		return Reply{}, nil // 避免重试整轮并重复提交已交给后台的任务。
 	}
-	if err != nil {
-		return Reply{}, err
+	if runErr != nil {
+		return Reply{}, runErr
 	}
-	reply := out.Content
+	reply := lastContent
 	if n := d.cfg.LLMResultLimitChars; n > 0 && len([]rune(reply)) > n {
 		reply = string([]rune(reply)[:n])
 	}
@@ -653,19 +710,23 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		d.writeAgentsMd)
 	add1(t, err, "write_agents_md")
 	t, err = utils.InferTool("write_skill",
-		"创建或更新一个自定义 skill（markdown 含 frontmatter 描述）。保存后下次事件处理即加载。",
+		"创建或更新一个自定义 skill：写入 data/skills/<name>/SKILL.md（原生 skill 标准结构，markdown 需含 frontmatter 的 name/description；缺失会自动补最小 frontmatter）。保存后下次事件处理由框架按需加载。",
 		d.writeSkill)
 	add1(t, err, "write_skill")
 	t, err = utils.InferTool("delete_skill",
-		"删除 data/skills/ 下的自定义 skill（严格限制在技能目录内）。kind 可选 file（仅删 <name>.md）、dir（仅删 <name>/ 目录）或 all（默认，两者均删）。",
+		"删除 data/skills/ 下的自定义 skill（严格限制在技能目录内）。kind 可选 file（仅删 <name>/SKILL.md 及迁移前残留的平铺 <name>.md，保留目录）、dir（仅删 <name>/ 目录）或 all（默认，两者均删）。",
 		d.deleteSkill)
 	add1(t, err, "delete_skill")
 	t, err = utils.InferTool("run_skill_script",
 		"执行指定 skill 目录（data/skills/<skill>/）下的脚本文件（如 scripts/xxx.sh 或 xxx.py）。严格限制在对应 skill 目录内，支持传参与超时控制（默认 30 秒，上限 120 秒）。可用 unset_env 剔除会干扰脚本的环境变量（如 [\"HONGLING_TOKEN\"]）。",
 		d.runSkillScript)
 	add1(t, err, "run_skill_script")
+	// 原生 skill 由 adk/middlewares/skill 注入名为 skill 的工具，框架负责按需加载全文；
+	// 不再注册自研 read_skill。
 	t, err = utils.InferTool("self_evolve",
-		"程序级自我进化：把进化目标交给指定的 CLI agent 修改调度员自己的项目代码。",
+		"程序级自我进化：把进化目标交给指定的 CLI agent 修改调度员自己的项目代码。"+
+			"可选 agent 动态取自当前实际激活的 run_* 工具（默认 codex，用户点名 agent 时原样使用）；"+
+			"传了已下线/停用的 agent 会返回当前可用清单，请改用清单里的 agent。",
 		d.makeSelfEvolve(req))
 	add1(t, err, "self_evolve")
 	t, err = utils.InferTool("restart_self",
@@ -680,6 +741,34 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		"把本机文件作为附件发送到用户的钉钉（走钉钉媒体上传→file 消息）。只往钉钉直发，不挂回复；需要全渠道时用 attach_file。",
 		d.makeSendFile(req))
 	add1(t, err, "send_file")
+
+	// 通用本地文件工具：受限白名单（默认 ObsidianNote vault、hub data 目录和 phone-archive）。
+	// 仅绝对路径、拒绝越界/系统关键路径、限制写入大小、避开 .sync-conflict-*。
+	fileRootsDesc := strings.Join(d.cfg.FileToolRoots, "、")
+	t, err = utils.InferTool("file_read",
+		"读取白名单根目录内的本地文件全文（≤512KB，超出拒绝）。仅接受绝对路径；系统关键路径与越界路径一律拒绝，"+
+			"拒绝读 .sync-conflict-*。用于读取 Obsidian 笔记或 hub data 文件。允许根目录："+fileRootsDesc+"。",
+		d.fileRead)
+	add1(t, err, "file_read")
+	t, err = utils.InferTool("file_write",
+		"在白名单根目录内创建或整体覆写一个本地文件（单次≤"+fmt.Sprintf("%dKB", d.cfg.FileToolMaxWriteKB)+"）。"+
+			"仅绝对路径，拒绝越界/系统关键路径与 .sync-conflict-*。覆盖前先用 file_read 确认现有内容，避免误改用户笔记。"+
+			"允许根目录："+fileRootsDesc+"。",
+		d.fileWrite)
+	add1(t, err, "file_write")
+	t, err = utils.InferTool("file_append",
+		"在白名单根目录内的文件末尾追加内容（不存在则创建，单次≤"+fmt.Sprintf("%dKB", d.cfg.FileToolMaxWriteKB)+"）。"+
+			"仅绝对路径，拒绝越界/系统关键路径与 .sync-conflict-*。面向 Obsidian 碎片笔记：追加到固定笔记、"+
+			"先写日期小标题（如 ## YYYY-MM-DD）再写正文，不逐条新建文件，不触碰 .git / obsidian-git 自动提交。"+
+			"允许根目录："+fileRootsDesc+"。",
+		d.fileAppend)
+	add1(t, err, "file_append")
+	t, err = utils.InferTool("list_dir",
+		"列出白名单根目录内某个目录的文件与子目录（名称/类型/大小，跳过 .sync-conflict-*）。"+
+			"仅绝对路径，拒绝越界与系统关键路径。允许根目录："+fileRootsDesc+"。",
+		d.listDir)
+	add1(t, err, "list_dir")
+
 	t, err = utils.InferTool("schedule_list", "列出周期任务及启用状态。", d.makeScheduleList())
 	add1(t, err, "schedule_list")
 	if req.AllowScheduleChanges {
@@ -699,6 +788,7 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 			"应在以下时机自动调用，不要等用户要求——①用户提出新事项/新需求时：立即建档（新 topic_key + title，写清用户交代的目标）；"+
 			"②每次派发任务后：补一条总结（派给了谁、要做什么）；③拿到阶段性进展时：写当前状态与结论；"+
 			"④任务完成或失败时：写最终结果与关键产出；⑤被打断/叫停/恢复时：写清当前停在哪、下一步。"+
+			"每次写入必须根据当前内容的实际语义传入 status：开始任务或推进中填 in_progress，任务处理完成填 done，任务中断/失败/异常填 error。"+
 			"只写结果总结，不要写过程流水账；同一件事从头到尾必须用同一个 topic_key，可在网页「记事本」页签回溯。"+
 			"对已归档主题追加会正常写入且不改变其归档状态（只有显式恢复才回到默认列表）。",
 		d.notebookWrite)
@@ -744,13 +834,8 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		"pi":          "后台提交编码任务给本机 pi coding agent CLI 执行（直接 CLI 接入，默认 GLM Coding Plan 套餐的 glm-5.3-flash；完成回报会回显实际生效模型）（立即返回，完成后由完成事件汇报）。适合代码生成、工程实现与多步骤任务。",
 		"antigravity": "后台提交编码任务给本机 Google Antigravity CLI agent（agy，经 ACP / Agent Client Protocol 接入，spawn `agy acp`）执行（立即返回，完成后由完成事件汇报）。默认模型跟随 agy 本机 settings.json（当前 Gemini 4 Neon (Low)），额度走 Google/Gemini 账号、不占 GLM Coding Plan / DeepSeek / MOSS；适合代码生成、工程实现与多步骤任务。",
 	}
-	for _, name := range []string{"codex", "claude", "codebuddy", "opcnode", "omp", "pi", "antigravity"} {
-		if _, exists := d.cfg.AgentSpecs()[name]; !exists {
-			continue
-		}
-		if !d.cfg.AgentEnabled(name) {
-			continue
-		}
+	// 与 self_evolve 共用同一份激活 agent 来源（config.ActiveRunAgents），避免两处白名单漂移。
+	for _, name := range d.cfg.ActiveRunAgents() {
 		toolName := "run_" + name
 		if name == "claude" {
 			toolName = "run_claude_code"

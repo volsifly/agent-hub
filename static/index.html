@@ -246,7 +246,13 @@
     background: #F6F2FF;
   }
   .nb-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-  .nb-title { font-size: 15px; font-weight: 700; color: var(--text); line-height: 1.4; }
+  .nb-title { font-size: 15px; font-weight: 700; color: var(--text); line-height: 1.4; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .nb-status {
+    display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0;
+  }
+  .nb-status.in_progress { background: #F59E0B; box-shadow: 0 0 0 3px #FEF3C7; }
+  .nb-status.done { background: #16A34A; box-shadow: 0 0 0 3px #DCFCE7; }
+  .nb-status.error { background: #DC2626; box-shadow: 0 0 0 3px #FEE2E2; }
   .nb-time { font-size: 11px; color: var(--muted); white-space: nowrap; }
   .nb-latest {
     font-size: 13px;
@@ -656,7 +662,10 @@ function renderInlineMd(text) {
 }
 
 function renderMarkdown(md) {
-  const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+  let clean = String(md || "").replace(/\r\n/g, "\n");
+  clean = clean.replace(/^---\n[\s\S]*?\n---\n?/, "");
+  clean = clean.replace(/^<!--\s*status:.*?-->\s*\n?/gm, "");
+  const lines = clean.split("\n");
   let html = "";
   let inCode = false;
   let codeBuf = [];
@@ -705,6 +714,13 @@ function renderMarkdown(md) {
   return html || "<p>(暂无内容)</p>";
 }
 
+function renderStatusBadge(status) {
+  if (status === "in_progress") return '<span class="nb-status in_progress" title="进行中"></span>';
+  if (status === "done") return '<span class="nb-status done" title="已完成"></span>';
+  if (status === "error") return '<span class="nb-status error" title="错误"></span>';
+  return "";
+}
+
 // 1. 加载小满记事本（按最新更新倒序，纵向展示完整内容）
 async function loadNotebook() {
   const kw = document.getElementById("nb-search").value.trim();
@@ -723,7 +739,7 @@ async function loadNotebook() {
     }
     toc.innerHTML = topics.map((t, idx) => `
       <button class="toc-item ${idx === 0 ? "active" : ""}" id="toc-${idx}" onclick="jumpToTopic(${idx})">
-        <span>${escapeHtml(t.title || t.topic_key)}</span>
+        <span style="display:flex;align-items:center;gap:6px;">${renderStatusBadge(t.status)}<span>${escapeHtml(t.title || t.topic_key)}</span></span>
         <span class="toc-time">${escapeHtml((t.updated_at || "").slice(5, 16))}</span>
       </button>
     `).join("");
@@ -739,7 +755,7 @@ async function loadNotebook() {
     grid.innerHTML = topics.map((t, idx) => `
       <div class="nb-card ${idx === 0 && !archivedMode ? "fresh" : ""}" id="nb-card-${idx}" onclick="openNbModal('${escapeHtml(t.topic_key)}')">
         <div class="nb-card-head">
-          <div class="nb-title">${escapeHtml(t.title || t.topic_key)}</div>
+          <div class="nb-title">${renderStatusBadge(t.status)}<span>${escapeHtml(t.title || t.topic_key)}</span></div>
           <div class="nb-time">更新于 ${escapeHtml((t.updated_at || "").slice(5, 16))}</div>
         </div>
         <div class="nb-latest md-body">${renderMarkdown(details[idx] || "暂无内容")}</div>

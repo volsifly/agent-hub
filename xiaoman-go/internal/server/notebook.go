@@ -39,6 +39,7 @@ func notebookTopicView(t notebook.Topic) map[string]any {
 		"path":       t.Path,
 		"updated_at": t.UpdatedAt,
 		"latest":     t.Latest,
+		"status":     t.Status,
 		"archived":   t.Archived,
 	}
 }
@@ -78,6 +79,11 @@ func (s *Server) handleNotebookEntryCreate(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		errJSON(w, 500, err.Error())
 		return
+	}
+	if strings.TrimSpace(req.Status) != "" {
+		if updated, serr := s.notebookStore().SetStatus(req.TopicKey, req.Status); serr == nil && updated != nil {
+			tp = updated
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "topic": notebookTopicView(*tp)})
 }

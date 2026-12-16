@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -476,7 +477,7 @@ func (d *Dispatcher) writeSkill(_ context.Context, args writeSkillArgs) (string,
 
 type deleteSkillArgs struct {
 	Name string `json:"name" jsonschema:"要删除的 skill 名（2~40 位小写字母/数字/连字符）"`
-	Kind string `json:"kind,omitempty" jsonschema:"删除范围：file（仅删平铺 <name>.md）、dir（仅删目录 <name>/）、all（默认，两者均删）"`
+	Kind string `json:"kind,omitempty" jsonschema:"删除范围：file（仅删 <name>/SKILL.md 及迁移前残留的平铺 <name>.md，保留目录）、dir（仅删目录 <name>/）、all（默认，两者均删）"`
 }
 
 func (d *Dispatcher) deleteSkill(_ context.Context, args deleteSkillArgs) (string, error) {
@@ -501,7 +502,7 @@ const selfEvolveBrief = `## 项目简报（你要修改的就是这个项目：A
 
 xiaoman-go 是事件驱动的 CLI agent 调度器（Go + cloudwego/eino ReAct + net/http + modernc sqlite）。
 用户在网页对话框发消息 → 异步任务队列 → 调度员判断后把任务后台提交给
-本机 codex/codebuddy/opcnode 执行 → 完成钩子事件触发汇报。
+本机 CLI coding agent 执行 → 完成钩子事件触发汇报。
 
 关键文件（都在 xiaoman-go/ 下）：
 - cmd/xiaoman/main.go：入口（含 hook-runner / restart-check 子命令）
@@ -518,22 +519,46 @@ xiaoman-go 是事件驱动的 CLI agent 调度器（Go + cloudwego/eino ReAct + 
 安全规则：
 - 只改与进化目标直接相关的代码，保持既有对外接口（API 路由、表结构）兼容
 - 改完必须运行 go build ./... 与 go vet ./... 验证编译
+- 【关键】验证编译通过后，必须执行 cd xiaoman-go && go build -o bin/xiaoman ./cmd/xiaoman
+  真正重建可被 pm2 拉起的二进制：go build ./... 只做编译检查，不会更新 bin/xiaoman，
+  仅靠它 service 重启后仍跑旧二进制，代码改动（含新增调度员工具）不会生效。
+  重建时先备份旧 bin/xiaoman，构建到临时文件后原子替换，不要自行 pm2 restart。
 - 不要删除或绕过权限护栏；不要动 .env 与用户数据目录 data/
 `
 
 type selfEvolveArgs struct {
 	Goal  string `json:"goal" jsonschema:"要实现的进化目标，一句话到一段话，如\"给任务队列加并发上限参数\""`
-	Agent string `json:"agent" jsonschema:"执行修改的 CLI agent，默认 codex，可选 codex / codebuddy / opcnode"`
+	Agent string `json:"agent" jsonschema:"执行修改的 CLI agent，默认 codex；可选范围动态取自当前实际激活的 run_* 工具（拒绝在工具返回值中列出的已下线/停用 agent）。用户显式点名谁就用谁。"`
+}
+
+// selfEvolveAgents 从当前实际激活的 run_* 工具动态派生可选 agent。
+// 唯一来源是 config.ActiveRunAgents；已下线的 opcnode 不再作为程序自进化可选 agent
+// （用户显式点名 opcnode 做普通任务仍走 run_opcnode，不受此处限制）。
+func (d *Dispatcher) selfEvolveAgents() []string {
+	active := d.cfg.ActiveRunAgents()
+	out := make([]string, 0, len(active))
+	for _, name := range active {
+		if name == "opcnode" { // 已下线：不再允许承接 self_evolve
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 func (d *Dispatcher) makeSelfEvolve(req HandleRequest) func(context.Context, selfEvolveArgs) (string, error) {
 	return func(_ context.Context, args selfEvolveArgs) (string, error) {
-		agent := args.Agent
+		allowed := d.selfEvolveAgents()
+		agent := strings.TrimSpace(args.Agent)
 		if agent == "" {
-			agent = "codex"
+			agent = "codex" // 保持原默认路径；用户显式点名则原样使用
+			if !slices.Contains(allowed, agent) && len(allowed) > 0 {
+				agent = allowed[0] // codex 停用时回退到第一个可用 agent
+			}
 		}
-		if agent != "codex" && agent != "codebuddy" && agent != "opcnode" {
-			return fmt.Sprintf("不支持的 agent：%s（可选 codex / codebuddy / opcnode）", agent), nil
+		if !slices.Contains(allowed, agent) {
+			return fmt.Sprintf("不支持的 agent：%s（当前可用：%s；已下线/停用 agent 请改派其他工具）",
+				agent, strings.Join(allowed, " / ")), nil
 		}
 		// 额度预检（quota_guard）：codex 额度耗尽时拒绝委派
 		if allowed, reason := d.engine.CheckQuotaDispatch(agent); !allowed {
@@ -541,8 +566,9 @@ func (d *Dispatcher) makeSelfEvolve(req HandleRequest) func(context.Context, sel
 		}
 		task := fmt.Sprintf("%s\n\n## 本次进化目标\n%s\n\n## 完成标准\n"+
 			"1. 修改完成后必须运行 go build ./... 与 go vet ./... 验证编译；\n"+
-			"2. 在输出末尾列出修改的文件与改动要点；\n"+
-			"3. 不要重启服务（由调度员决定何时重启生效）。", selfEvolveBrief, args.Goal)
+			"2. 【生效必需】再执行 go build -o bin/xiaoman ./cmd/xiaoman 重建二进制：go build ./... 只检查编译、不会更新 bin/xiaoman，漏掉这步则重启后仍跑旧二进制、改动不生效；重建后可用 `xiaoman tools-list` 核对工具清单；\n"+
+			"3. 在输出末尾列出修改的文件与改动要点；\n"+
+			"4. 不要重启服务（由调度员决定何时重启生效）。", selfEvolveBrief, args.Goal)
 		if _, err := d.engine.ScheduleCLIAgent(agent, task, req.SessionID, req.MessageID,
 			req.TaskID, d.cfg.BaseDir, "", "", "queue", ""); err != nil {
 			return "派发失败：" + err.Error(), nil
@@ -907,6 +933,7 @@ type notebookWriteArgs struct {
 	TopicKey string `json:"topic_key" jsonschema:"主题稳定标识（slug），同一件事从头到尾必须用同一个 key（如 codexapp-password-fix），禁止同一事项换 key 重复建档"`
 	Title    string `json:"title" jsonschema:"主题标题（新事项建档时提供；已有主题追加时留空保留原值）"`
 	Summary  string `json:"summary" jsonschema:"结果总结：这次推进后现在是什么状态/结论/最终改法，写结论不写过程流水账"`
+	Status   string `json:"status" jsonschema:"必填，请根据本次内容语义判断该事项当前状态：in_progress（开始任务或推进中）、done（任务处理完毕）、error（任务中断、失败或有异常需处理）"`
 }
 
 // notebookWrite 向 data/notebook/<topic_key>.md 追加一条带时间戳的结果总结
@@ -925,8 +952,13 @@ func (d *Dispatcher) notebookWrite(_ context.Context, args notebookWriteArgs) (s
 	if err != nil {
 		return "记事本写入失败：" + err.Error(), nil
 	}
-	return fmt.Sprintf("已记入记事本：主题「%s」（topic_key=%s，更新 %s）新增一条结果总结。文件：%s。同一事项请继续使用同一 topic_key。",
-		tp.Title, tp.Key, tp.UpdatedAt, tp.Path), nil
+	if strings.TrimSpace(args.Status) != "" {
+		if updated, serr := store.SetStatus(key, args.Status); serr == nil && updated != nil {
+			tp = updated
+		}
+	}
+	return fmt.Sprintf("已记入记事本：主题「%s」（topic_key=%s，状态=%s，更新 %s）新增一条结果总结。文件：%s。同一事项请继续使用同一 topic_key。",
+		tp.Title, tp.Key, tp.Status, tp.UpdatedAt, tp.Path), nil
 }
 
 type notebookListArgs struct {

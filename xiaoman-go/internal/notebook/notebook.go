@@ -37,6 +37,27 @@ const timeLayout = "2006-01-02 15:04"
 // tsHeaderRe 匹配记录段头：## YYYY-MM-DD HH:MM。
 var tsHeaderRe = regexp.MustCompile(`^##\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})`)
 
+// statusCommentRe 兼容旧版注释行：<!-- status: in_progress|done|error -->。
+var statusCommentRe = regexp.MustCompile(`(?m)^<!--\s*status:\s*([a-zA-Z_]+)\s*-->\s*\n?`)
+
+// yamlFrontmatterRe 匹配文件开头标准 YAML Frontmatter（--- ... ---）。
+var yamlFrontmatterRe = regexp.MustCompile(`(?s)^---\n(.*?)\n---\n?`)
+var yamlStatusLineRe = regexp.MustCompile(`(?m)^status:\s*([a-zA-Z_]+)\s*$`)
+
+// NormalizeStatus 归一化主题状态值（in_progress / done / error），不识别返回空串。
+func NormalizeStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "in_progress", "running", "active", "doing", "进行中":
+		return "in_progress"
+	case "done", "completed", "finished", "已完成", "完成":
+		return "done"
+	case "error", "failed", "interrupted", "aborted", "错误", "失败", "中断", "异常":
+		return "error"
+	default:
+		return ""
+	}
+}
+
 // ErrNotFound 主题文件不存在。
 var ErrNotFound = errors.New("notebook topic not found")
 
@@ -101,6 +122,7 @@ type Topic struct {
 	Path      string `json:"path"`
 	UpdatedAt string `json:"updated_at"`
 	Latest    string `json:"latest"`
+	Status    string `json:"status"`   // in_progress | done | error | ""
 	Archived  bool   `json:"archived"` // true = 已归档（文件在 archive/ 子目录）
 }
 
@@ -432,6 +454,13 @@ func (s *Store) parse(key, path, content string, archived bool) (Topic, error) {
 			break // 首个非空行不是标题行则保持缺省
 		}
 	}
+	if fm := yamlFrontmatterRe.FindStringSubmatch(content); fm != nil {
+		if sm := yamlStatusLineRe.FindStringSubmatch(fm[1]); sm != nil {
+			t.Status = NormalizeStatus(sm[1])
+		}
+	} else if m := statusCommentRe.FindStringSubmatch(content); m != nil {
+		t.Status = NormalizeStatus(m[1])
+	}
 	if sections := splitSections(content); len(sections) > 0 {
 		last := sections[len(sections)-1]
 		if last.ts != "" {
@@ -470,6 +499,44 @@ func splitSections(content string) []section {
 		out = append(out, *cur)
 	}
 	return out
+}
+
+// SetStatus 更新主题的语义状态（in_progress / done / error），以标准 YAML Frontmatter 持久化在文件头。
+func (s *Store) SetStatus(topicKey, rawStatus string) (*Topic, error) {
+	st := NormalizeStatus(rawStatus)
+	if st == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path, archived := s.locate(topicKey)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	content := statusCommentRe.ReplaceAllString(string(b), "")
+	if fm := yamlFrontmatterRe.FindStringSubmatchIndex(content); fm != nil {
+		block := content[fm[2]:fm[3]]
+		if yamlStatusLineRe.MatchString(block) {
+			block = yamlStatusLineRe.ReplaceAllString(block, "status: "+st)
+		} else {
+			block = strings.TrimRight(block, "\n") + "\nstatus: " + st
+		}
+		content = "---\n" + block + "\n---\n" + strings.TrimLeft(content[fm[1]:], "\n")
+	} else {
+		content = fmt.Sprintf("---\nstatus: %s\n---\n%s", st, strings.TrimLeft(content, "\n"))
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return nil, err
+	}
+	tp, err := s.parse(SanitizeKey(topicKey), path, content, archived)
+	if err != nil {
+		return nil, err
+	}
+	return &tp, nil
 }
 
 // replaceTitle 替换首行 "# 标题"；无首行标题时插到最前。

@@ -103,6 +103,10 @@ func TestNotebookAPIFullFlow(t *testing.T) {
 	if !strings.Contains(md, "验收通过") || !strings.Contains(md, "浅色卡片") {
 		t.Fatalf("md should contain both summaries, md:\n%s", md)
 	}
+	// 写入侧倒序：后写入的「验收通过」必须在先写入的「浅色卡片」之前
+	if strings.Index(md, "验收通过") > strings.Index(md, "浅色卡片") {
+		t.Fatalf("newest entry should appear before older entry in md:\n%s", md)
+	}
 
 	// 4. 列表：最新一句结论 + 更新时间
 	code, resp = notebookDo(t, h, http.MethodGet, "/api/notebook/topics?limit=50", nil)

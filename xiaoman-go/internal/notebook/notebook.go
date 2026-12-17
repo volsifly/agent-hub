@@ -34,8 +34,23 @@ const maxSummaryRunes = 20000
 // timeLayout 记录段时间戳格式：YYYY-MM-DD HH:MM。
 const timeLayout = "2006-01-02 15:04"
 
-// tsHeaderRe 匹配记录段头：## YYYY-MM-DD HH:MM。
-var tsHeaderRe = regexp.MustCompile(`^##\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})`)
+// tsHeaderRe 匹配记录段头：## YYYY-MM-DD HH:MM 或 ## YYYY-MM-DD。
+var tsHeaderRe = regexp.MustCompile(`^##[ \t]+(\d{4}-\d{2}-\d{2}(?:[ \t]+\d{2}:\d{2})?)`)
+
+// bareTsHeaderRe 匹配由 Append 生成的纯时间戳记录段头：## YYYY-MM-DD HH:MM。
+var bareTsHeaderRe = regexp.MustCompile(`^##[ \t]+(\d{4}-\d{2}-\d{2}[ \t]+\d{2}:\d{2})[ \t]*$`)
+
+// dateEntryHeaderRe 匹配以日期开头的条目二级标题（## YYYY-MM-DD...）。
+var dateEntryHeaderRe = regexp.MustCompile(`^##[ \t]+\d{4}-\d{2}-\d{2}`)
+
+// conclusionHeaderRe 匹配结论块二级标题（如 ## 结论、## 结论（整个事项）、## 结论：...）。
+var conclusionHeaderRe = regexp.MustCompile(`^##[ \t]+结论(?:$|[ \t（(：:·—-])`)
+
+// h2HeaderRe 匹配任意二级标题。
+var h2HeaderRe = regexp.MustCompile(`^##[ \t]+`)
+
+// fenceMarkerRe 匹配 Markdown 围栏代码块起止标记（``` 或 ~~~）。
+var fenceMarkerRe = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 
 // statusCommentRe 兼容旧版注释行：<!-- status: in_progress|done|error -->。
 var statusCommentRe = regexp.MustCompile(`(?m)^<!--\s*status:\s*([a-zA-Z_]+)\s*-->\s*\n?`)
@@ -150,8 +165,10 @@ func (s *Store) locate(topicKey string) (path string, archived bool) {
 	return p, false
 }
 
-// Append 追加一条带时间戳的结果总结；文件不存在则先建档（首行 # 标题，
+// Append 写入一条带时间戳的结果总结（写入侧倒序：新条目插到 "## 结论" 块之后、
+// 第一条已有日期条目之前，使最新条目始终位于最上方）；文件不存在则先建档（首行 # 标题，
 // title 缺省用 topic_key）。title 在已存在文件上会更新首行标题（提供时）。
+// 已归档主题在原位（archive/ 内）写入，不移动、不取消归档。
 func (s *Store) Append(topicKey, title, summary string) (*Topic, error) {
 	key := strings.TrimSpace(topicKey)
 	if key == "" {
@@ -167,7 +184,7 @@ func (s *Store) Append(topicKey, title, summary string) (*Topic, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// 已归档主题也在原位（archive/ 内）追加，不移动、不取消归档
+	// 已归档主题也在原位（archive/ 内）写入，不移动、不取消归档
 	p, archived := s.locate(key)
 	var content string
 	if data, err := os.ReadFile(p); err == nil {
@@ -184,14 +201,8 @@ func (s *Store) Append(topicKey, title, summary string) (*Topic, error) {
 	} else if t := strings.TrimSpace(title); t != "" {
 		content = replaceTitle(content, t)
 	}
-	// 保证段与段之间恰好一个空行
-	if !strings.HasSuffix(content, "\n") {
-		content += "\n"
-	}
-	if !strings.HasSuffix(content, "\n\n") {
-		content += "\n"
-	}
-	content += "## " + time.Now().Format(timeLayout) + "\n" + summary + "\n\n"
+	heading := "## " + time.Now().Format(timeLayout)
+	content = insertEntry(content, heading, summary)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
 	}
@@ -203,6 +214,83 @@ func (s *Store) Append(topicKey, title, summary string) (*Topic, error) {
 		return nil, err
 	}
 	return &tp, nil
+}
+
+// insertEntry 将新条目插入到 "## 结论" 块结束之后、第一条已有日期条目之前（最新条目在最上）。
+// 跳过围栏代码块内部的 "## ..." 行，保持标题、frontmatter、结论块及其它内容原位不动，
+// 不修改 summary 正文内容和格式。
+func insertEntry(content, heading, summary string) string {
+	norm := strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(norm, "\n")
+
+	firstDateIdx := -1
+	conclusionIdx := -1
+	conclusionEndIdx := -1
+	var fenceChar byte
+	fenceLen := 0
+
+	for i, line := range lines {
+		if m := fenceMarkerRe.FindStringSubmatch(line); m != nil {
+			marker := m[1]
+			rest := strings.TrimSpace(m[2])
+			if fenceLen > 0 {
+				if marker[0] == fenceChar && len(marker) >= fenceLen && rest == "" {
+					fenceChar = 0
+					fenceLen = 0
+				}
+				continue
+			}
+			fenceChar = marker[0]
+			fenceLen = len(marker)
+			continue
+		}
+		if fenceLen > 0 {
+			continue
+		}
+		if firstDateIdx == -1 && dateEntryHeaderRe.MatchString(line) {
+			firstDateIdx = i
+			break
+		}
+		if conclusionIdx == -1 && conclusionHeaderRe.MatchString(line) {
+			conclusionIdx = i
+			continue
+		}
+		if conclusionIdx != -1 && conclusionEndIdx == -1 && h2HeaderRe.MatchString(line) {
+			conclusionEndIdx = i
+		}
+	}
+
+	insertIdx := len(lines)
+	switch {
+	case firstDateIdx != -1:
+		insertIdx = firstDateIdx
+	case conclusionIdx != -1:
+		if conclusionEndIdx != -1 {
+			insertIdx = conclusionEndIdx
+		} else {
+			insertIdx = len(lines)
+		}
+	}
+
+	entry := heading + "\n" + summary
+	before := strings.TrimRight(strings.Join(lines[:insertIdx], "\n"), "\n")
+	after := strings.TrimLeft(strings.Join(lines[insertIdx:], "\n"), "\n")
+
+	var out string
+	switch {
+	case before == "" && after == "":
+		out = entry + "\n\n"
+	case before == "":
+		out = entry + "\n\n" + after
+	case after == "":
+		out = before + "\n\n" + entry + "\n\n"
+	default:
+		out = before + "\n\n" + entry + "\n\n" + after
+	}
+	if !strings.HasSuffix(out, "\n") {
+		out += "\n"
+	}
+	return out
 }
 
 // SetTitle 更新主题标题（首行 # 行）。主题不存在返回 ErrNotFound。
@@ -433,9 +521,10 @@ func (s *Store) listDir(dir, keyword string, limit int, archived bool) ([]Topic,
 	return out, nil
 }
 
-// parse 从文件内容解析主题元信息。updated_at 取最后一段记录时间，
-// 无记录段时间戳时回退文件 mtime；latest 取最后一段正文的首个非空行
-// （去除 markdown 标记后截断为单行摘要）。archived 标记文件所在区（主目录/归档区）。
+// parse 从文件内容解析主题元信息。updated_at 取最新一段记录时间
+// （倒序写入下通常为首段，同分钟并列时优先最上方段），无记录段时间戳时回退文件 mtime；
+// latest 取该段正文的首个非空行（去除 markdown 标记后截断为单行摘要）。
+// archived 标记文件所在区（主目录/归档区）。
 func (s *Store) parse(key, path, content string, archived bool) (Topic, error) {
 	st, err := os.Stat(path)
 	modTime := time.Now()
@@ -451,12 +540,17 @@ func (s *Store) parse(key, path, content string, archived bool) (Topic, error) {
 		t.Status = NormalizeStatus(m[1])
 	}
 	if sections := splitSections(content); len(sections) > 0 {
-		last := sections[len(sections)-1]
-		if last.ts != "" {
-			t.UpdatedAt = last.ts
+		best := sections[0]
+		for _, sec := range sections[1:] {
+			if sec.ts > best.ts {
+				best = sec
+			}
 		}
-		if last.firstLine != "" {
-			t.Latest = truncateRunes(stripMarkdown(last.firstLine), 120)
+		if best.ts != "" {
+			t.UpdatedAt = best.ts
+		}
+		if best.firstLine != "" {
+			t.Latest = truncateRunes(stripMarkdown(best.firstLine), 120)
 		}
 	}
 	return t, nil
@@ -487,18 +581,63 @@ func readTopicTitle(content string) string {
 type section struct {
 	ts        string
 	firstLine string
+	bare      bool
 }
 
-// splitSections 按 "## YYYY-MM-DD HH:MM" 头切分记录段，取每段首个非空正文行。
+// splitSections 按日期二级标题（## YYYY-MM-DD HH:MM 或 ## YYYY-MM-DD）切分记录段，
+// 跳过围栏代码块，取每段首个非空正文行；若纯时间戳头下紧邻或同日内嵌二级小标题，归属当前段。
 func splitSections(content string) []section {
+	norm := strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
 	var out []section
 	var cur *section
-	for _, line := range strings.Split(content, "\n") {
-		if m := tsHeaderRe.FindStringSubmatch(line); m != nil {
+	var fenceChar byte
+	fenceLen := 0
+	for _, line := range strings.Split(norm, "\n") {
+		if m := fenceMarkerRe.FindStringSubmatch(line); m != nil {
+			marker := m[1]
+			rest := strings.TrimSpace(m[2])
+			if fenceLen > 0 {
+				if marker[0] == fenceChar && len(marker) >= fenceLen && rest == "" {
+					fenceChar = 0
+					fenceLen = 0
+				}
+			} else {
+				fenceChar = marker[0]
+				fenceLen = len(marker)
+			}
+			if cur != nil && cur.firstLine == "" && strings.TrimSpace(line) != "" {
+				cur.firstLine = strings.TrimSpace(line)
+			}
+			continue
+		}
+		if fenceLen > 0 {
+			if cur != nil && cur.firstLine == "" && strings.TrimSpace(line) != "" {
+				cur.firstLine = strings.TrimSpace(line)
+			}
+			continue
+		}
+		if bm := bareTsHeaderRe.FindStringSubmatch(line); bm != nil {
 			if cur != nil {
 				out = append(out, *cur)
 			}
-			cur = &section{ts: m[1]}
+			cur = &section{ts: strings.Join(strings.Fields(bm[1]), " "), bare: true}
+			continue
+		}
+		if m := tsHeaderRe.FindStringSubmatch(line); m != nil {
+			ts := strings.Join(strings.Fields(m[1]), " ")
+			if cur != nil && cur.bare {
+				sameDayNotNewer := len(cur.ts) >= 10 && len(ts) >= 10 && ts[:10] == cur.ts[:10] && (len(ts) == 10 || ts <= cur.ts)
+				if cur.firstLine == "" || sameDayNotNewer {
+					if cur.firstLine == "" {
+						cur.firstLine = strings.TrimSpace(line)
+					}
+					continue
+				}
+			}
+			if cur != nil {
+				out = append(out, *cur)
+			}
+			cur = &section{ts: ts}
 			continue
 		}
 		if cur != nil && cur.firstLine == "" && strings.TrimSpace(line) != "" {
@@ -527,7 +666,8 @@ func (s *Store) SetStatus(topicKey, rawStatus string) (*Topic, error) {
 		}
 		return nil, err
 	}
-	content := statusCommentRe.ReplaceAllString(string(b), "")
+	raw := strings.ReplaceAll(strings.ReplaceAll(string(b), "\r\n", "\n"), "\r", "\n")
+	content := statusCommentRe.ReplaceAllString(raw, "")
 	if fm := yamlFrontmatterRe.FindStringSubmatchIndex(content); fm != nil {
 		block := content[fm[2]:fm[3]]
 		if yamlStatusLineRe.MatchString(block) {
@@ -549,20 +689,78 @@ func (s *Store) SetStatus(topicKey, rawStatus string) (*Topic, error) {
 	return &tp, nil
 }
 
-// replaceTitle 替换首行 "# 标题"；无首行标题时插到最前。
-func replaceTitle(content, title string) string {
-	lines := strings.Split(content, "\n")
-	for i, line := range lines {
-		if strings.HasPrefix(line, "# ") {
-			lines[i] = "# " + title
-			return strings.Join(lines, "\n")
+// SetContent 直接覆盖保存主题 Markdown 正文。若新正文未包含 YAML frontmatter，则自动保留原文件的 status frontmatter。
+func (s *Store) SetContent(topicKey, newContent string) (*Topic, string, error) {
+	key := strings.TrimSpace(topicKey)
+	if key == "" {
+		return nil, "", fmt.Errorf("topic_key 不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, archived := s.locate(key)
+	oldBytes, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, "", ErrNotFound
 		}
-		if strings.TrimSpace(line) == "" {
+		return nil, "", err
+	}
+	content := strings.ReplaceAll(newContent, "\r\n", "\n")
+	if yamlFrontmatterRe.FindStringSubmatchIndex(content) == nil {
+		if oldTp, parseErr := s.parse(key, p, string(oldBytes), archived); parseErr == nil && oldTp.Status != "" {
+			content = fmt.Sprintf("---\nstatus: %s\n---\n%s", oldTp.Status, strings.TrimLeft(content, "\n"))
+		}
+	}
+	if !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		return nil, "", err
+	}
+	tp, err := s.parse(key, p, content, archived)
+	if err != nil {
+		return nil, "", err
+	}
+	return &tp, content, nil
+}
+
+// replaceTitle 替换正文首行 "# 标题"（自动保留文件开头的 YAML frontmatter 与旧版 status 注释）；
+// 已有 "# 标题" 时原地替换不再重复写入，无首行标题时插在 frontmatter 之后。
+func replaceTitle(content, title string) string {
+	return replaceTitlePreservingFrontmatter(content, title)
+}
+
+// replaceTitlePreservingFrontmatter 保留顶部 YAML frontmatter（及旧版 status 注释），
+// 仅在其后正文首行原地更新 "# 标题"，防止 Append + SetStatus 重复叠写 header。
+func replaceTitlePreservingFrontmatter(content, title string) string {
+	norm := strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
+	bom := ""
+	if strings.HasPrefix(norm, "\ufeff") {
+		bom = "\ufeff"
+		norm = strings.TrimPrefix(norm, "\ufeff")
+	}
+	prefix := ""
+	body := norm
+	if loc := yamlFrontmatterRe.FindStringIndex(body); loc != nil {
+		prefix = body[:loc[1]]
+		body = body[loc[1]:]
+		if !strings.HasSuffix(prefix, "\n") {
+			prefix += "\n"
+		}
+	}
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || statusCommentRe.MatchString(line) {
 			continue
 		}
-		break // 首个非空行不是标题行则不改（不破坏结构）
+		if strings.HasPrefix(line, "# ") {
+			lines[i] = "# " + title
+			return bom + prefix + strings.Join(lines, "\n")
+		}
+		return bom + prefix + "# " + title + "\n" + body
 	}
-	return "# " + title + "\n" + content
+	return bom + prefix + "# " + title + "\n"
 }
 
 // stripMarkdown 去掉行内 markdown 标记，用于生成纯文本摘要。

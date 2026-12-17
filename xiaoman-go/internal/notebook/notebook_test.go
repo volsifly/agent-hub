@@ -73,6 +73,107 @@ func TestAppendCreateAndParse(t *testing.T) {
 	if strings.Count(md, "## ") != 2 {
 		t.Fatalf("expected 2 sections, md:\n%s", md)
 	}
+	// 写入侧倒序：新条目必须在旧条目之前
+	if strings.Index(md, "验证通过") > strings.Index(md, "用户要求改密码") {
+		t.Fatalf("newest entry should appear before older entry:\n%s", md)
+	}
+}
+
+func TestAppendPrependAfterConclusionAndBeforeFirstDate(t *testing.T) {
+	s := NewStore(t.TempDir())
+	seed := strings.Join([]string{
+		"---",
+		"status: in_progress",
+		"---",
+		"# 记事本写入侧倒序测试",
+		"",
+		"## 结论（整个事项）",
+		"这是顶部结论块，顺序不能变。",
+		"```markdown",
+		"## 2026-01-01 00:00",
+		"代码块里的假日期标题，不得误判为条目边界。",
+		"```",
+		"",
+		"## 用户交代",
+		"- 保留该段位置不变",
+		"",
+		"## 2026-12-16 14:50 首次记录",
+		"旧条目正文第一行。",
+		"",
+		"## 2026-12-15 10:00 更早记录",
+		"更早条目正文。",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(s.Dir(), "prepend-test.md"), []byte(seed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	summary := "- 第一行保留原格式\n- 第二行 `code` 与 **粗体**"
+	tp, err := s.Append("prepend-test", "", summary)
+	if err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if !strings.Contains(tp.Latest, "第一行保留原格式") {
+		t.Fatalf("latest should reflect newest prepended entry, got %q", tp.Latest)
+	}
+	_, md, err := s.Get("prepend-test")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	idxConclusion := strings.Index(md, "## 结论（整个事项）")
+	idxFence := strings.Index(md, "代码块里的假日期标题")
+	idxUser := strings.Index(md, "## 用户交代")
+	idxNew := strings.Index(md, summary)
+	idxOld1 := strings.Index(md, "## 2026-12-16 14:50 首次记录")
+	idxOld2 := strings.Index(md, "## 2026-12-15 10:00 更早记录")
+	if !(idxConclusion >= 0 && idxConclusion < idxFence && idxFence < idxUser && idxUser < idxNew && idxNew < idxOld1 && idxOld1 < idxOld2) {
+		t.Fatalf("unexpected ordering (conc=%d fence=%d user=%d new=%d old1=%d old2=%d):\n%s",
+			idxConclusion, idxFence, idxUser, idxNew, idxOld1, idxOld2, md)
+	}
+}
+
+func TestAppendAfterConclusionWithoutExistingDateEntry(t *testing.T) {
+	s := NewStore(t.TempDir())
+	seed := "# 无日期条目的主题\n\n## 结论\n当前核心结论。\n\n## 备注\n一些备注。\n"
+	if err := os.WriteFile(filepath.Join(s.Dir(), "no-date.md"), []byte(seed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append("no-date", "", "首条带日期总结"); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	_, md, err := s.Get("no-date")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxConc := strings.Index(md, "当前核心结论。")
+	idxNew := strings.Index(md, "首条带日期总结")
+	idxNote := strings.Index(md, "## 备注")
+	if !(idxConc >= 0 && idxConc < idxNew && idxNew < idxNote) {
+		t.Fatalf("new entry should be placed right after conclusion block and before other trailing sections:\n%s", md)
+	}
+}
+
+func TestAppendArchivedPrependOrder(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if _, err := s.Append("arch-order", "归档倒序", "最早一条"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Archive("arch-order"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append("arch-order", "", "归档后新增最新一条"); err != nil {
+		t.Fatal(err)
+	}
+	tp, md, err := s.Get("arch-order")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tp.Archived {
+		t.Fatalf("topic should stay archived: %+v", tp)
+	}
+	if strings.Index(md, "归档后新增最新一条") > strings.Index(md, "最早一条") {
+		t.Fatalf("archived topic should also prepend newest entry:\n%s", md)
+	}
 }
 
 func TestAppendSanitizesFilename(t *testing.T) {
@@ -184,5 +285,96 @@ func TestParseTopicTitle(t *testing.T) {
 				t.Fatalf("title = %q, err = %v; want %q", topic.Title, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestAppendWithTitlePreservesFrontmatterAndOrder(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if _, err := s.Append("fm-order", "原标题", "第一条记录"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetStatus("fm-order", "in_progress"); err != nil {
+		t.Fatal(err)
+	}
+	// 带标题再次写入并更新状态：不得叠加重复 frontmatter 或重复一级标题，且新条目位于旧条目之前
+	if _, err := s.Append("fm-order", "更新后的标题", "第二条最新记录"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetStatus("fm-order", "done"); err != nil {
+		t.Fatal(err)
+	}
+	tp, md, err := s.Get("fm-order")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tp.Title != "更新后的标题" || tp.Status != "done" {
+		t.Fatalf("unexpected topic meta: %+v", tp)
+	}
+	if strings.Count(md, "status:") != 1 {
+		t.Fatalf("frontmatter should not be duplicated:\n%s", md)
+	}
+	if strings.Count(md, "\n# ") != 1 {
+		t.Fatalf("h1 title should not be duplicated:\n%s", md)
+	}
+	if strings.Index(md, "第二条最新记录") > strings.Index(md, "第一条记录") {
+		t.Fatalf("newest entry should appear before older entry:\n%s", md)
+	}
+}
+
+func TestSetContentKeepsUserOrderVerbatim(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if _, err := s.Append("manual-edit", "手工编辑", "初始条目"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetStatus("manual-edit", "in_progress"); err != nil {
+		t.Fatal(err)
+	}
+	custom := "# 手工编辑\n\n## 2026-12-01 08:00\n用户故意放前面的旧条\n\n## 2026-12-17 09:00\n用户故意放后面的新条\n"
+	tp, saved, err := s.SetContent("manual-edit", custom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tp.Status != "in_progress" {
+		t.Fatalf("status should be preserved, got %q", tp.Status)
+	}
+	if strings.Index(saved, "用户故意放前面的旧条") > strings.Index(saved, "用户故意放后面的新条") {
+		t.Fatalf("SetContent must not reorder user content:\n%s", saved)
+	}
+}
+
+func TestReplaceTitleHandlesLegacyStatusCommentAndCRLF(t *testing.T) {
+	s := NewStore(t.TempDir())
+	seed := "---\r\nstatus: in_progress\r\n---\r\n<!-- status: in_progress -->\r\n# 旧标题\r\n\r\n## 结论（整个事项）\r\n总览结论\r\n\r\n## 2026-12-16 09:00\r\n旧条\r\n"
+	if err := os.WriteFile(filepath.Join(s.Dir(), "crlf-legacy.md"), []byte(seed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append("crlf-legacy", "新标题", "新条一"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetStatus("crlf-legacy", "in_progress"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append("crlf-legacy", "新标题", "新条二"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetStatus("crlf-legacy", "done"); err != nil {
+		t.Fatal(err)
+	}
+	_, md, err := s.Get("crlf-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(md, "status:") != 1 {
+		t.Fatalf("expected single status frontmatter, got:\n%s", md)
+	}
+	if strings.Count(md, "# 新标题") != 1 || strings.Contains(md, "# 旧标题") {
+		t.Fatalf("expected single updated h1 title, got:\n%s", md)
+	}
+	idxConc := strings.Index(md, "## 结论（整个事项）")
+	idxNew2 := strings.Index(md, "新条二")
+	idxNew1 := strings.Index(md, "新条一")
+	idxOld := strings.Index(md, "旧条")
+	if !(idxConc >= 0 && idxConc < idxNew2 && idxNew2 < idxNew1 && idxNew1 < idxOld) {
+		t.Fatalf("expected conclusion -> 新条二 -> 新条一 -> 旧条, got:\n%s", md)
 	}
 }

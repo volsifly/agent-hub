@@ -7,6 +7,7 @@
 <link rel="icon" type="image/x-icon" href="/favicon.ico" />
 <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png" />
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+<script src="/ui-prefs.js"></script>
 <style>
   :root {
     --bg: #F7F5FF;
@@ -360,6 +361,35 @@
   .md-body hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
   .md-body a { color: var(--accent2); text-decoration: none; }
   .md-body a:hover { text-decoration: underline; }
+  .md-body .md-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    margin: 8px 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .md-body table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .md-body th, .md-body td {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    text-align: left;
+    vertical-align: top;
+  }
+  .md-body th:last-child, .md-body td:last-child { border-right: 0; }
+  .md-body tbody tr:last-child td { border-bottom: 0; }
+  .md-body thead th {
+    background: var(--surface);
+    color: #3D2B85;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .md-body tbody tr:nth-child(even) { background: rgba(239, 235, 249, 0.35); }
   .nb-meta {
     margin-top: auto;
     padding-top: 6px;
@@ -423,11 +453,17 @@
     backdrop-filter: blur(8px);
     border: 1px solid var(--border);
     border-radius: 12px;
-    padding: 10px 14px;
+    padding: 9px 14px;
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     gap: 10px;
     box-shadow: var(--shadow);
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  #latest-bar:hover {
+    border-color: var(--accent);
+    background: #fff;
   }
   .latest-tag {
     font-size: 11px;
@@ -437,25 +473,18 @@
     background: var(--accent-soft);
     color: var(--accent2);
     white-space: nowrap;
-    margin-top: 2px;
+    flex-shrink: 0;
   }
   #latest-preview {
     flex: 1;
+    min-width: 0;
     font-size: 13px;
-    line-height: 1.55;
+    line-height: 1.4;
     color: var(--text);
-    word-break: break-word;
-  }
-  #more-msg-btn {
-    border: 0;
-    background: transparent;
-    color: var(--accent2);
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  #more-msg-btn:hover { text-decoration: underline; }
 
   #file-chips { display: none; gap: 6px; flex-wrap: wrap; }
   .file-chip {
@@ -542,29 +571,86 @@
   .msg-item.user .msg-bubble a { color: #fff; }
   .msg-item.user .msg-bubble code { background: rgba(255,255,255,0.2); color: #fff; }
 
-  /* 记事本详情弹窗 */
+  /* 记事本详情弹窗（类 Obsidian 沉浸式阅读/编辑） */
   #nb-modal {
-    position: fixed; inset: 0; background: rgba(30, 27, 38, 0.35);
-    z-index: 70; display: none; align-items: center; justify-content: center; padding: 20px;
+    position: fixed; inset: 0; background: rgba(30, 27, 38, 0.42); backdrop-filter: blur(3px);
+    z-index: 70; display: none; align-items: center; justify-content: center; padding: 18px;
   }
   #nb-modal.open { display: flex; }
   .modal-card {
-    width: min(720px, 96vw); max-height: 84vh;
+    width: min(860px, 95vw); height: 86vh;
     background: #fff; border-radius: 16px; border: 1px solid var(--border);
+    box-shadow: 0 20px 60px rgba(30, 27, 38, 0.2);
     display: flex; flex-direction: column; overflow: hidden;
+    transition: width .2s ease;
   }
+  .modal-card.wide { width: min(1220px, 96vw); }
   .modal-head {
-    padding: 14px 18px; border-bottom: 1px solid var(--border);
-    display: flex; justify-content: space-between; align-items: center;
+    padding: 12px 18px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    background: #fcfbff;
+  }
+  .modal-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+  #modal-title { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .modal-dirty {
+    font-size: 11px; color: #d97706; background: #fef3c7; padding: 2px 7px; border-radius: 999px;
+    display: none; flex-shrink: 0; font-weight: 600;
+  }
+  .modal-dirty.show { display: inline-block; }
+  .modal-saved-tip {
+    font-size: 11px; color: #16a34a; background: #dcfce7; padding: 2px 8px; border-radius: 999px;
+    display: none; flex-shrink: 0; font-weight: 600;
+  }
+  .modal-saved-tip.show { display: inline-block; }
+  .modal-head-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .ob-status-select {
+    font-size: 12px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--border);
+    background: #fff; color: var(--text); cursor: pointer; outline: none;
+  }
+  .ob-mode-group {
+    display: inline-flex; background: #f3f0ff; border-radius: 8px; padding: 2px; border: 1px solid #e6e0ff;
+  }
+  .ob-mode-btn {
+    border: none; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600;
+    padding: 4px 10px; border-radius: 6px; cursor: pointer; transition: all .15s;
+  }
+  .ob-mode-btn.active { background: #fff; color: var(--accent); box-shadow: 0 1px 3px rgba(108, 71, 255, 0.14); }
+  .ob-toolbar {
+    display: none; align-items: center; gap: 4px; padding: 6px 16px;
+    border-bottom: 1px solid var(--border); background: #faf9fe; flex-wrap: wrap;
+  }
+  .ob-toolbar.show { display: flex; }
+  .ob-tool-btn {
+    border: 1px solid transparent; background: transparent; color: var(--text);
+    font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 6px; cursor: pointer;
+  }
+  .ob-tool-btn:hover { background: #ede9fe; color: var(--accent); border-color: #ddd6fe; }
+  .ob-tool-sep { width: 1px; height: 14px; background: var(--border); margin: 0 4px; }
+  .ob-shortcut-hint { margin-left: auto; font-size: 11px; color: var(--muted); }
+  .modal-body-wrap { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+  .ob-editor-pane {
+    flex: 1; display: none; flex-direction: column; min-width: 0; border-right: 1px solid var(--border);
+    background: #fcfcfd;
+  }
+  .ob-editor-pane.show { display: flex; }
+  .ob-editor-pane.solo { border-right: none; }
+  #ob-textarea {
+    flex: 1; width: 100%; border: none; outline: none; resize: none;
+    padding: 20px 24px; background: transparent; color: #1f2328;
+    font-family: ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13.5px; line-height: 1.75; tab-size: 2;
   }
   .modal-body {
-    flex: 1; overflow-y: auto; padding: 16px 18px;
-    font-size: 13px; line-height: 1.65; white-space: pre-wrap;
+    flex: 1; overflow-y: auto; padding: 20px 24px;
+    font-size: 13.5px; line-height: 1.7;
   }
+  .modal-body.hidden { display: none; }
   .modal-foot {
     padding: 10px 18px; border-top: 1px solid var(--border);
-    display: flex; justify-content: flex-end; gap: 8px;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    background: #fcfbff;
   }
+  .modal-foot-right { display: flex; gap: 8px; align-items: center; }
 
   .empty-tip { text-align: center; color: var(--muted); font-size: 13px; padding: 36px 12px; }
 
@@ -573,7 +659,6 @@
     .pane { min-height: 320px; }
   }
 </style>
-<link rel="stylesheet" href="/notebook-topic.css?v=20261216-work">
 </head>
 <body>
 
@@ -638,10 +723,9 @@
 
 <!-- 底部：最近一条消息 + 输入框 -->
 <div id="bottom-dock">
-  <div id="latest-bar">
+  <div id="latest-bar" onclick="openDrawer()" title="点击展开完整对话记录">
     <span class="latest-tag" id="latest-role">小满</span>
     <div id="latest-preview">暂无消息</div>
-    <button id="more-msg-btn" onclick="openDrawer()">查看更多 →</button>
   </div>
   <div id="file-chips"></div>
   <div id="input-dock">
@@ -665,17 +749,54 @@
   <div class="drawer-body" id="drawer-msg-list"></div>
 </aside>
 
-<!-- 记事本详情弹窗 -->
+<!-- 记事本详情弹窗（类 Obsidian 编辑器） -->
 <div id="nb-modal" onclick="if(event.target===this) closeNbModal()">
-  <div class="modal-card">
+  <div class="modal-card" id="nb-modal-card">
     <div class="modal-head">
-      <strong id="modal-title">事项详情</strong>
-      <button class="mini-btn" onclick="closeNbModal()">关闭</button>
+      <div class="modal-head-left">
+        <strong id="modal-title">事项详情</strong>
+        <span class="modal-dirty" id="modal-dirty">● 未保存</span>
+        <span class="modal-saved-tip" id="modal-saved-tip">✓ 已保存</span>
+      </div>
+      <div class="modal-head-right">
+        <select class="ob-status-select" id="ob-status-select" title="切换事项状态" onchange="onObStatusChange()">
+          <option value="in_progress">🟠 进行中</option>
+          <option value="done">🟢 已完成</option>
+          <option value="error">🔴 异常</option>
+        </select>
+        <div class="ob-mode-group">
+          <button class="ob-mode-btn active" id="ob-mode-read" onclick="setObMode('read')">阅读</button>
+          <button class="ob-mode-btn" id="ob-mode-split" onclick="setObMode('split')">分栏</button>
+          <button class="ob-mode-btn" id="ob-mode-edit" onclick="setObMode('edit')">编辑</button>
+        </div>
+        <button class="mini-btn primary" id="ob-save-btn" style="display:none;" onclick="saveNbModal()">保存</button>
+        <button class="mini-btn" onclick="closeNbModal()">关闭</button>
+      </div>
     </div>
-    <div class="modal-body" id="modal-body"></div>
+    <div class="ob-toolbar" id="ob-toolbar">
+      <button class="ob-tool-btn" title="二级标题" onclick="obInsertLinePrefix('## ')">H2</button>
+      <button class="ob-tool-btn" title="三级标题" onclick="obInsertLinePrefix('### ')">H3</button>
+      <span class="ob-tool-sep"></span>
+      <button class="ob-tool-btn" title="加粗 (Ctrl+B)" onclick="obWrapSelection('**', '**')"><b>B</b></button>
+      <button class="ob-tool-btn" title="斜体 (Ctrl+I)" onclick="obWrapSelection('*', '*')"><i>I</i></button>
+      <button class="ob-tool-btn" title="行内代码 (Ctrl+`)" onclick="obWrapSelection('`', '`')">&lt;/&gt;</button>
+      <span class="ob-tool-sep"></span>
+      <button class="ob-tool-btn" title="无序列表" onclick="obInsertLinePrefix('- ')">• 列表</button>
+      <button class="ob-tool-btn" title="任务清单" onclick="obInsertLinePrefix('- [ ] ')">☑ 待办</button>
+      <button class="ob-tool-btn" title="引用" onclick="obInsertLinePrefix('> ')">❝ 引用</button>
+      <span class="ob-shortcut-hint">Ctrl+E 切换视图 · Ctrl+S 保存 · Tab 缩进</span>
+    </div>
+    <div class="modal-body-wrap">
+      <div class="ob-editor-pane" id="ob-editor-pane">
+        <textarea id="ob-textarea" spellcheck="false" placeholder="在这里用 Markdown 自由编辑笔记..."></textarea>
+      </div>
+      <div class="modal-body md-body" id="modal-body"></div>
+    </div>
     <div class="modal-foot">
       <button class="mini-btn" id="modal-archive-btn"></button>
-      <button class="mini-btn primary" onclick="askAboutCurrentTopic()">继续和小满聊此事项</button>
+      <div class="modal-foot-right">
+        <button class="mini-btn primary" onclick="askAboutCurrentTopic()">继续和小满聊此事项</button>
+      </div>
     </div>
   </div>
 </div>
@@ -733,6 +854,40 @@ function renderInlineMd(text) {
   return s;
 }
 
+function parseMdTableRow(line) {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  const cells = [];
+  let cur = "";
+  for (let j = 0; j < trimmed.length; j++) {
+    if (trimmed[j] === "\\" && trimmed[j + 1] === "|") {
+      cur += "|";
+      j++;
+    } else if (trimmed[j] === "|") {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += trimmed[j];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isMdTableSep(line) {
+  const t = (line || "").trim();
+  if (!t || !t.includes("|")) return false;
+  const cells = parseMdTableRow(t);
+  return cells.length > 0 && cells.every(c => /^:?-{3,}:?$/.test(c));
+}
+
+function parseMdTableAligns(line) {
+  return parseMdTableRow(line).map(c => {
+    if (c.startsWith(":") && c.endsWith(":")) return "center";
+    if (c.endsWith(":")) return "right";
+    return "left";
+  });
+}
+
 function renderMarkdown(md) {
   let clean = String(md || "").replace(/\r\n/g, "\n");
   clean = clean.replace(/^---\n[\s\S]*?\n---\n?/, "");
@@ -744,7 +899,8 @@ function renderMarkdown(md) {
   let inUl = false;
   const closeUl = () => { if (inUl) { html += "</ul>"; inUl = false; } };
 
-  for (const raw of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
     const t = raw.trim();
     if (t.startsWith("```")) {
       closeUl();
@@ -758,6 +914,34 @@ function renderMarkdown(md) {
       continue;
     }
     if (inCode) { codeBuf.push(raw); continue; }
+    if (t.includes("|") && i + 1 < lines.length && isMdTableSep(lines[i + 1])) {
+      closeUl();
+      const headers = parseMdTableRow(t);
+      const aligns = parseMdTableAligns(lines[i + 1]);
+      let tbl = '<div class="md-table-wrap"><table><thead><tr>';
+      headers.forEach((h, idx) => {
+        const align = aligns[idx] || "left";
+        tbl += `<th style="text-align:${align}">${renderInlineMd(h)}</th>`;
+      });
+      tbl += "</tr></thead><tbody>";
+      i += 2;
+      while (i < lines.length) {
+        const rowLine = lines[i].trim();
+        if (!rowLine || !rowLine.includes("|") || rowLine.startsWith("```")) break;
+        const cells = parseMdTableRow(rowLine);
+        tbl += "<tr>";
+        for (let c = 0; c < headers.length; c++) {
+          const align = aligns[c] || "left";
+          tbl += `<td style="text-align:${align}">${renderInlineMd(cells[c] ?? "")}</td>`;
+        }
+        tbl += "</tr>";
+        i++;
+      }
+      i--;
+      tbl += "</tbody></table></div>";
+      html += tbl;
+      continue;
+    }
     if (t === "---" || t === "***" || t === "___") { closeUl(); html += "<hr/>"; continue; }
     const hm = t.match(/^(#{1,3})\s+(.*)$/);
     if (hm) {
@@ -801,7 +985,7 @@ function toggleTodoPane() {
 
 function renderNotebookCardBody(md) {
   let clean = String(md || "").replace(/\r\n/g, "\n");
-  // 只剥离 YAML Frontmatter / status 元数据与重复顶行一级标题，直接完整展示全文
+  // 仅剥离 YAML Frontmatter / status 元数据与重复顶行一级标题，正文严格按 md 原样顺序渲染
   clean = clean.replace(/^---\n[\s\S]*?\n---\n?/, "");
   clean = clean.replace(/^<!--\s*status:.*?-->\s*\n?/gm, "");
   clean = clean.replace(/^status:\s*(?:in_progress|done|error)\s*\n?/gmi, "");
@@ -818,7 +1002,7 @@ function toggleNbExpand(idx) {
   btn.textContent = collapsed ? "展开全文 ▾" : "收起 ▴";
 }
 
-// 1. 加载小满记事本（按最新更新倒序，结论前置 + 历史折叠）
+// 1. 加载小满记事本（主题列表按更新时间倒序，正文纯 md 原样渲染）
 async function loadNotebook() {
   const kw = document.getElementById("nb-search").value.trim();
   const url = `/api/notebook/topics?keyword=${encodeURIComponent(kw)}&archived=${archivedMode}&limit=100`;
@@ -855,10 +1039,10 @@ async function loadNotebook() {
           <div class="nb-title">${renderStatusBadge(t.status)}<span>${escapeHtml(t.title)}</span></div>
           <div class="nb-time">更新于 ${escapeHtml((t.updated_at || "").slice(5, 16))}</div>
         </div>
-        <div class="nb-latest md-body">${typeof renderNotebookWork === "function" ? renderNotebookWork(t.status, details[idx], escapeHtml) : ""}${renderNotebookCardBody(details[idx] || "暂无内容", idx)}</div>
+        <div class="nb-latest md-body">${renderNotebookCardBody(details[idx] || "暂无内容")}</div>
         <div class="nb-meta">
           <span>#${escapeHtml(t.topic_key)}</span>
-          <span>点击查看/归档 →</span>
+          <span>点击阅读 / 编辑 →</span>
         </div>
       </div>
     `).join("");
@@ -884,17 +1068,142 @@ function setArchivedMode(flag) {
   loadNotebook();
 }
 
+let obMode = "read"; // read | split | edit
+let obOriginalText = "";
+let obOriginalStatus = "in_progress";
+let obDirty = false;
+
+function stripFrontmatterForEdit(md) {
+  return String(md || "")
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "")
+    .replace(/^\s*<!--\s*status:\s*[^>]+-->\s*\n?/i, "");
+}
+
+function updateObDirtyUI() {
+  const ta = document.getElementById("ob-textarea");
+  const st = document.getElementById("ob-status-select").value;
+  obDirty = (ta.value !== obOriginalText) || (st !== obOriginalStatus);
+  document.getElementById("modal-dirty").classList.toggle("show", obDirty);
+  const saveBtn = document.getElementById("ob-save-btn");
+  saveBtn.style.display = (obMode !== "read" || obDirty) ? "" : "none";
+}
+
+function renderObPreview() {
+  const ta = document.getElementById("ob-textarea");
+  const mb = document.getElementById("modal-body");
+  const rawMd = ta.value || "";
+  mb.innerHTML = renderMarkdown(rawMd || "(暂无内容)");
+}
+
+function setObMode(mode) {
+  obMode = mode;
+  document.getElementById("ob-mode-read").classList.toggle("active", mode === "read");
+  document.getElementById("ob-mode-split").classList.toggle("active", mode === "split");
+  document.getElementById("ob-mode-edit").classList.toggle("active", mode === "edit");
+
+  const card = document.getElementById("nb-modal-card");
+  const toolbar = document.getElementById("ob-toolbar");
+  const editorPane = document.getElementById("ob-editor-pane");
+  const previewPane = document.getElementById("modal-body");
+
+  card.classList.toggle("wide", mode === "split" || mode === "edit");
+  toolbar.classList.toggle("show", mode !== "read");
+  editorPane.classList.toggle("show", mode !== "read");
+  editorPane.classList.toggle("solo", mode === "edit");
+  previewPane.classList.toggle("hidden", mode === "edit");
+
+  if (mode !== "edit") renderObPreview();
+  if (mode !== "read") {
+    const ta = document.getElementById("ob-textarea");
+    setTimeout(() => ta.focus(), 20);
+  }
+  updateObDirtyUI();
+}
+
+function onObStatusChange() {
+  if (!currentModalTopic) return;
+  const st = document.getElementById("ob-status-select").value;
+  document.getElementById("modal-title").innerHTML = notebookStatusDot(st) + escapeHtml(currentModalTopic.title);
+  updateObDirtyUI();
+}
+
+function obWrapSelection(prefix, suffix) {
+  const ta = document.getElementById("ob-textarea");
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+  const val = ta.value;
+  const selected = val.slice(start, end) || "文字";
+  ta.value = val.slice(0, start) + prefix + selected + suffix + val.slice(end);
+  ta.focus();
+  ta.setSelectionRange(start + prefix.length, start + prefix.length + selected.length);
+  onObInput();
+}
+
+function obInsertLinePrefix(prefix) {
+  const ta = document.getElementById("ob-textarea");
+  const start = ta.selectionStart;
+  const val = ta.value;
+  const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+  ta.value = val.slice(0, lineStart) + prefix + val.slice(lineStart);
+  ta.focus();
+  const pos = start + prefix.length;
+  ta.setSelectionRange(pos, pos);
+  onObInput();
+}
+
+function onObInput() {
+  updateObDirtyUI();
+  if (obMode === "split") renderObPreview();
+}
+
+async function saveNbModal() {
+  if (!currentModalTopic) return;
+  const ta = document.getElementById("ob-textarea");
+  const st = document.getElementById("ob-status-select").value;
+  const saveBtn = document.getElementById("ob-save-btn");
+  saveBtn.disabled = true;
+  saveBtn.textContent = "保存中...";
+  try {
+    const resp = await fetch("/api/notebook/topic", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        topic_key: currentModalTopic.topic_key,
+        content: ta.value,
+        status: st
+      })
+    });
+    const data = await resp.json();
+    if (!data.ok) throw new Error(data.error || "保存失败");
+    currentModalTopic = data.topic;
+    obOriginalText = ta.value;
+    obOriginalStatus = st;
+    document.getElementById("modal-title").innerHTML = notebookStatusDot(st) + escapeHtml(data.topic.title);
+    updateObDirtyUI();
+    renderObPreview();
+    const tip = document.getElementById("modal-saved-tip");
+    tip.classList.add("show");
+    setTimeout(() => tip.classList.remove("show"), 1800);
+    loadNotebook();
+  } catch (e) {
+    alert("保存失败：" + e.message);
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = "保存";
+  }
+}
+
 async function openNbModal(key) {
   const resp = await fetch(`/api/notebook/topic?key=${encodeURIComponent(key)}`);
   const data = await resp.json();
   if (!data.ok) return;
   currentModalTopic = data.topic;
-  document.getElementById("modal-title").innerHTML = notebookStatusDot(data.topic.status) + escapeHtml(data.topic.title);
-  const mb = document.getElementById("modal-body");
-  mb.classList.add("md-body");
-  mb.innerHTML = renderNotebookConclusion(data.topic.latest, escapeHtml)
-    + (typeof renderNotebookWork === "function" ? renderNotebookWork(data.topic.status, data.markdown || "", escapeHtml) : "")
-    + renderMarkdown(orderNotebookEntries(data.markdown || "(暂无内容)"));
+  obOriginalStatus = data.topic.status || "in_progress";
+  obOriginalText = stripFrontmatterForEdit(data.markdown || "");
+  document.getElementById("ob-status-select").value = obOriginalStatus;
+  document.getElementById("modal-title").innerHTML = notebookStatusDot(obOriginalStatus) + escapeHtml(data.topic.title);
+  const ta = document.getElementById("ob-textarea");
+  ta.value = obOriginalText;
   const btn = document.getElementById("modal-archive-btn");
   btn.textContent = data.topic.archived ? "恢复事项" : "归档事项";
   btn.onclick = async () => {
@@ -904,12 +1213,106 @@ async function openNbModal(key) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ topic_key: data.topic.topic_key })
     });
+    obDirty = false;
     closeNbModal();
     loadNotebook();
   };
+  setObMode("read");
   document.getElementById("nb-modal").classList.add("open");
 }
-function closeNbModal() { document.getElementById("nb-modal").classList.remove("open"); }
+
+function closeNbModal() {
+  if (obDirty && !confirm("当前笔记有未保存的修改，确定放弃并关闭吗？")) return;
+  obDirty = false;
+  document.getElementById("nb-modal").classList.remove("open");
+}
+
+// Obsidian 风格编辑快捷键与智能列表续行
+(function initObEditorEvents() {
+  const ta = document.getElementById("ob-textarea");
+  if (!ta) return;
+  ta.addEventListener("input", onObInput);
+  ta.addEventListener("keydown", (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      saveNbModal();
+      return;
+    }
+    if (mod && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      obWrapSelection("**", "**");
+      return;
+    }
+    if (mod && e.key.toLowerCase() === "i") {
+      e.preventDefault();
+      obWrapSelection("*", "*");
+      return;
+    }
+    if (mod && e.key === "`") {
+      e.preventDefault();
+      obWrapSelection("`", "`");
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const start = ta.selectionStart;
+      const end = ta.selectionEnd;
+      const val = ta.value;
+      if (e.shiftKey) {
+        const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+        if (val.slice(lineStart, lineStart + 2) === "  ") {
+          ta.value = val.slice(0, lineStart) + val.slice(lineStart + 2);
+          ta.setSelectionRange(Math.max(lineStart, start - 2), Math.max(lineStart, end - 2));
+          onObInput();
+        }
+      } else {
+        ta.value = val.slice(0, start) + "  " + val.slice(end);
+        ta.setSelectionRange(start + 2, start + 2);
+        onObInput();
+      }
+      return;
+    }
+    if (e.key === "Enter" && !e.isComposing) {
+      const start = ta.selectionStart;
+      const val = ta.value;
+      const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+      const line = val.slice(lineStart, start);
+      const m = line.match(/^(\s*)(- \[[ xX]\] |- |\* |(\d+)\. )(.*)$/);
+      if (m) {
+        e.preventDefault();
+        const [, indent, marker, num, rest] = m;
+        if (!rest.trim()) {
+          // 空列表项回车自动退出列表
+          ta.value = val.slice(0, lineStart) + val.slice(start);
+          ta.setSelectionRange(lineStart, lineStart);
+        } else {
+          const nextMarker = num ? `${Number(num) + 1}. ` : (marker.startsWith("- [") ? "- [ ] " : marker);
+          const insert = `\n${indent}${nextMarker}`;
+          ta.value = val.slice(0, start) + insert + val.slice(ta.selectionEnd);
+          ta.setSelectionRange(start + insert.length, start + insert.length);
+        }
+        onObInput();
+      }
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    const modal = document.getElementById("nb-modal");
+    if (!modal || !modal.classList.contains("open")) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === "e") {
+      e.preventDefault();
+      setObMode(obMode === "read" ? "split" : "read");
+    } else if (mod && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      saveNbModal();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeNbModal();
+    }
+  });
+})();
 function askAboutCurrentTopic() {
   if (!currentModalTopic) return;
   const input = document.getElementById("input");
@@ -972,8 +1375,8 @@ function renderMessages() {
     const who = latest.role === "user" ? `你${ch ? " · " + ch : ""}` : (latest.agent_name || "小满");
     document.getElementById("latest-role").textContent = who;
     const lp = document.getElementById("latest-preview");
-    lp.classList.add("md-body");
-    lp.innerHTML = renderMarkdown(latest.content || "");
+    const previewText = (latest.content || "").replace(/\s+/g, " ").trim();
+    lp.textContent = previewText || ((latest.attachments && latest.attachments.length) ? "📎 附件消息" : "暂无消息");
   }
   const container = document.getElementById("drawer-msg-list");
   container.innerHTML = allMessages.map(m => {

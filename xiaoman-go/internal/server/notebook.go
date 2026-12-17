@@ -147,13 +147,14 @@ func (s *Server) handleNotebookTopicDetail(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-// handleNotebookTopicUpdate POST /api/notebook/topic（更新主题标题；status 兼容接受但忽略）
+// handleNotebookTopicUpdate POST /api/notebook/topic（支持更新正文 content、标题 title、状态 status）
 func (s *Server) handleNotebookTopicUpdate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		TopicKey string  `json:"topic_key"`
 		Key      string  `json:"key"` // 兼容别名
 		Title    *string `json:"title"`
-		Status   *string `json:"status"` // 兼容接受，忽略
+		Content  *string `json:"content"`
+		Status   *string `json:"status"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		errJSON(w, 400, "请求体必须是 JSON")
@@ -169,22 +170,55 @@ func (s *Server) handleNotebookTopicUpdate(w http.ResponseWriter, r *http.Reques
 	}
 	store := s.notebookStore()
 	var tp *notebook.Topic
+	var content string
 	var err error
+	if req.Content != nil {
+		tp, content, err = store.SetContent(key, *req.Content)
+		if err != nil {
+			if errors.Is(err, notebook.ErrNotFound) {
+				errJSON(w, 404, "主题不存在："+key)
+				return
+			}
+			errJSON(w, 500, err.Error())
+			return
+		}
+	}
 	if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
 		tp, err = store.SetTitle(key, *req.Title)
-	} else {
-		// 未提供有效 title：仅校验主题存在（旧 status 字段忽略，不再报错）
-		tp, _, err = store.Get(key)
+		if err != nil {
+			if errors.Is(err, notebook.ErrNotFound) {
+				errJSON(w, 404, "主题不存在："+key)
+				return
+			}
+			errJSON(w, 500, err.Error())
+			return
+		}
 	}
-	if errors.Is(err, notebook.ErrNotFound) {
-		errJSON(w, 404, "主题不存在："+key)
-		return
+	if req.Status != nil && notebook.NormalizeStatus(*req.Status) != "" {
+		tp, err = store.SetStatus(key, *req.Status)
+		if err != nil {
+			if errors.Is(err, notebook.ErrNotFound) {
+				errJSON(w, 404, "主题不存在："+key)
+				return
+			}
+			errJSON(w, 500, err.Error())
+			return
+		}
 	}
-	if err != nil {
-		errJSON(w, 500, err.Error())
-		return
+	if tp == nil {
+		tp, content, err = store.Get(key)
+		if errors.Is(err, notebook.ErrNotFound) {
+			errJSON(w, 404, "主题不存在："+key)
+			return
+		}
+		if err != nil {
+			errJSON(w, 500, err.Error())
+			return
+		}
+	} else if content == "" {
+		_, content, _ = store.Get(key)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "topic": notebookTopicView(*tp)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "topic": notebookTopicView(*tp), "content": content})
 }
 
 // handleNotebookTopicArchive POST /api/notebook/topic/archive（body: {"topic_key":...}）

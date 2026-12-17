@@ -10,6 +10,7 @@ import (
 
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
+	"xiaoman/internal/dispatcher"
 	"xiaoman/internal/events"
 	"xiaoman/internal/outputclean"
 )
@@ -198,5 +199,251 @@ func TestScheduledCompletionReport(t *testing.T) {
 	payload["error"] = "CLI 无法启动"
 	if reply := composeCompletionReport(cfg, payload, true); !strings.Contains(reply, "CLI 无法启动") {
 		t.Fatalf("定时任务失败时应汇报具体原因，got %q", reply)
+	}
+}
+
+func newTestPipeline(t *testing.T, llmEnabled bool, fn func(context.Context, dispatcher.HandleRequest) (dispatcher.Reply, error)) (*Pipeline, *db.DB) {
+	t.Helper()
+	database, err := db.Open(filepath.Join(t.TempDir(), "pipeline.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.InitSchema(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		ExternalEventAgentMode:    true,
+		ExternalEventSummaryChars: 200,
+		ReplyOutputTailChars:      2500,
+	}
+	if llmEnabled {
+		cfg.LLMAPIKey = "test-key"
+		cfg.LLMModel = "test-model"
+	}
+	return &Pipeline{cfg: cfg, database: database, dispatchHandle: fn}, database
+}
+
+// 核心回归：task_completed 事件仍调用调度员做内部读取/整理/判断，
+// 但对外推送的正文直接输出 agent 原始消息，不再用小满二次总结。
+func TestHandleEventTaskCompletedOutputsRawAgentMessage(t *testing.T) {
+	rawMsg := "已完成功能改造。\n\n## 改动清单\n- 新增接口校验\n- 全量单测通过"
+	var dispCalled int
+	var dispSaw string
+	p, database := newTestPipeline(t, true, func(_ context.Context, req dispatcher.HandleRequest) (dispatcher.Reply, error) {
+		dispCalled++
+		dispSaw = req.UserText
+		return dispatcher.Reply{Text: "这是小满二次总结的一段话，不应该对外推送"}, nil
+	})
+
+	evt := events.Event{
+		Type:      events.TypeTaskCompleted,
+		SessionID: "default",
+		Name:      "agent_completed",
+		Channel:   "agent_hook",
+		Source:    "task_hook_runner",
+		Content:   "CodeBuddy 任务结束：status=done exit_code=0 run_id=101",
+		Payload: map[string]any{
+			"agent":       "codebuddy",
+			"label":       "CodeBuddy",
+			"status":      "done",
+			"exit_code":   0,
+			"duration_ms": 12000.0,
+			"task":        "实现接口校验",
+			"output":      rawMsg,
+			"output_tail": rawMsg,
+		},
+	}
+	p.HandleEvent(context.Background(), evt)
+
+	if dispCalled != 1 {
+		t.Fatalf("调度员内部处理必须照常被调用 1 次，实际 %d 次", dispCalled)
+	}
+	if !strings.Contains(dispSaw, "实现接口校验") {
+		t.Fatalf("调度员输入应包含任务描述与事件信息，实际: %q", dispSaw)
+	}
+	msgs, err := database.GetRecentMessages("default", 10)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("期望落库 1 条对外播报消息，msgs=%v err=%v", msgs, err)
+	}
+	got := msgs[0].Content
+	if strings.Contains(got, "小满二次总结") {
+		t.Fatalf("对外播报不应输出小满二次总结:\n%s", got)
+	}
+	want := "【codebuddy】\n" + rawMsg
+	if got != want {
+		t.Fatalf("对外播报应完整保留 agent 原始消息与排版:\nwant:\n%s\ngot:\n%s", want, got)
+	}
+	if msgs[0].AgentName == nil || *msgs[0].AgentName != "codebuddy" {
+		t.Fatalf("落库 producer 应为 codebuddy，实际 %v", msgs[0].AgentName)
+	}
+}
+
+// Codex app-server 日志：精确提取 [item:agentMessage started]...[item:agentMessage completed]
+// 之间的原始消息正文，不夹带命令输出与 [notify:] 协议尾。
+func TestExtractAgentRawOutputCodexAppServer(t *testing.T) {
+	codexLog := `ok  	xiaoman/internal/pipeline	0.01s
+[item:commandExecution completed]
+[notify:account/rateLimits/updated] {"rateLimits":{}}
+[item:agentMessage started]
+已完成二进制重建。
+
+- ` + "`go build ./...`" + ` 通过
+- ` + "`go vet ./...`" + ` 通过
+[item:agentMessage completed]
+[notify:thread/status/changed] {"status":{"type":"idle"}}
+[turn] completed（12.3s）
+`
+	got := extractAgentRawOutput(codexLog)
+	want := "已完成二进制重建。\n\n- `go build ./...` 通过\n- `go vet ./...` 通过"
+	if got != want {
+		t.Fatalf("Codex agentMessage 提取不符:\nwant:\n%s\ngot:\n%s", want, got)
+	}
+}
+
+// ACP 日志（antigravity / opcnode / omp）：剥离 [acp] / session_id= / JSON-RPC 协议行，
+// 原样保留助手 Markdown 段落与空行。
+func TestExtractAgentRawOutputACPStripsProtocolPreservesLayout(t *testing.T) {
+	acpLog := `[acp] 启动 ACP agent: [agy acp] cwd=/tmp
+session_id=17cceeff-e222-49d4-87bc-5e84c56bc6f2
+[acp][tool] File a.go（call） [in_progress]
+[acp][tool] File a.go（update） [completed]
+第一段正文结论。
+
+### 详细说明
+- 条目 A
+- 条目 B
+{"jsonrpc":"2.0","method":"session/update","params":{}}
+[acp] prompt 完成 stopReason=end_turn 耗时=8.2s
+[acp] ACP agent 进程已退出（stdout EOF）
+`
+	got := extractAgentRawOutput(acpLog)
+	want := "第一段正文结论。\n\n### 详细说明\n- 条目 A\n- 条目 B"
+	if got != want {
+		t.Fatalf("ACP 正文提取不符:\nwant:\n%s\ngot:\n%s", want, got)
+	}
+}
+
+// 静默门控保持：小满判定 [静默] 时（如无产出的定时任务完成钩子），不对外推送。
+func TestHandleEventTaskCompletedRespectsSilent(t *testing.T) {
+	p, database := newTestPipeline(t, true, func(_ context.Context, _ dispatcher.HandleRequest) (dispatcher.Reply, error) {
+		return dispatcher.Reply{Text: "[静默] 今日无日程变化"}, nil
+	})
+	evt := events.Event{
+		Type:      events.TypeTaskCompleted,
+		SessionID: "default",
+		Channel:   "agent_hook",
+		Payload: map[string]any{
+			"agent": "codebuddy", "status": "done", "output": "今天没有日程安排",
+		},
+	}
+	p.HandleEvent(context.Background(), evt)
+	if msgs, err := database.GetRecentMessages("default", 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("调度员判定 [静默] 时不应推送，msgs=%v err=%v", msgs, err)
+	}
+}
+
+// 失败且无输出时：兜底展示错误原因，不静默丢弃。
+func TestComposeRawCompletionNotificationFailedFallback(t *testing.T) {
+	evt := events.Event{
+		Type:    events.TypeTaskCompleted,
+		Channel: "agent_hook",
+		Payload: map[string]any{
+			"agent": "antigravity", "status": "failed", "error": "认证过期",
+		},
+	}
+	text, producer := composeRawCompletionNotification(evt, false)
+	if producer != "antigravity" {
+		t.Fatalf("producer 期望 antigravity，实际 %q", producer)
+	}
+	if !strings.Contains(text, "【antigravity | failed】") || !strings.Contains(text, "认证过期") {
+		t.Fatalf("失败兜底应带状态头与错误原因，got:\n%s", text)
+	}
+}
+
+// 外部 agent hook 通知（codex-hook / antigravity-stop-hook 等 TypeSystem 事件）：
+// 调度员照常内部处理，但对外直接输出原始 content 全文（保留排版、不截断、不用小满总结）。
+func TestHandleExternalEventAgentHookOutputsRawContent(t *testing.T) {
+	rawContent := "状态: 正常完成\n工作目录: /home/volsifly/work/hongling\n\n【Agent 回复】\n" +
+		strings.Repeat("这是一段超过200字的完整原始回复内容。", 15)
+	var dispCalled int
+	p, database := newTestPipeline(t, true, func(_ context.Context, _ dispatcher.HandleRequest) (dispatcher.Reply, error) {
+		dispCalled++
+		return dispatcher.Reply{Text: "小满自己改写的一句简短总结"}, nil
+	})
+
+	evt := events.Event{
+		Type:      events.TypeSystem,
+		SessionID: "default",
+		Name:      "Antigravity 任务完成",
+		Channel:   "antigravity",
+		Source:    "antigravity-stop-hook",
+		Content:   rawContent,
+		Payload: map[string]any{
+			"event_name": "Antigravity 任务完成",
+			"channel":    "antigravity",
+			"source":     "antigravity-stop-hook",
+			"content":    rawContent,
+		},
+	}
+	p.HandleExternalEvent(context.Background(), evt)
+
+	if dispCalled != 1 {
+		t.Fatalf("外部 agent 通知仍应调用调度员内部处理 1 次，实际 %d 次", dispCalled)
+	}
+	msgs, err := database.GetRecentMessages("default", 10)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("期望落库 1 条消息，msgs=%v err=%v", msgs, err)
+	}
+	want := "【antigravity】\n" + rawContent
+	if msgs[0].Content != want {
+		t.Fatalf("外部 agent 通知应直出完整原文:\nwant len=%d\ngot len=%d\ngot=%s",
+			len(want), len(msgs[0].Content), msgs[0].Content)
+	}
+}
+
+// 非 agent 外部系统事件（如评论巡检、手机同步、CI）与邮件事件不受影响，继续输出小满回复。
+func TestNonAgentEventsKeepDispatcherReply(t *testing.T) {
+	p, database := newTestPipeline(t, true, func(_ context.Context, _ dispatcher.HandleRequest) (dispatcher.Reply, error) {
+		return dispatcher.Reply{Text: "小满正常整理的业务回复"}, nil
+	})
+
+	nonAgentSys := events.Event{
+		Type:      events.TypeSystem,
+		SessionID: "default",
+		Name:      "hongling.comment.watch",
+		Channel:   "hongling_comment_watch",
+		Source:    "hongling_comment_watch",
+		Content:   "原始评论 JSON",
+		Payload: map[string]any{
+			"event_name": "hongling.comment.watch",
+			"channel":    "hongling_comment_watch",
+			"source":     "hongling_comment_watch",
+			"content":    "原始评论 JSON",
+		},
+	}
+	p.HandleEvent(context.Background(), nonAgentSys)
+
+	emailEvt := events.Event{
+		Type:      events.TypeEmail,
+		SessionID: "default",
+		Name:      "new_mail_batch",
+		Channel:   "email",
+		Source:    "imap_poll",
+		Content:   "原始邮件批次内容",
+		Payload: map[string]any{
+			"batch": true, "source": "imap_poll",
+		},
+	}
+	p.HandleEvent(context.Background(), emailEvt)
+
+	msgs, err := database.GetRecentMessages("default", 10)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("期望 2 条消息，msgs=%v err=%v", msgs, err)
+	}
+	for i, m := range msgs {
+		if m.Content != "小满正常整理的业务回复" {
+			t.Errorf("第 %d 条非 agent 事件应保持小满回复，实际 %q", i, m.Content)
+		}
 	}
 }

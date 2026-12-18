@@ -1,0 +1,133 @@
+/* Workspace finishes only. Geometry and responsive rules live in index.html. */
+:root {
+  --text: #21233e;
+  --muted: #545875;
+  --accent: #6851d9;
+  --accent2: #4935ac;
+  --accent-soft: #e6e2ff;
+  --border: rgb(76 70 130 / 14%);
+  --glint: inset 0 1px 1px #fffffff2, inset 1px 0 1px #ffffff8c,
+           inset -1px -1px 2px #7479bc21;
+  --glass-shadow: var(--glint), 0 9px 28px #33377513, 0 2px 5px #4c57940a;
+  --glass: linear-gradient(130deg, #ffffffad, #ffffff54 46%, #f8faff80);
+  --tint: linear-gradient(145deg, #927cff, #6550d4 62%, #5646bf);
+}
+body {
+  background:
+    radial-gradient(ellipse 57% 65% at 96% 2%, #a4e7f7, transparent 86%),
+    radial-gradient(ellipse 58% 50% at 68% 107%, #ffcede, transparent 86%),
+    radial-gradient(ellipse 54% 70% at 0 80%, #b7b3fc, transparent 83%),
+    linear-gradient(120deg, #e5ddff, #dce9ff 49%, #c3d2fd);
+}
+/* Soft intersecting arcs remain visible through the frosted surfaces. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -2;
+  background:
+    radial-gradient(ellipse 83% 97% at 100% 116%, transparent 73%, #eeeaff70 83%, #ffffffa3 83.4%, #9b94e72b 84%, transparent 95%),
+    radial-gradient(ellipse 74% 115% at 4% -30%, transparent 77%, #fff8 87%, #ffffffab 87.4%, #b1a5fc57 88%, transparent 99%),
+    radial-gradient(ellipse 75% 80% at 20% 126%, #b09cf655, #ffffff69 74%, #9eaff43d 75%, transparent 91%);
+}
+#appbar, .pane, #latest-bar, #input-dock, #avatar-menu, #chat-drawer, .modal-card {
+  background: var(--glass);
+  border-color: #ffffffb8;
+  box-shadow: var(--glass-shadow);
+  -webkit-backdrop-filter: blur(22px) saturate(135%);
+  backdrop-filter: blur(22px) saturate(135%);
+}
+#appbar { box-shadow: inset 0 -1px #ffffff54, 0 3px 15px #4545900c; }
+.pane { border-radius: 22px; }
+/* Preserve the silhouette behind the notebook. */
+#workspace > section {
+  -webkit-backdrop-filter: saturate(115%);
+  backdrop-filter: saturate(115%);
+}
+.pane-head, .drawer-head, .modal-head, .ob-toolbar, .modal-foot {
+  background: linear-gradient(175deg, #ffffff60, #ffffff20);
+  box-shadow: 0 1px #ffffff61;
+}
+.nb-toc { background: #e7e8ff35; }
+.nb-card, .todo-card, .msg-bubble, .file-chip {
+  border-radius: 16px;
+  border-color: #ffffffcc;
+  background: linear-gradient(135deg, #ffffffbf, #ffffff89);
+  box-shadow: var(--glint), 0 4px 12px #3948780a;
+}
+.nb-card.fresh {
+  border-color: #a399ed99;
+  background: linear-gradient(130deg, #ffffffd9, #f0edff9c);
+}
+.nb-card:hover, .todo-card:hover {
+  background-color: #ffffff87;
+  border-color: #a297f6;
+  box-shadow: var(--glint), 0 7px 20px #3f468b1c;
+}
+.nb-body-wrap.collapsed {
+  mask-image: linear-gradient(black calc(100% - 36px), transparent);
+}
+.nb-body-wrap.collapsed::after { display: none; }
+.search-box, .ob-mode-group {
+  background: #edf0ff66;
+  border-color: #ffffffa8;
+  box-shadow: inset 0 2px 5px #42478012, 0 1px 1px #ffffffb5;
+}
+input::placeholder, textarea::placeholder { color: #606681; }
+.pill-tab, .mini-btn, .ob-tool-btn, .ob-status-select, .ch-pill, .count-badge, .latest-tag {
+  background: #ffffff88;
+  border-color: #ffffffb3;
+  border-radius: 999px;
+  box-shadow: var(--glint), 0 2px 5px #3439820c;
+}
+.toc-item, .menu-item { border-radius: 12px; }
+.toc-item:hover, .menu-item:hover, .pill-tab:hover, .mini-btn:hover { background: #ffffffbe; }
+.toc-item.active, .mini-btn.primary {
+  color: #42329c;
+  background: linear-gradient(120deg, #ffffffdb, #dad7ffbc);
+  box-shadow: var(--glint), 0 3px 10px #5845af12;
+}
+.pill-tab.active, #send, .msg-item.user .msg-bubble {
+  background: var(--tint);
+  border-color: #7864de;
+  box-shadow: inset 0 1px 2px #ffffff91, inset 0 -2px 4px #4932b344, 0 4px 10px #5743be30;
+}
+#send { border-radius: 999px; }
+#send:enabled:hover { filter: brightness(1.09); }
+#latest-bar, #input-dock { background-color: #ffffff45; border-radius: 20px; }
+#latest-bar:hover { background-color: #ffffff82; }
+#input-dock:focus-within, .search-box:focus-within {
+  background-color: #ffffffb5;
+  border-color: #9686ed;
+  box-shadow: var(--glass-shadow), 0 0 0 3px #7665db20;
+}
+#avatar-menu, #chat-drawer, .modal-card {
+  background-color: #f3f5ffce;
+  box-shadow: var(--glint), 0 16px 54px #2d295633;
+}
+#avatar-menu { border-radius: 18px; }
+#drawer-mask, #nb-modal {
+  background: #28284638;
+  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: blur(5px);
+}
+.ob-editor-pane { background: #ffffff75; }
+@media (prefers-reduced-transparency: reduce) {
+  #appbar, .pane, #avatar-menu, #latest-bar, #input-dock, #chat-drawer, .modal-card {
+    background: #f9f9ff;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .pill-tab, .mini-btn, #send, #latest-bar, #input-dock {
+    transition: background-color .18s, border-color .18s, box-shadow .18s, filter .18s;
+  }
+  .pill-tab:hover, .mini-btn:hover, #send:enabled:hover {
+    box-shadow: inset 0 2px 3px #ffffffb8, inset 0 -1px 2px #48438830, 0 4px 12px #625aa22b;
+  }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .pane, #appbar, #input-dock, #latest-bar { background-color: #f6f7ffd9; }
+}

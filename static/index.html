@@ -448,6 +448,72 @@
     gap: 8px;
     z-index: 25;
   }
+  /* The camera includes overhead clearance for the stretch. The standing mesh
+     fills 83% of this transparent background layer. */
+  body { isolation: isolate; }
+  #companion {
+    position: fixed;
+    z-index: -1;
+    bottom: -1dvh;
+    left: -2dvh;
+    opacity: .29;
+    width: 35dvh;
+    height: 60dvh;
+    pointer-events: none;
+    user-select: none;
+    container-type: inline-size;
+  }
+  @media (min-width: calc(1400px + 64vh)) { #companion { opacity: 1; } }
+  #mascot { display: block; width: 100%; height: 100%; }
+  #companion::before {
+    content: "";
+    position: absolute;
+    inset: 95% 19% 1%;
+    background: radial-gradient(ellipse, #46337e38, transparent 69%);
+    z-index: -1;
+  }
+  #companion:not(:has(.ready)) { visibility: hidden; }
+  :root[data-mascot3d="off"] #companion { display: none; }
+  .melody { display: none; position: absolute; color: #8357c3; font: bold 10cqw Georgia,serif; }
+  [data-pose="music"] ~ .melody { display: block; animation: float-note 2.1s ease-in-out infinite; }
+  .melody:nth-of-type(1) { left: 10%; top: 24%; }
+  .melody:nth-of-type(2) { right: 11%; top: 18%; animation-delay: -1.1s; }
+  .code-window {
+    display: none;
+    position: absolute;
+    left: 34%;
+    top: 39.3%;
+    width: 32%;
+    padding: 2cqw 3cqw;
+    border: 1px solid #cebaff;
+    border-radius: 2cqw;
+    background: #292143e8;
+    box-shadow: 0 0 4cqw #9872eb55;
+    font: 500 3.4cqw/1.25 monospace;
+    color: #ecdfff;
+  }
+  [data-pose="coding"] ~ .code-window { display: block; }
+  .code-window span {
+    display: block;
+    width: 100%;
+    height: 1.25em;
+    white-space: pre;
+    overflow: hidden;
+    animation: type-line 4s steps(8) infinite;
+  }
+  .code-window span:nth-child(2) { color: #97f5d4; animation-delay: .8s; }
+  .code-window span:nth-child(3) { color: #ffce91; animation-delay: 1.6s; }
+  @keyframes type-line {
+    0% { width: 0; }
+    20%, 85% { width: 100%; }
+    100% { width: 0; }
+  }
+  @keyframes float-note {
+    0% { opacity: 0; transform: translateY(50%) rotate(-15deg); }
+    35% { opacity: 1; }
+    100% { opacity: 0; transform: translateY(-130%) rotate(14deg); }
+  }
+  @media (prefers-reduced-motion: reduce) { [data-pose="music"] ~ .melody, .code-window span { animation: none; } }
   #latest-bar {
     background: rgba(255, 255, 255, 0.96);
     backdrop-filter: blur(8px);
@@ -659,6 +725,7 @@
     .pane { min-height: 320px; }
   }
 </style>
+<link rel="stylesheet" href="/workspace-glass.css">
 </head>
 <body>
 
@@ -722,6 +789,25 @@
 </main>
 
 <!-- 底部：最近一条消息 + 输入框 -->
+<div id="companion" aria-hidden="true">
+  <canvas id="mascot" width="350" height="600"></canvas>
+  <div class="code-window"><span>if (ok) {</span><span>  run();</span><span>}</span></div>
+  <span class="melody">♪</span><span class="melody">♫</span>
+</div>
+<script>
+  (function () {
+    let mascotLoaded = false;
+    function syncMascot3d() {
+      const enabled = !!(window.XiaomanUI && window.XiaomanUI.getPrefs().enable3dMascot);
+      if (enabled && !mascotLoaded) {
+        mascotLoaded = true;
+        import("/mascot.js");
+      }
+    }
+    syncMascot3d();
+    window.addEventListener("xiaoman:ui-prefs-change", syncMascot3d);
+  })();
+</script>
 <div id="bottom-dock">
   <div id="latest-bar" onclick="openDrawer()" title="点击展开完整对话记录">
     <span class="latest-tag" id="latest-role">小满</span>
@@ -1431,6 +1517,7 @@ async function fetchIncrementalMessages() {
     const exist = new Set(allMessages.map(m => m.id));
     allMessages = [...allMessages, ...newly.filter(m => !exist.has(m.id))];
     renderMessages();
+    window.dispatchEvent(new Event("messages-updated"));
     // 每次小满回答或有新消息时，自动刷新记事本与提醒待办
     loadNotebook();
     loadTodos();
@@ -1488,18 +1575,22 @@ async function sendMessage() {
   renderFileChips();
   updateSendState();
 
+  let sent;
   if (files.length) {
     const fd = new FormData();
     fd.append("content", content);
     fd.append("channel", "web");
     files.forEach(f => fd.append("files", f));
-    await fetch("/api/tasks/upload", { method: "POST", body: fd });
+    sent = await fetch("/api/tasks/upload", { method: "POST", body: fd });
   } else {
-    await fetch("/api/tasks", {
+    sent = await fetch("/api/tasks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content, channel: "web" })
     });
+  }
+  if (sent.ok) {
+    sent.json().then(task => window.dispatchEvent(new CustomEvent("task-submitted", { detail: task }))).catch(() => {});
   }
   fetchIncrementalMessages();
 }

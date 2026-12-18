@@ -1,6 +1,6 @@
 (function () {
   const STORAGE_KEY = "xiaoman_ui_prefs";
-  const DEFAULT_PREFS = { fontScale: 1 };
+  const DEFAULT_PREFS = { fontScale: 1, enable3dMascot: false };
 
   function clampScale(v) {
     const n = Number(v);
@@ -17,6 +17,7 @@
         ...DEFAULT_PREFS,
         ...(parsed && typeof parsed === "object" ? parsed : {}),
         fontScale: clampScale(parsed && parsed.fontScale),
+        enable3dMascot: Boolean(parsed && parsed.enable3dMascot),
       };
     } catch (_) {
       return { ...DEFAULT_PREFS };
@@ -26,15 +27,22 @@
   function applyPrefs(prefs) {
     const p = prefs || getPrefs();
     const scale = clampScale(p.fontScale);
+    const enable3dMascot = Boolean(p.enable3dMascot);
     const root = document.documentElement;
     root.style.setProperty("--ui-font-scale", String(scale));
     root.style.zoom = scale === 1 ? "" : String(scale);
-    return { ...p, fontScale: scale };
+    root.dataset.mascot3d = enable3dMascot ? "on" : "off";
+    const normalized = { ...p, fontScale: scale, enable3dMascot };
+    try {
+      window.dispatchEvent(new CustomEvent("xiaoman:ui-prefs-change", { detail: normalized }));
+    } catch (_) {}
+    return normalized;
   }
 
   function savePrefs(partial) {
     const next = { ...getPrefs(), ...(partial || {}) };
     next.fontScale = clampScale(next.fontScale);
+    next.enable3dMascot = Boolean(next.enable3dMascot);
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     } catch (_) {}
@@ -49,6 +57,9 @@
     savePrefs,
     setFontScale(scale) {
       return savePrefs({ fontScale: scale });
+    },
+    setEnable3dMascot(enabled) {
+      return savePrefs({ enable3dMascot: Boolean(enabled) });
     },
   };
 

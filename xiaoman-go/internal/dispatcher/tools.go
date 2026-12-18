@@ -18,6 +18,7 @@ import (
 	"xiaoman/internal/cliproc"
 	"xiaoman/internal/db"
 	"xiaoman/internal/iolayers"
+	"xiaoman/internal/memsearch"
 	"xiaoman/internal/notebook"
 	"xiaoman/internal/scheduler"
 	"xiaoman/internal/settings"
@@ -246,15 +247,153 @@ func (d *Dispatcher) readMemory(_ context.Context, _ noArgs) (string, error) {
 }
 
 type writeMemoryArgs struct {
-	Content string `json:"content" jsonschema:"完整的新内容（整体覆写，而非增量）"`
+	Content string `json:"content" jsonschema:"完整的新内容（整体覆写，而非增量；日常小改请优先用 patch_memory）"`
+	Force   bool   `json:"force,omitempty" jsonschema:"仅在确实需要大幅精简或重置 memory.md 时传 true，默认 false 开启防误冲保护"`
+}
+
+// snapshotMemory 在改写 memory.md 前自动留一份时间戳快照到 data/backup/，并保留最近 30 份。
+func (d *Dispatcher) snapshotMemory(oldBytes []byte) {
+	if strings.TrimSpace(string(oldBytes)) == "" {
+		return
+	}
+	backupDir := filepath.Join(filepath.Dir(d.cfg.MemoryPath), "backup")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return
+	}
+	name := fmt.Sprintf("memory-%s.md", time.Now().Format("20060102-150405"))
+	_ = os.WriteFile(filepath.Join(backupDir, name), oldBytes, 0o644)
+
+	// 滚动清理：只保留最近 30 份 memory-*.md 快照
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		return
+	}
+	var snaps []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), "memory-") && strings.HasSuffix(e.Name(), ".md") {
+			snaps = append(snaps, e.Name())
+		}
+	}
+	if len(snaps) > 30 {
+		slices.Sort(snaps)
+		for _, old := range snaps[:len(snaps)-30] {
+			_ = os.Remove(filepath.Join(backupDir, old))
+		}
+	}
 }
 
 func (d *Dispatcher) writeMemory(_ context.Context, args writeMemoryArgs) (string, error) {
 	d.EnsureCoreFiles()
+	oldBytes, _ := os.ReadFile(d.cfg.MemoryPath)
+	trimmedNew := strings.TrimSpace(args.Content)
+	if trimmedNew == "" {
+		return "拒绝写入：content 不能为空。如需小幅修改请用 patch_memory。", nil
+	}
+	// 防误冲护栏：防止把几千字的 memory.md 误覆写成 placeholder 或极短片段
+	if !args.Force && len(oldBytes) > 500 {
+		low := strings.ToLower(trimmedNew)
+		if len(trimmedNew) < 200 && (strings.Contains(low, "placeholder") || strings.Contains(low, "todo")) {
+			return "拒绝写入：检测到疑似占位内容（placeholder/todo），已拦截防止误冲 memory.md。请先 read_memory 获取完整内容后再修改，或改用 patch_memory。", nil
+		}
+		if len(args.Content)*100 < len(oldBytes)*35 {
+			return fmt.Sprintf("拒绝写入：新内容（%d 字节）不足原 memory.md（%d 字节）的 35%%，触发防误冲保护。如确需大幅精简请传 force=true；日常增量更新请改用 patch_memory。", len(args.Content), len(oldBytes)), nil
+		}
+	}
+	d.snapshotMemory(oldBytes)
 	if err := os.WriteFile(d.cfg.MemoryPath, []byte(args.Content), 0o644); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("记忆已保存（%d 字符）", len([]rune(args.Content))), nil
+	return fmt.Sprintf("记忆已保存（%d 字符，旧版已自动快照至 data/backup/）", len([]rune(args.Content))), nil
+}
+
+type patchMemoryArgs struct {
+	OldText    string `json:"old_text,omitempty" jsonschema:"要替换的原精确文本（留空则走末尾追加模式）"`
+	NewText    string `json:"new_text,omitempty" jsonschema:"替换后的新文本（配合 old_text 使用；留空表示删除 old_text）"`
+	AppendText string `json:"append_text,omitempty" jsonschema:"追加到 memory.md 末尾的内容（当 old_text 为空时生效）"`
+}
+
+func (d *Dispatcher) patchMemory(_ context.Context, args patchMemoryArgs) (string, error) {
+	d.EnsureCoreFiles()
+	oldBytes, err := os.ReadFile(d.cfg.MemoryPath)
+	if err != nil {
+		return "", err
+	}
+	content := string(oldBytes)
+	var updated string
+
+	if args.OldText != "" {
+		count := strings.Count(content, args.OldText)
+		if count == 0 {
+			return "未找到匹配的 old_text，请先调用 read_memory 核对原文后再试。", nil
+		}
+		if count > 1 {
+			return fmt.Sprintf("old_text 在 memory.md 中出现了 %d 次，请提供更长、唯一的上下文片段。", count), nil
+		}
+		updated = strings.Replace(content, args.OldText, args.NewText, 1)
+	} else if strings.TrimSpace(args.AppendText) != "" {
+		sep := "\n"
+		if strings.HasSuffix(content, "\n") || content == "" {
+			sep = ""
+		}
+		updated = content + sep + strings.TrimSpace(args.AppendText) + "\n"
+	} else {
+		return "请提供 old_text（用于局部替换/删除）或 append_text（用于末尾追加）。", nil
+	}
+
+	d.snapshotMemory(oldBytes)
+	if err := os.WriteFile(d.cfg.MemoryPath, []byte(updated), 0o644); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("记忆已增量更新（当前 %d 字符，旧版已自动快照）", len([]rune(updated))), nil
+}
+
+// ---------- search_memory（L1 FTS5 + L2 向量 RRF 混合检索）----------
+
+func (d *Dispatcher) getMemSearch() (*memsearch.Engine, error) {
+	d.memSearchMu.Lock()
+	defer d.memSearchMu.Unlock()
+	if d.memSearch != nil {
+		return d.memSearch, nil
+	}
+	if d.database == nil || d.database.SQL() == nil {
+		return nil, fmt.Errorf("database 未初始化")
+	}
+	eng, err := memsearch.New(d.database.SQL(), d.cfg.DataDir, memsearch.EmbedConfig{})
+	if err != nil {
+		return nil, err
+	}
+	d.memSearch = eng
+	return eng, nil
+}
+
+type searchMemoryArgs struct {
+	Query string `json:"query" jsonschema:"检索关键词或自然语言问题（支持中英文混合）"`
+	Scope string `json:"scope,omitempty" jsonschema:"检索范围：all（默认，全量）| memory | notebook | archive | skill"`
+	Limit int    `json:"limit,omitempty" jsonschema:"最多返回条数，默认 5，最大 20"`
+}
+
+func (d *Dispatcher) searchMemory(ctx context.Context, args searchMemoryArgs) (string, error) {
+	if strings.TrimSpace(args.Query) == "" {
+		return "query 不能为空。", nil
+	}
+	eng, err := d.getMemSearch()
+	if err != nil {
+		return "", err
+	}
+	hits, err := eng.Search(ctx, args.Query, args.Scope, args.Limit)
+	if err != nil {
+		return "", err
+	}
+	if len(hits) == 0 {
+		return fmt.Sprintf("未在记忆库（scope=%s）中检索到与「%s」相关的内容。", args.Scope, args.Query), nil
+	}
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("共召回 %d 条相关记忆（按相关度排序，需看全文可按路径读取）：\n", len(hits)))
+	for i, h := range hits {
+		sb.WriteString(fmt.Sprintf("%d. [%s][%s] %s（%s | %s | score=%.4f）\n   摘要：%s\n",
+			i+1, h.Scope, h.Source, h.Title, h.Path, h.ModTime, h.Score, h.Snippet))
+	}
+	return sb.String(), nil
 }
 
 // ---------- 工作区台账 ----------

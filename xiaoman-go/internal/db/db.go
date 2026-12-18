@@ -37,6 +37,9 @@ func Open(path string) (*DB, error) {
 	return &DB{conn: conn}, nil
 }
 
+// SQL 返回底层 *sql.DB（供扩展索引模块如 memsearch 复用同一库连接）。
+func (d *DB) SQL() *sql.DB { return d.conn }
+
 // Close 关闭连接。
 func (d *DB) Close() error { return d.conn.Close() }
 

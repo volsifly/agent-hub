@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"xiaoman/internal/cliagent"
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
+	"xiaoman/internal/memsearch"
 	"xiaoman/internal/scheduler"
 )
 
@@ -49,12 +51,14 @@ type EmitFn func(event string, payload map[string]any)
 
 // Dispatcher 调度员。
 type Dispatcher struct {
-	cfg      *config.Config
-	database *db.DB
-	engine   *cliagent.Engine
-	sched    *scheduler.Scheduler
-	selfExe  string
-	model    *openai.ChatModel // nil = LLM 未配置
+	cfg         *config.Config
+	database    *db.DB
+	engine      *cliagent.Engine
+	sched       *scheduler.Scheduler
+	selfExe     string
+	model       *openai.ChatModel // nil = LLM 未配置
+	memSearchMu sync.Mutex
+	memSearch   *memsearch.Engine
 }
 
 // New 构造调度员；LLM 未配置时返回的实例 Handle 会返回 ErrLLMNotConfigured。
@@ -678,8 +682,14 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 	t, err = utils.InferTool("read_memory", "读取长期记忆文件 memory.md 的全部内容。", d.readMemory)
 	add1(t, err, "read_memory")
 	t, err = utils.InferTool("write_memory",
-		"整体覆写长期记忆文件 memory.md（传入完整的新内容，而非增量）。", d.writeMemory)
+		"整体覆写长期记忆文件 memory.md（内置防误冲保护与自动快照；日常小改请优先使用 patch_memory）。", d.writeMemory)
 	add1(t, err, "write_memory")
+	t, err = utils.InferTool("patch_memory",
+		"增量修改长期记忆 memory.md：传 old_text+new_text 精确替换/删除，或传 append_text 末尾追加（自动快照，安全省 Token）。", d.patchMemory)
+	add1(t, err, "patch_memory")
+	t, err = utils.InferTool("search_memory",
+		"混合检索（L1 FTS5 BM25 + L2 语义向量 RRF）小满全部记忆：memory.md、记事本 active/archive 归档笔记与 skills，返回最相关摘要片段与路径。", d.searchMemory)
+	add1(t, err, "search_memory")
 	t, err = utils.InferTool("list_workspaces",
 		"列出工作区的名称、路径、用途、常用 agent、最近任务、更新时间，"+
 			"以及任务说明（task_desc）的前 300 字摘要；需要全文用 read_workspace_task。", d.listWorkspaces)

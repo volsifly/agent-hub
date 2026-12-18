@@ -281,21 +281,25 @@ type Scheduler struct {
 	database *db.DB
 	queue    *taskqueue.Queue // agent 类任务注入调度员事件队列用
 
-	mu     sync.Mutex
-	nextAt map[int64]time.Time
-	cancel context.CancelFunc
-	done   chan struct{}
-	wg     sync.WaitGroup
-	loaded bool
+	mu              sync.Mutex
+	nextAt          map[int64]time.Time
+	running         map[int64]bool
+	lastScheduleRun map[int64]time.Time
+	cancel          context.CancelFunc
+	done            chan struct{}
+	wg              sync.WaitGroup
+	loaded          bool
 }
 
 // New 构造调度器（queue 可后置 SetQueue）。
 func New(cfg *config.Config, database *db.DB) *Scheduler {
 	return &Scheduler{
-		cfg:      cfg,
-		database: database,
-		nextAt:   map[int64]time.Time{},
-		done:     make(chan struct{}),
+		cfg:             cfg,
+		database:        database,
+		nextAt:          map[int64]time.Time{},
+		running:         map[int64]bool{},
+		lastScheduleRun: map[int64]time.Time{},
+		done:            make(chan struct{}),
 	}
 }
 
@@ -534,6 +538,28 @@ func (s *Scheduler) DeleteJob(jobID int64) (bool, error) {
 
 // RunJobOnce 执行一次定时任务（调度触发与 schedule_run_now 手动触发共用）。
 func (s *Scheduler) RunJobOnce(jobID int64, manual bool) map[string]any {
+	s.mu.Lock()
+	if s.running[jobID] {
+		s.mu.Unlock()
+		logf("任务 id=%d 仍在执行中，跳过本次重复触发（manual=%v）", jobID, manual)
+		return map[string]any{"ok": false, "status": "skipped", "error": fmt.Sprintf("定时任务 %d 正在执行中，已跳过重复触发", jobID)}
+	}
+	if !manual {
+		if last, ok := s.lastScheduleRun[jobID]; ok && time.Since(last) < 2*time.Minute {
+			s.mu.Unlock()
+			logf("任务 id=%d 2 分钟内已自动触发过，跳过防抖重复触发", jobID)
+			return map[string]any{"ok": false, "status": "skipped", "error": fmt.Sprintf("定时任务 %d 2 分钟内已触发过，跳过重复执行", jobID)}
+		}
+		s.lastScheduleRun[jobID] = time.Now()
+	}
+	s.running[jobID] = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.running, jobID)
+		s.mu.Unlock()
+	}()
+
 	row, err := s.database.GetJob(jobID)
 	if err != nil || row == nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("定时任务 %d 不存在", jobID)}

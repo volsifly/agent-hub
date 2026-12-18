@@ -14,10 +14,17 @@
 - **CLI session 复用**：同一事项的多轮调整自动续接上次 session；支持 `session_key` 显式归组、`session_id` 续接已知（含外部）会话；同一 session 默认排队串行，`session_policy=restart` 可停止旧执行后重做。
 - **工作区台账**：`workspaces` 表登记候选运行目录（名称、绝对路径、用途、常用 agent、最近任务、任务说明）；调度员据此选目录并在派发前读取约束，管理页提供增删改查与异步摘要刷新。
 - **小满记事本**：以 `topic_key` 为单位，把每个事项的结果总结持续追加到 `data/notebook/<topic_key>.md`；支持归档 / 恢复、网页「记事本」页签回溯。
-- **定时任务**：支持 cron 与固定间隔，任务类型分 `command`（直接跑 shell）和 `agent`（把 payload 作为用户消息交给调度员）；重启后自动恢复启用中的任务。
+- **L1+L2 混合记忆检索与安全写入**：
+  - `read_memory` / `patch_memory`（增量替换与追加）/ `write_memory`（内置防误冲护栏与 `data/backup/` 滚动快照）；
+  - `internal/memsearch` + `search_memory` 工具：复用 `agent_hub.sqlite3` 实现 **L1（SQLite FTS5 中文 Bigram + BM25）** 与 **L2（纯 Go 内存余弦向量检索 + RRF 融合排序）**，毫秒级渐进式召回 `memory.md`、`notebook/`（含 `archive/` 归档）与 `skills/`；配置 `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` 自动启用 L2，未配置时优雅降级为纯 L1；
+  - 提供 `scripts/backup-memory-git.sh` 自动将核心记忆文件推送到自建轻量 Git 服务（如 Forgejo）做版本化异地备份。
+- **定时任务与防重入调度**：支持 cron 与固定间隔，任务类型分 `command`（直接跑 shell）和 `agent`（把 payload 作为用户消息交给调度员）；重启后自动恢复启用中的任务，`internal/scheduler` 内置同任务并发互斥锁与 2 分钟防抖，避免双触发并发。
 - **多渠道接入**：钉钉（Stream 长连接或 HTTP 回调）、微信 ilink（扫码登录，见下「渠道」节）、邮件（`mailtool serve` 聚合新邮件为 `new_mail_batch` 事件）与网页共用同一事件链路，渠道凭据齐全才启用对应通道。
 - **额度预检与用量快照**：派发前经 `quotaguard` 检查 Codex 周窗口剩余（低于 `CODEX_WEEKLY_BLOCK_REMAINING_PCT` 时拒绝派发）；用量快照可经 `/api/quota` 查询、`/api/quota/cleanup` 清理（保留期与清理间隔由 `QUOTA_*` 配置）。
-- **三级自我进化**：记忆级（`AGENTS.md`）→ Skill 级（`data/skills/`）→ 程序级（`self_evolve` 委派 CLI 修改自身代码，`restart_self` 重启生效）。
+- **职责路由数据化与三级自我进化**：
+  - 派发依据以「Agent 管理」中各 agent 的 `info`（特点、擅长、专属/兜底职责与禁派护栏）及当前工具清单为准，支持 `update_agent_info` 实时同步；
+  - 记忆级（`memory.md` / `AGENTS.md`）→ Skill 级（`data/skills/`）→ 程序级（`self_evolve` 委派 CLI 修改自身代码，`restart_self` 重启生效），并支持通过每日例行反思任务统一完成记事本整理、失败任务复盘、长期记忆增量更新、Agent 信息核对与 Skill 翻新。
+- **Web 交互与 3D 形象**：网页端支持毛玻璃工作区样式与 Three.js 3D 小满形象展示（`static/mascot.js`、`static/xiaoman.glb`）。
 - **附件与看图**：消息附件落盘后把本地路径写入任务说明；`attach_file` 把本机文件挂到本次回复（全渠道），`send_file` 只直发钉钉；微信 / 钉钉图片默认以 data URL 内联给主模型识别，也可配置独立视觉模型。
 - **Agent 能力摸底**：启动即采集，之后按 `AGENT_PROFILE_SURVEY_HOURS`（默认 24 小时）探测各 CLI 的版本 / 模型 / MCP / Skills / 会话能力，写入 `data/agent_profiles.md`，供 `read_agent_profiles` 查询。
 - **可靠性与审计**：每次 CLI 执行都有命令、工作目录、输出、退出码和耗时台账；任务队列支持重试与重启恢复；CLI 快速失败熔断、Codex 额度预检、启动对账用于兜底残留执行。

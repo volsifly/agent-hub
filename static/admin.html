@@ -201,6 +201,13 @@ td.ws-path { max-width:300px; word-break:break-all; }
           </div>
         </div>
       </div>
+      <div class="row" style="margin-top:12px;align-items:center;gap:10px;">
+        <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;color:var(--fg);">
+          <input type="checkbox" id="ui.enable_3d_mascot" onchange="onUi3dMascotChange(this.checked)">
+          <span>开启 3D 小满</span>
+        </label>
+        <span class="dim">默认关闭；开启后在首页左下角展示 3D 小满形象并实时同步</span>
+      </div>
     </div>
     <div class="row">
       <button class="act" onclick="saveSettings()">保存设置</button>
@@ -595,17 +602,25 @@ async function loadSettings() {
 }
 function syncUiSettingsForm() {
   if (!window.XiaomanUI) return;
-  const pct = Math.round(window.XiaomanUI.getPrefs().fontScale * 100);
+  const prefs = window.XiaomanUI.getPrefs();
+  const pct = Math.round(prefs.fontScale * 100);
   const slider = $("ui.font_scale");
   const label = $("ui.font_scale.label");
   if (slider) slider.value = String(pct);
   if (label) label.textContent = pct + "%";
+  const mascotToggle = $("ui.enable_3d_mascot");
+  if (mascotToggle) mascotToggle.checked = !!prefs.enable3dMascot;
   document.querySelectorAll("[data-font-preset]").forEach(btn => {
     const active = Number(btn.dataset.fontPreset) === pct;
     btn.style.background = active ? "var(--acc)" : "";
     btn.style.color = active ? "#fff" : "";
     btn.style.borderColor = active ? "var(--acc)" : "";
   });
+}
+function onUi3dMascotChange(checked) {
+  if (!window.XiaomanUI) return;
+  window.XiaomanUI.setEnable3dMascot(checked);
+  toast(checked ? "已开启 3D 小满" : "已关闭 3D 小满");
 }
 function onUiFontScaleInput(pct) {
   if (!window.XiaomanUI) return;

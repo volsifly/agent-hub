@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小满 · 360°</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#332944;background:radial-gradient(ellipse,#fff,#eeebf9);font:14px system-ui}
+canvas{display:block;width:100%;height:100dvh;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+header,nav{position:fixed;display:flex;gap:10px;align-items:center}
+header{left:20px;top:16px;pointer-events:none}
+nav{bottom:16px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:6px;background:#ffffffe8;border-radius:24px;box-shadow:0 4px 24px #463b751c}
+button{border:none;background:#f1eefb;color:inherit;font:inherit;border-radius:18px;padding:7px 12px;cursor:pointer}
+button:hover,button[aria-pressed=true]{background:#684ba8;color:white}
+output{font-variant-numeric:tabular-nums;min-width:46px;text-align:center}
+</style>
+<canvas aria-label="小满全身模型，拖动旋转，滚轮缩放"></canvas>
+<header><strong>小满</strong><span id="hint">载入中…</span></header>
+<nav><button id="spin" aria-pressed="false">旋转</button><button id="face">头部</button><button id="reset">全身</button><output></output></nav>
+<script type="module">
+import {Scene,OrthographicCamera,WebGLRenderer,GLTFLoader,HemisphereLight,DirectionalLight} from './mascot-three.js';
+const canvas = document.querySelector('canvas');
+const spin = document.querySelector('#spin');
+const hint = document.querySelector('#hint');
+const scene = new Scene();
+const camera = new OrthographicCamera(-1,1,1,-1,.01,20);
+const renderer = new WebGLRenderer({canvas,alpha:true,antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+const key = new DirectionalLight(0xffeee4,1.15);
+key.position.set(-3,5,5);
+const rim = new DirectionalLight(0xbbaaff,3);
+rim.position.set(4,3,-4);
+scene.add(key,rim,new HemisphereLight(0xfffaff,0xffe0e8,1.1));
+let yaw=0, pitch=0, height=1.23, zoom=1, last=0, frame;
+function draw(){
+  const ratio=canvas.clientWidth/canvas.clientHeight;
+  const h=Math.max(1.55,.79/ratio)/zoom;
+  Object.assign(camera,{left:-h*ratio,right:h*ratio,top:h,bottom:-h});
+  camera.updateProjectionMatrix();
+  camera.position.set(-6*Math.sin(yaw)*Math.cos(pitch),height+6*Math.sin(pitch),6*Math.cos(yaw)*Math.cos(pitch));
+  camera.lookAt(0,height,0);
+  renderer.render(scene,camera);
+  document.querySelector('output').value=((Math.round(yaw*180/Math.PI)%360+360)%360)+'°';
+}
+function resize(){renderer.setSize(canvas.clientWidth,canvas.clientHeight,false);draw()}
+function animate(t){
+  yaw+=Math.min(60,t-last)*.00045;
+  last=t;
+  draw();
+  frame=requestAnimationFrame(animate);
+}
+function stop(){cancelAnimationFrame(frame);spin.setAttribute('aria-pressed','false')}
+spin.onclick=()=>{
+  if(spin.getAttribute('aria-pressed')==='true')return stop();
+  spin.setAttribute('aria-pressed','true');
+  last=performance.now();
+  frame=requestAnimationFrame(animate);
+};
+document.querySelector('#reset').onclick=()=>{stop();yaw=pitch=0;height=1.23;zoom=1;draw()};
+document.querySelector('#face').onclick=()=>{height=2.15;zoom=3.15;draw()};
+canvas.onpointerdown=e=>{stop();canvas.setPointerCapture(e.pointerId)};
+canvas.onpointermove=e=>{
+  if(!canvas.hasPointerCapture(e.pointerId))return;
+  yaw+=e.movementX*.01;
+  pitch=Math.max(-1.5,Math.min(1.5,pitch+e.movementY*.008));
+  draw();
+};
+canvas.onwheel=e=>{
+  e.preventDefault();
+  const old=zoom;
+  zoom=Math.min(6,Math.max(.8,zoom*Math.exp(-e.deltaY*.001)));
+  height+=(camera.top*(1-old/zoom))*(1-2*e.clientY/canvas.clientHeight);
+  draw();
+};
+addEventListener('resize',resize);
+try{
+  const {scene:model}=await new GLTFLoader().loadAsync('/xiaoman-full.glb');
+  model.getObjectByName('Keyboard').visible=false;
+  model.getObjectByName('Relaxed').visible=false;
+  model.getObjectByName('MusicArch').visible=false;
+  scene.add(model);
+  resize();
+  hint.textContent='拖动查看 · 滚轮缩放';
+}catch{hint.textContent='模型加载失败，请刷新重试'}
+</script>
+</html>

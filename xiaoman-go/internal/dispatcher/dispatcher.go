@@ -56,6 +56,7 @@ type Dispatcher struct {
 	engine      *cliagent.Engine
 	sched       *scheduler.Scheduler
 	selfExe     string
+	modelMu     sync.RWMutex
 	model       *openai.ChatModel // nil = LLM 未配置
 	memSearchMu sync.Mutex
 	memSearch   *memsearch.Engine
@@ -67,23 +68,56 @@ func New(ctx context.Context, cfg *config.Config, database *db.DB,
 	d := &Dispatcher{cfg: cfg, database: database, engine: engine, sched: sched}
 	d.selfExe = selfExecutable()
 	d.EnsureCoreFiles()
-	if !cfg.LLMConfigured() {
-		return d
+	_ = d.ReloadModel(ctx)
+	return d
+}
+
+// ReloadModel 按当前 cfg 重新初始化调度员模型（含代理配置），保存设置后可即时热生效。
+func (d *Dispatcher) ReloadModel(ctx context.Context) error {
+	if !d.cfg.LLMConfigured() {
+		d.modelMu.Lock()
+		d.model = nil
+		d.modelMu.Unlock()
+		return nil
+	}
+	httpClient, err := d.cfg.NewLLMHTTPClient(120 * time.Second)
+	if err != nil {
+		log.Printf("[dispatcher] 初始化模型代理失败（降级为不可用）: %v", err)
+		d.modelMu.Lock()
+		d.model = nil
+		d.modelMu.Unlock()
+		return err
 	}
 	cm, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
-		BaseURL:     cfg.EffectiveLLMBaseURL(),
-		APIKey:      cfg.LLMAPIKey,
-		Model:       cfg.LLMModel,
-		Temperature: cfg.LLMTemperature,
+		BaseURL:     d.cfg.EffectiveLLMBaseURL(),
+		APIKey:      d.cfg.LLMAPIKey,
+		Model:       d.cfg.LLMModel,
+		Temperature: d.cfg.LLMTemperature,
 		Timeout:     120 * time.Second,
+		HTTPClient:  httpClient,
 	})
 	if err != nil {
 		log.Printf("[dispatcher] 初始化模型失败（降级为不可用）: %v", err)
-		return d
+		d.modelMu.Lock()
+		d.model = nil
+		d.modelMu.Unlock()
+		return err
 	}
+	d.modelMu.Lock()
 	d.model = cm
-	log.Printf("[dispatcher] 调度员就绪 model=%s", cfg.LLMModel)
-	return d
+	d.modelMu.Unlock()
+	if d.cfg.LLMProxyEnabled {
+		log.Printf("[dispatcher] 调度员就绪 model=%s proxy=%s://%s:%d", d.cfg.LLMModel, d.cfg.LLMProxyType, d.cfg.LLMProxyHost, d.cfg.LLMProxyPort)
+	} else {
+		log.Printf("[dispatcher] 调度员就绪 model=%s proxy=off", d.cfg.LLMModel)
+	}
+	return nil
+}
+
+func (d *Dispatcher) getModel() *openai.ChatModel {
+	d.modelMu.RLock()
+	defer d.modelMu.RUnlock()
+	return d.model
 }
 
 // ---------- 核心文件（memory.md / AGENTS.md / 自建 skill 目录） ----------
@@ -531,7 +565,8 @@ type Reply struct {
 // Handle 跑一轮 ReAct，返回最终回复。
 // 每次调用新建 Agent 实例（工具闭包绑定本轮上下文），与 Python 版生命周期一致。
 func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (Reply, error) {
-	if d.model == nil {
+	model := d.getModel()
+	if model == nil {
 		return Reply{}, ErrLLMNotConfigured
 	}
 	if req.Scheduled {
@@ -562,7 +597,7 @@ func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (Reply, erro
 	}
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Instruction:   d.systemPrompt(),
-		Model:         d.model,
+		Model:         model,
 		ToolsConfig:   adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: tools}},
 		MaxIterations: maxIterations,
 		// 默认 GenModelInput 在检测到 SessionValues 时会用 FString 格式化 Instruction，

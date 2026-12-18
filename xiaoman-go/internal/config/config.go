@@ -76,11 +76,17 @@ type Config struct {
 	HookRetryTimes       int
 	HookRetryIntervalSec float64
 
-	LLMProvider    string
-	LLMAPIKey      string
-	LLMBaseURL     string
-	LLMModel       string
-	LLMTemperature *float32
+	LLMProvider      string
+	LLMAPIKey        string
+	LLMBaseURL       string
+	LLMModel         string
+	LLMTemperature   *float32
+	LLMProxyEnabled  bool
+	LLMProxyType     string // http | https | socks5
+	LLMProxyHost     string
+	LLMProxyPort     int
+	LLMProxyUsername string
+	LLMProxyPassword string
 
 	// DispatcherMaxSteps 调度员 ReAct Agent 单轮最大步数（graph 节点执行次数，
 	// model/tools 各算一步，即约 MaxSteps/2 轮工具调用）。太小会让多工具任务
@@ -458,10 +464,16 @@ func Load() *Config {
 		HookRetryTimes:       getenvInt("AGENT_HUB_HOOK_RETRY_TIMES", 6),
 		HookRetryIntervalSec: getenvFloat("AGENT_HUB_HOOK_RETRY_INTERVAL", 3),
 
-		LLMProvider: getenv("LLM_PROVIDER", "openai_compatible"),
-		LLMAPIKey:   os.Getenv("LLM_API_KEY"),
-		LLMBaseURL:  os.Getenv("LLM_BASE_URL"),
-		LLMModel:    os.Getenv("LLM_MODEL"),
+		LLMProvider:      getenv("LLM_PROVIDER", "openai_compatible"),
+		LLMAPIKey:        os.Getenv("LLM_API_KEY"),
+		LLMBaseURL:       os.Getenv("LLM_BASE_URL"),
+		LLMModel:         os.Getenv("LLM_MODEL"),
+		LLMProxyEnabled:  getenvBool("LLM_PROXY_ENABLED", false),
+		LLMProxyType:     strings.ToLower(getenv("LLM_PROXY_TYPE", "http")),
+		LLMProxyHost:     strings.TrimSpace(os.Getenv("LLM_PROXY_HOST")),
+		LLMProxyPort:     getenvInt("LLM_PROXY_PORT", 0),
+		LLMProxyUsername: strings.TrimSpace(os.Getenv("LLM_PROXY_USERNAME")),
+		LLMProxyPassword: os.Getenv("LLM_PROXY_PASSWORD"),
 
 		DispatcherMaxSteps: getenvInt("DISPATCHER_MAX_STEPS", DefaultDispatcherMaxSteps),
 

@@ -150,7 +150,10 @@ func callVisionAPI(cfg *config.Config, mimeType, b64 string) (string, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.VisionAPIKey)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: time.Duration(cfg.VisionTimeoutSeconds * float64(time.Second))}
+	client, err := cfg.NewLLMHTTPClient(time.Duration(cfg.VisionTimeoutSeconds * float64(time.Second)))
+	if err != nil {
+		return "", err
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err

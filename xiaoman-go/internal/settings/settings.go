@@ -22,10 +22,11 @@ import (
 
 // SecretKeys 敏感字段：读取时掩码，保存时留空表示保持原值。
 var SecretKeys = map[string]bool{
-	"llm.api_key": true, "dingtalk.app_secret": true, "vision.api_key": true,
+	"llm.api_key": true, "llm.proxy_password": true, "dingtalk.app_secret": true, "vision.api_key": true,
 }
 
 var llmProviders = map[string]bool{"openai_compatible": true, "deepseek": true, "dashscope": true}
+var llmProxyTypes = map[string]bool{"http": true, "https": true, "socks5": true}
 
 // Field 字段注册表：(json_key, config 属性名, 类型, 校验函数)。
 type Field struct {
@@ -112,6 +113,21 @@ var Fields = []Field{
 	{"llm.api_key", "LLMAPIKey", "string", nil},
 	{"llm.base_url", "LLMBaseURL", "string", []func(v any) string{httpURLValidator("base_url")}},
 	{"llm.temperature", "LLMTemperature", "float", []func(v any) string{rangeCheck("temperature", 0, 2)}},
+	{"llm.proxy_enabled", "LLMProxyEnabled", "bool", nil},
+	{"llm.proxy_type", "LLMProxyType", "string", []func(v any) string{func(v any) string {
+		s := strings.ToLower(strings.TrimSpace(fmt.Sprint(v)))
+		if s == "" {
+			return ""
+		}
+		if !llmProxyTypes[s] {
+			return "代理协议须为 http / https / socks5"
+		}
+		return ""
+	}}},
+	{"llm.proxy_host", "LLMProxyHost", "string", nil},
+	{"llm.proxy_port", "LLMProxyPort", "int", []func(v any) string{rangeCheck("代理端口", 0, 65535)}},
+	{"llm.proxy_username", "LLMProxyUsername", "string", nil},
+	{"llm.proxy_password", "LLMProxyPassword", "string", nil},
 	{"dingtalk.enabled", "DingtalkEnabled", "bool", nil},
 	{"dingtalk.app_key", "DingtalkAppKey", "string", nil},
 	{"dingtalk.app_secret", "DingtalkAppSecret", "string", nil},
@@ -174,6 +190,18 @@ func getConfigValue(cfg *config.Config, attr string) any {
 			return nil
 		}
 		return *cfg.LLMTemperature
+	case "LLMProxyEnabled":
+		return cfg.LLMProxyEnabled
+	case "LLMProxyType":
+		return cfg.LLMProxyType
+	case "LLMProxyHost":
+		return cfg.LLMProxyHost
+	case "LLMProxyPort":
+		return cfg.LLMProxyPort
+	case "LLMProxyUsername":
+		return cfg.LLMProxyUsername
+	case "LLMProxyPassword":
+		return cfg.LLMProxyPassword
 	case "DingtalkEnabled":
 		return cfg.DingtalkEnabled
 	case "DingtalkAppKey":
@@ -237,6 +265,30 @@ func setConfigValue(cfg *config.Config, attr string, v any) {
 			t := float32(f)
 			cfg.LLMTemperature = &t
 		}
+	case "LLMProxyEnabled":
+		cfg.LLMProxyEnabled, _ = v.(bool)
+	case "LLMProxyType":
+		if s, ok := v.(string); ok {
+			s = strings.ToLower(strings.TrimSpace(s))
+			if s == "" {
+				s = "http"
+			}
+			cfg.LLMProxyType = s
+		}
+	case "LLMProxyHost":
+		if s, ok := v.(string); ok {
+			cfg.LLMProxyHost = strings.TrimSpace(s)
+		}
+	case "LLMProxyPort":
+		if n, ok := toInt(v); ok {
+			cfg.LLMProxyPort = n
+		}
+	case "LLMProxyUsername":
+		if s, ok := v.(string); ok {
+			cfg.LLMProxyUsername = strings.TrimSpace(s)
+		}
+	case "LLMProxyPassword":
+		cfg.LLMProxyPassword, _ = v.(string)
 	case "DingtalkEnabled":
 		cfg.DingtalkEnabled, _ = v.(bool)
 	case "DingtalkAppKey":

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -934,17 +935,30 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "校验失败", "errors": errors})
 		return
 	}
-	// 钉钉相关字段变化时重连通道（无需重启服务）；其他配置即时生效
+	// 钉钉或 LLM 相关字段变化时即时生效（无需重启服务）
 	touched := settings.Flatten(payload)
 	touchedDingtalk := false
+	touchedLLM := false
 	for k := range touched {
 		if strings.HasPrefix(k, "dingtalk.") {
 			touchedDingtalk = true
-			break
+		}
+		if strings.HasPrefix(k, "llm.") {
+			touchedLLM = true
 		}
 	}
 	if touchedDingtalk {
 		s.restartDingtalkChannel()
+	}
+	if touchedLLM && s.disp != nil {
+		if err := s.disp.ReloadModel(context.Background()); err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "settings": settings.PublicView(),
+				"dingtalk_channel_enabled": s.cfg.DingtalkChannelEnabled(),
+				"warning":                  "配置已保存，但模型重载失败：" + err.Error(),
+			})
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "settings": settings.PublicView(),
@@ -1019,7 +1033,7 @@ func (s *Server) handleSettingsTestLLM(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	baseURL := strFromBody(body, "base_url")
 	if baseURL == "" {
-		baseURL = s.cfg.LLMBaseURL
+		baseURL = s.cfg.EffectiveLLMBaseURL()
 	}
 	apiKey := strFromBody(body, "api_key")
 	if apiKey == "" {
@@ -1033,9 +1047,45 @@ func (s *Server) handleSettingsTestLLM(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": "api_key / model 未配置"})
 		return
 	}
+	proxyEnabled := s.cfg.LLMProxyEnabled
+	if v, ok := body["proxy_enabled"].(bool); ok {
+		proxyEnabled = v
+	}
+	proxyType := strFromBody(body, "proxy_type")
+	if proxyType == "" {
+		proxyType = s.cfg.LLMProxyType
+	}
+	proxyHost := strFromBody(body, "proxy_host")
+	if _, exists := body["proxy_host"]; !exists {
+		proxyHost = s.cfg.LLMProxyHost
+	}
+	proxyPort := s.cfg.LLMProxyPort
+	if v, ok := body["proxy_port"]; ok && v != nil {
+		switch t := v.(type) {
+		case float64:
+			proxyPort = int(t)
+		case int:
+			proxyPort = t
+		}
+	}
+	proxyUsername := strFromBody(body, "proxy_username")
+	if _, exists := body["proxy_username"]; !exists {
+		proxyUsername = s.cfg.LLMProxyUsername
+	}
+	proxyPassword := strFromBody(body, "proxy_password")
+	if proxyPassword == "" {
+		proxyPassword = s.cfg.LLMProxyPassword
+	}
+	client, err := config.NewLLMHTTPClientWithProxy(
+		10*time.Second, proxyEnabled, proxyType, proxyHost, proxyPort, proxyUsername, proxyPassword,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false, "message": "代理配置无效：" + err.Error()})
+		return
+	}
 	if baseURL != "" {
 		// 只探测可达性，404/401 也算通
-		client := &http.Client{Timeout: 10 * time.Second}
 		resp, err := client.Get(baseURL)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1043,9 +1093,13 @@ func (s *Server) handleSettingsTestLLM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp.Body.Close()
+		proxyNote := ""
+		if proxyEnabled {
+			proxyNote = fmt.Sprintf("（经 %s://%s:%d 代理）", strings.ToLower(proxyType), proxyHost, proxyPort)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
-			"message": fmt.Sprintf("端点可达（HTTP %d）；api_key/model 已填，保存后调度即用", resp.StatusCode)})
+			"message": fmt.Sprintf("端点可达（HTTP %d）%s；api_key/model 已填，保存后调度即用", resp.StatusCode, proxyNote)})
 		return
 	}
 	// deepseek/dashscope 官方 provider 无需 base_url

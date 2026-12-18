@@ -172,6 +172,33 @@ td.ws-path { max-width:300px; word-break:break-all; }
         <div class="field"><label>temperature（0 ~ 2，留空用默认）</label>
           <input type="number" id="llm.temperature" step="0.1" min="0" max="2"></div>
       </div>
+      <div class="row" style="margin-top:10px;align-items:center;gap:10px;">
+        <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;color:var(--fg);">
+          <input type="checkbox" id="llm.proxy_enabled" onchange="syncLlmProxyFields()">
+          <span>启用模型调用代理</span>
+        </label>
+        <span class="dim">支持 HTTP / HTTPS / SOCKS5 代理，仅作用于小满模型调用与连通测试</span>
+      </div>
+      <div id="llm-proxy-fields" class="hidden" style="margin-top:8px;">
+        <div class="row">
+          <div class="field" style="flex:0 0 180px;"><label>代理协议</label>
+            <select id="llm.proxy_type">
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+              <option value="socks5">SOCKS5</option>
+            </select></div>
+          <div class="field"><label>代理主机（必填）</label>
+            <input id="llm.proxy_host" placeholder="127.0.0.1"></div>
+          <div class="field" style="flex:0 0 140px;"><label>端口（1 ~ 65535）</label>
+            <input type="number" id="llm.proxy_port" min="1" max="65535" step="1" placeholder="7890"></div>
+        </div>
+        <div class="row">
+          <div class="field"><label>代理用户名（可选）</label>
+            <input id="llm.proxy_username" placeholder="无认证可留空" autocomplete="off"></div>
+          <div class="field"><label>代理密码（可选）<span id="llm.proxy_password.set"></span></label>
+            <input type="password" id="llm.proxy_password" placeholder="已保存时留空保持不变" autocomplete="new-password"></div>
+        </div>
+      </div>
     </div>
     <div class="card">
       <div class="row"><b>调度行为</b><span class="dim">保存后即时生效</span></div>
@@ -593,7 +620,25 @@ function applySettings(s, sections) {
     const hint = $(`${sec}.${secretKey}.set`);
     if (hint) hint.textContent = bucket[`${secretKey}_set`]
       ? "（已保存，留空保持不变）" : "（未配置）";
+    if (sec === "llm") {
+      const pHint = $("llm.proxy_password.set");
+      if (pHint) pHint.textContent = bucket["proxy_password_set"]
+        ? "（已保存，留空保持不变）" : "";
+      if ($("llm.proxy_port") && Number($("llm.proxy_port").value) === 0) {
+        $("llm.proxy_port").value = "";
+      }
+      if ($("llm.proxy_type") && !$("llm.proxy_type").value) {
+        $("llm.proxy_type").value = "http";
+      }
+      syncLlmProxyFields();
+    }
   }
+}
+function syncLlmProxyFields() {
+  const box = $("llm-proxy-fields");
+  const cb = $("llm.proxy_enabled");
+  if (!box || !cb) return;
+  box.classList.toggle("hidden", !cb.checked);
 }
 async function loadSettings() {
   syncUiSettingsForm();
@@ -643,10 +688,17 @@ async function postSettings(payload) {
 }
 async function saveSettings() {
   const v = id => ($(id) ? $(id).value.trim() : "");
+  const proxyPortRaw = v("llm.proxy_port");
   const payload = {
     llm: { provider: v("llm.provider"), model: v("llm.model"),
            api_key: $("llm.api_key").value, base_url: v("llm.base_url"),
-           temperature: v("llm.temperature") === "" ? null : parseFloat(v("llm.temperature")) },
+           temperature: v("llm.temperature") === "" ? null : parseFloat(v("llm.temperature")),
+           proxy_enabled: $("llm.proxy_enabled") ? $("llm.proxy_enabled").checked : false,
+           proxy_type: v("llm.proxy_type") || "http",
+           proxy_host: v("llm.proxy_host"),
+           proxy_port: proxyPortRaw === "" ? 0 : parseInt(proxyPortRaw, 10),
+           proxy_username: v("llm.proxy_username"),
+           proxy_password: $("llm.proxy_password") ? $("llm.proxy_password").value : "" },
     behavior: {
       cli_timeout_seconds: parseInt(v("behavior.cli_timeout_seconds") || "0", 10),
       context_message_limit: parseInt(v("behavior.context_message_limit") || "0", 10),
@@ -654,9 +706,9 @@ async function saveSettings() {
   };
   $("save-hint").textContent = "保存中…";
   try {
-    await postSettings(payload);
+    const res = await postSettings(payload);
     $("save-hint").textContent = "";
-    toast("已保存并即时生效");
+    toast(res.warning ? res.warning : "已保存并即时生效");
     loadSettings();
   } catch (e) { $("save-hint").textContent = ""; toast("保存失败：" + e.message); }
 }
@@ -683,10 +735,17 @@ async function testEndpoint(url, body, el) {
   } catch (e) { el.textContent = "请求失败：" + e.message; el.style.color = "var(--err)"; }
 }
 function testLlm() {
+  const proxyPortRaw = $("llm.proxy_port") ? $("llm.proxy_port").value.trim() : "";
   testEndpoint("/api/settings/test/llm", {
     base_url: $("llm.base_url").value.trim(),
     api_key: $("llm.api_key").value.trim(),
-    model: $("llm.model").value.trim() }, $("llm-test-result"));
+    model: $("llm.model").value.trim(),
+    proxy_enabled: $("llm.proxy_enabled") ? $("llm.proxy_enabled").checked : false,
+    proxy_type: $("llm.proxy_type") ? $("llm.proxy_type").value.trim() : "http",
+    proxy_host: $("llm.proxy_host") ? $("llm.proxy_host").value.trim() : "",
+    proxy_port: proxyPortRaw === "" ? 0 : parseInt(proxyPortRaw, 10),
+    proxy_username: $("llm.proxy_username") ? $("llm.proxy_username").value.trim() : "",
+    proxy_password: $("llm.proxy_password") ? $("llm.proxy_password").value : "" }, $("llm-test-result"));
 }
 function testDingtalk() {
   testEndpoint("/api/settings/test/dingtalk", {

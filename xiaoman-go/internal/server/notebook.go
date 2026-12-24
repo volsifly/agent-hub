@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strings"
 
 	"xiaoman/internal/db"
@@ -187,6 +188,20 @@ func (s *Server) buildNotebookRelations(topicKey string) ([]db.NotebookTaskRecor
 		addUnique(&channels, rec.Channel)
 		addUnique(&outputPaths, rec.OutputPath)
 	}
+	// 相关任务按时间从最近到最久排序（无时间戳的排在后面）
+	sort.SliceStable(tasks, func(i, j int) bool {
+		ti, tj := strings.TrimSpace(tasks[i].Time), strings.TrimSpace(tasks[j].Time)
+		if ti == tj {
+			return false
+		}
+		if ti == "" {
+			return false
+		}
+		if tj == "" {
+			return true
+		}
+		return ti > tj
+	})
 	if workspaces == nil {
 		workspaces = []string{}
 	}

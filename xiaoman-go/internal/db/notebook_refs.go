@@ -4,6 +4,7 @@ package db
 
 import (
 	"database/sql"
+	"strconv"
 	"strings"
 )
 
@@ -117,6 +118,22 @@ func (d *DB) ResolveNotebookTaskRef(ref string) NotebookTaskRecord {
 		return rec
 	}
 
+	// 4. 查 event_logs 表（非小满派发、通过外部事件/hook 通知进来的任务）
+	if ev, ok := d.findEventByRef(ref); ok {
+		rec.Matched = true
+		rec.SourceType = "event"
+		rec.Agent = firstNonEmpty(ev.Channel, ev.Source, "event")
+		rec.Status = inferEventStatus(ev.EventName, ev.EventType, ev.Content)
+		rec.Summary = firstLineSummary(firstNonEmpty(ev.EventName, ev.Content), 120)
+		rec.Content = trimRunes(ev.Content, 4000)
+		rec.Result = trimRunes(ev.Content, 4000)
+		rec.Time = strings.TrimSpace(ev.CreatedAt)
+		rec.Channel = firstNonEmpty(ev.Channel, ev.Source)
+		rec.SessionKey = firstNonEmpty(ev.CLISessionID, ev.SessionID)
+		rec.Workspace = extractEventWorkspace(ev.Content)
+		return rec
+	}
+
 	return rec
 }
 
@@ -179,6 +196,77 @@ func (d *DB) findRunByRef(ref string) (Run, bool) {
 		return Run{}, false
 	}
 	return r, true
+}
+
+type eventLogRow struct {
+	ID           int64
+	EventName    string
+	EventType    string
+	Channel      string
+	Source       string
+	Content      string
+	SessionID    string
+	CreatedAt    string
+	CLISessionID string
+}
+
+func (d *DB) findEventByRef(ref string) (eventLogRow, bool) {
+	// 支持 event:<id> 或纯数字 ID 直接定位事件
+	idStr := strings.TrimPrefix(ref, "event:")
+	if id, err := strconv.ParseInt(idStr, 10, 64); err == nil && id > 0 {
+		row := d.conn.QueryRow(
+			`SELECT id, event_name, event_type, channel, source, content, session_id, created_at, cli_session_id
+			 FROM event_logs WHERE id = ? LIMIT 1`, id)
+		var ev eventLogRow
+		if err := row.Scan(&ev.ID, &ev.EventName, &ev.EventType, &ev.Channel, &ev.Source,
+			&ev.Content, &ev.SessionID, &ev.CreatedAt, &ev.CLISessionID); err == nil {
+			return ev, true
+		}
+	}
+	// 按 cli_session_id 或 session_id 匹配最近一条外部事件通知
+	row := d.conn.QueryRow(
+		`SELECT id, event_name, event_type, channel, source, content, session_id, created_at, cli_session_id
+		 FROM event_logs WHERE cli_session_id = ? OR session_id = ?
+		 ORDER BY id DESC LIMIT 1`, ref, ref)
+	var ev eventLogRow
+	if err := row.Scan(&ev.ID, &ev.EventName, &ev.EventType, &ev.Channel, &ev.Source,
+		&ev.Content, &ev.SessionID, &ev.CreatedAt, &ev.CLISessionID); err != nil {
+		return eventLogRow{}, false
+	}
+	return ev, true
+}
+
+func inferEventStatus(name, typ, content string) string {
+	hay := strings.ToLower(name + " " + typ + " " + firstLineSummary(content, 80))
+	switch {
+	case strings.Contains(hay, "fail") || strings.Contains(hay, "error") || strings.Contains(hay, "失败") || strings.Contains(hay, "错误") || strings.Contains(hay, "中断"):
+		return "error"
+	case strings.Contains(hay, "done") || strings.Contains(hay, "complet") || strings.Contains(hay, "完成"):
+		return "done"
+	default:
+		return "done"
+	}
+}
+
+func extractEventWorkspace(content string) string {
+	for _, line := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		for _, prefix := range []string{"工作目录:", "工作目录：", "cwd:", "CWD:"} {
+			if strings.HasPrefix(line, prefix) {
+				return strings.TrimSpace(strings.TrimPrefix(line, prefix))
+			}
+		}
+	}
+	return ""
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func firstLineSummary(s string, maxRunes int) string {

@@ -28,6 +28,7 @@ import (
 
 	"xiaoman/internal/acp"
 	"xiaoman/internal/agentprofiles"
+	"xiaoman/internal/agycli"
 	"xiaoman/internal/cliagent"
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
@@ -57,6 +58,8 @@ func main() {
 			os.Exit(restartCheckMain(args[1:]))
 		case "acp":
 			os.Exit(acpMain(args[1:]))
+		case "agy-cli":
+			os.Exit(agyCLIMain(args[1:]))
 		case "mock-agent":
 			os.Exit(mockAgentMain(args[1:]))
 		case "tools-list":
@@ -506,6 +509,8 @@ func acpMain(argv []string) int {
 	cwd := fs.String("cwd", "", "ACP session 工作目录（OpenCode 按该目录加载配置）")
 	resume := fs.String("resume", "", "复用既有 ACP session id（需与创建时同 cwd）")
 	model := fs.String("model", "", "请求 ACP 会话使用的 provider/model（可选）")
+	requireModel := fs.Bool("require-model", false, "模型切换失败时停止请求")
+	nativeModel := fs.Bool("native-model", false, "使用 Agent 自身模型")
 	agent := fs.String("agent", "opencode", "内置 ACP 启动配置：opencode|omp|antigravity（omp 会 spawn `omp acp`，antigravity 会 spawn `agy acp`）")
 	command := fs.String("command", "", "显式覆盖 ACP agent 启动命令（优先于 --agent）")
 	var agentArgs agentArgsFlag
@@ -523,13 +528,38 @@ func acpMain(argv []string) int {
 		fmt.Printf("[acp][WARN] --agent %q 为未知启动配置（可选 opencode|omp|antigravity），已回退 opencode\n", *agent)
 		*agent = "opencode"
 	}
-	opts := acp.Options{
+	opts := acp.Options{RequireModel: *requireModel, NativeModel: *nativeModel,
 		Cwd: *cwd, Resume: *resume, Model: *model, Agent: *agent,
 		Command: *command, AgentArgs: agentArgs,
 		InitTimeout:   time.Duration(*initTimeout * float64(time.Second)),
 		PromptTimeout: time.Duration(*promptTimeout * float64(time.Second)),
 	}
 	return acp.Run(opts)
+}
+
+// agyCLIMain Antigravity CLI 子命令：自动按 cwd 匹配 agy 本机已有 projectId，
+// 并以 `agy --print` 模式执行，支持 --resume 复用历史会话。
+func agyCLIMain(argv []string) int {
+	fs := flag.NewFlagSet("agy-cli", flag.ContinueOnError)
+	cwd := fs.String("cwd", "", "agy 工作目录（同时用于自动匹配 projectId）")
+	resume := fs.String("resume", "", "复用既有 agy conversation_id（可选）")
+	model := fs.String("model", "", "agy 使用的模型 id（可选）")
+	project := fs.String("project", "", "显式覆盖 project id/name（留空时按 cwd 自动查找）")
+	command := fs.String("command", "", "显式覆盖 agy 可执行程序（默认 agy）")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+	if *cwd == "" {
+		fmt.Fprintln(os.Stderr, "[agy-cli] --cwd 必填")
+		return 2
+	}
+	return agycli.Run(agycli.Options{
+		Cwd:     *cwd,
+		Resume:  *resume,
+		Model:   *model,
+		Project: *project,
+		Command: *command,
+	})
 }
 
 type agentArgsFlag []string

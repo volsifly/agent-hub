@@ -381,4 +381,23 @@ func RunToMap(r *Run) map[string]any {
 	}
 }
 
+// HasInFlightRunForCLISession 判断指定 (agent, cli_session_id, cwd) 是否仍有在途执行
+// （running/queued）。用于 CodeBuddy 预生成 --session-id 尚未落盘 .jsonl 时放行同会话排队。
+func (d *DB) HasInFlightRunForCLISession(agentName, cliSessionID, cwd string) (bool, error) {
+	var one int
+	err := d.conn.QueryRow(
+		`SELECT 1 FROM agent_runs
+		 WHERE agent_name = ? AND cli_session_id = ? AND cwd = ?
+		 AND status IN ('running', 'queued') LIMIT 1`,
+		agentName, cliSessionID, cwd,
+	).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 var _ = fmt.Sprintf

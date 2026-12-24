@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"xiaoman/internal/agentprofiles"
+	"xiaoman/internal/cliagent"
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
 	"xiaoman/internal/scheduler"
@@ -87,6 +88,8 @@ func (s *Server) adminHandler() http.Handler {
 		http.NotFound(w, r)
 	})
 	mux.HandleFunc("GET /admin/api/agents", guard(s.adminAgents))
+	mux.HandleFunc("PUT /admin/api/agents/{name}/runtime", guard(s.adminRuntime))
+	mux.HandleFunc("POST /admin/api/agents/{name}/runtime/{action}", guard(s.adminRuntime))
 	mux.HandleFunc("PUT /admin/api/agents/{name}", guard(s.adminAgentUpdate))
 	mux.HandleFunc("GET /admin/api/channels", guard(s.adminChannels))
 	mux.HandleFunc("GET /admin/api/overview", guard(s.adminOverview))
@@ -160,7 +163,11 @@ func (s *Server) adminAgents(w http.ResponseWriter, _ *http.Request) {
 		case "antigravity":
 			executable = "agy"
 		}
+		runtime := cliagent.RuntimeInfo(s.cfg, name)
 		found := execLookPath(executable)
+		if runtime != nil {
+			found = runtime["path"] != ""
+		}
 		health := "未找到可执行命令"
 		if found {
 			health = "命令可执行，登录状态未检测"
@@ -171,7 +178,7 @@ func (s *Server) adminAgents(w http.ResponseWriter, _ *http.Request) {
 		}
 		agents = append(agents, map[string]any{
 			"name": name, "label": spec.Label, "type": agentType,
-			"enabled": s.cfg.AgentEnabled(name), "available": found, "health": health,
+			"enabled": s.cfg.AgentEnabled(name), "available": found, "health": health, "runtime": runtime,
 			"info": s.cfg.AgentInfo(name), "default_info": spec.Description,
 		})
 	}

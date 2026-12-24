@@ -68,32 +68,72 @@ main { flex:1; min-height:0; display:flex; gap:16px; padding:16px 24px; }
 .t-act:hover { color:var(--acc-deep); border-color:var(--acc); }
 .t-archived-tag { display:inline-block; margin-left:6px; font-size:10px; color:var(--acc-deep);
                   background:rgba(59,130,246,.1); border-radius:6px; padding:0 6px; vertical-align:1px; }
-/* 源码/渲染切换 */
-.view-seg { display:flex; gap:4px; background:var(--code); border-radius:9px; padding:3px; }
-.view-seg button { border:0; background:transparent; color:var(--dim); font-size:12px;
-                   border-radius:7px; padding:3px 12px; cursor:pointer; }
-.view-seg button.active { background:var(--acc); color:#fff; box-shadow:0 2px 4px #3B82F625; }
-/* markdown 正文排版 */
-.md { font-size:14px; line-height:1.75; overflow-wrap:anywhere; }
-.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin:20px 0 10px; line-height:1.35; }
-.md h1 { font-size:22px; padding-bottom:8px; border-bottom:1px solid var(--line); }
-.md h2 { font-size:18px; padding-bottom:6px; border-bottom:1px solid var(--line); }
-.md h3 { font-size:16px; } .md h4 { font-size:14px; } .md h5, .md h6 { font-size:13px; color:var(--dim); }
-.md p { margin:10px 0; }
-.md ul, .md ol { margin:10px 0; padding-left:24px; }
-.md li { margin:4px 0; }
-.md code { background:var(--code); border:1px solid var(--line); border-radius:5px;
-           padding:1px 6px; font-size:12.5px; font-family:"JetBrains Mono",Consolas,monospace; }
-.md pre { background:#0F172A; color:#E2E8F0; border-radius:10px; padding:14px 16px;
-          overflow-x:auto; margin:12px 0; }
-.md pre code { background:transparent; border:0; color:inherit; padding:0; font-size:12.5px; }
-.md blockquote { margin:10px 0; padding:6px 14px; border-left:3px solid var(--acc);
-                 background:var(--code); border-radius:0 8px 8px 0; color:var(--dim); }
-.md a { color:var(--acc-deep); }
-.md hr { border:0; border-top:1px solid var(--line); margin:16px 0; }
-/* 源码视图 */
-.src { margin:0; font-family:"JetBrains Mono",Consolas,monospace; font-size:12.5px;
-       line-height:1.7; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--fg); }
+/* 详情卡片：基础信息 + 结论摘要 + 关联数据 + 相关任务列表 */
+.detail-wrap { display:flex; flex-direction:column; gap:14px; }
+.detail-card { border:1px solid var(--line); border-radius:12px; padding:14px 16px; background:#fff; }
+.detail-card h3 { margin:0 0 10px; font-size:13px; font-weight:700; color:var(--fg);
+                  display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.detail-card h3 .badge-cnt { font-size:11px; font-weight:600; color:var(--acc-deep);
+                             background:rgba(59,130,246,.1); border-radius:999px; padding:1px 8px; }
+.meta-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:10px 16px; }
+.meta-item { min-width:0; }
+.meta-label { font-size:11px; color:var(--muted); margin-bottom:2px; }
+.meta-val { font-size:12.5px; color:var(--fg); word-break:break-all; }
+.meta-val.mono { font-family:"JetBrains Mono",Consolas,monospace; font-size:12px; }
+.conclusion-box { margin-top:12px; padding:10px 12px; border-left:3px solid var(--acc);
+                  background:var(--bg); border-radius:0 8px 8px 0; font-size:13px;
+                  color:var(--fg); line-height:1.65; white-space:pre-line; }
+.pill-list { display:flex; flex-direction:column; gap:6px; margin-top:4px; }
+.pill { display:inline-flex; align-items:flex-start; justify-content:space-between; gap:8px;
+        width:100%; text-align:left; white-space:normal; word-break:break-all;
+        background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:6px 10px;
+        font-size:12px; line-height:1.5; font-family:"JetBrains Mono",Consolas,monospace;
+        color:var(--fg); cursor:pointer; }
+.pill:hover { border-color:var(--acc); background:rgba(59,130,246,.05); }
+.pill-copy { flex-shrink:0; font-size:11px; color:var(--muted); }
+.meta-detail-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:12px 16px; }
+.raw-pre { margin:0; padding:12px 14px; border-radius:8px; background:var(--bg);
+           border:1px solid var(--line); font-size:12.5px; line-height:1.7;
+           font-family:"JetBrains Mono",Consolas,monospace; white-space:pre-wrap;
+           word-break:break-word; color:var(--fg); }
+.task-list { display:flex; flex-direction:column; gap:8px; }
+.task-row { border:1px solid var(--line); border-radius:10px; background:var(--bg); overflow:hidden; }
+.task-row > summary { list-style:none; cursor:pointer; padding:10px 12px; display:flex; align-items:center; gap:8px; }
+.task-row > summary::-webkit-details-marker { display:none; }
+.task-row > summary::before { content:"▸"; font-size:11px; color:var(--muted); transition:transform .15s; flex-shrink:0; }
+.task-row[open] > summary::before { transform:rotate(90deg); }
+.task-row > summary:hover { background:var(--code); }
+.task-sum-inline { flex:1; min-width:0; font-size:13px; color:var(--fg); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.task-body { padding:10px 12px 12px; border-top:1px solid var(--line); background:#fff; display:flex; flex-direction:column; gap:8px; }
+.task-pre { margin:0; padding:8px 10px; border-radius:8px; background:var(--bg); border:1px solid var(--line);
+            font-size:12.5px; line-height:1.6; white-space:pre-wrap; word-break:break-word; color:var(--fg); }
+.task-pre.err { background:#FEF2F2; border-color:#FECACA; color:#991B1B; }
+.task-md { padding:10px 12px; border-radius:8px; background:var(--bg); border:1px solid var(--line);
+           font-size:13px; line-height:1.7; color:var(--fg); overflow-wrap:anywhere; }
+.task-md h1, .task-md h2, .task-md h3, .task-md h4 { margin:12px 0 6px; line-height:1.35; }
+.task-md p { margin:6px 0; }
+.task-md ul, .task-md ol { margin:6px 0; padding-left:22px; }
+.task-md code { background:var(--code); border:1px solid var(--line); border-radius:4px; padding:1px 5px;
+                font-size:12px; font-family:"JetBrains Mono",Consolas,monospace; }
+.task-md pre { background:#0F172A; color:#E2E8F0; border-radius:8px; padding:10px 12px; overflow-x:auto; margin:8px 0; }
+.task-md pre code { background:transparent; border:0; color:inherit; padding:0; }
+.task-md blockquote { margin:8px 0; padding:4px 12px; border-left:3px solid var(--acc); background:#fff; color:var(--dim); }
+.task-sec-label { font-size:11px; font-weight:600; color:var(--muted); }
+.tag { display:inline-flex; align-items:center; font-size:11px; font-weight:600;
+       border-radius:6px; padding:1px 7px; border:1px solid var(--line); background:#fff; color:var(--dim); }
+.tag.agent { color:var(--acc-deep); border-color:rgba(59,130,246,.3); background:rgba(59,130,246,.08); }
+.tag.st-done { color:#15803D; border-color:rgba(21,128,61,.25); background:rgba(21,128,61,.08); }
+.tag.st-in_progress, .tag.st-running, .tag.st-pending, .tag.st-active { color:#1D4ED8; border-color:rgba(29,78,216,.25); background:rgba(29,78,216,.08); }
+.tag.st-error, .tag.st-failed, .tag.st-interrupted { color:#B91C1C; border-color:rgba(185,28,28,.25); background:rgba(185,28,28,.08); }
+.task-time { margin-left:auto; font-size:11px; color:var(--muted); }
+.task-summary { font-size:13px; color:var(--fg); line-height:1.5; word-break:break-word; }
+.task-foot { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:11px; color:var(--muted); }
+.ref-btn { border:1px solid var(--line); background:#fff; color:var(--dim); border-radius:6px;
+           padding:1px 7px; font-size:11px; font-family:"JetBrains Mono",Consolas,monospace;
+           cursor:pointer; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ref-btn:hover { color:var(--acc-deep); border-color:var(--acc); }
+.empty-inline { text-align:center; color:var(--muted); font-size:13px; padding:18px 12px;
+                border:1px dashed var(--line); border-radius:10px; background:var(--bg); }
 /* 空态 / 提示 */
 .empty { margin:auto; text-align:center; color:var(--muted); font-size:13px; padding:40px 16px; }
 .empty .big { font-size:20px; font-weight:600; color:var(--dim); margin-bottom:8px; }
@@ -137,8 +177,8 @@ main { flex:1; min-height:0; display:flex; gap:16px; padding:16px 24px; }
     <div class="panel-body" id="topics"><div class="empty">加载中…</div></div>
   </section>
   <section class="panel" id="detail-panel">
-    <div class="panel-head" id="detail-head">正文 <span class="sub" id="detail-sub"></span></div>
-    <div class="panel-body" id="detail"><div class="empty"><div class="big">尚未选择主题</div>从左侧选择一个主题，查看 markdown 内容</div></div>
+    <div class="panel-head" id="detail-head">主题详情 <span class="sub" id="detail-sub"></span></div>
+    <div class="panel-body" id="detail"><div class="empty"><div class="big">尚未选择主题</div>从左侧选择一个主题，查看相关任务与关联数据</div></div>
   </section>
 </main>
 <script src="/notebook-topic-work-v2.js"></script>
@@ -146,8 +186,6 @@ main { flex:1; min-height:0; display:flex; gap:16px; padding:16px 24px; }
 const $ = s => document.querySelector(s);
 let topics = [];
 let currentKey = null;
-let currentMd = "";
-let curView = "render"; // render | source
 let curQ = "";
 let qTimer = null;
 let showArchived = false;   // false=默认列表（未归档） / true=归档区
@@ -155,7 +193,6 @@ let archivedCount = 0;      // 归档区主题总数（默认视图角标用）
 
 function esc(s) { const d = document.createElement("div"); d.textContent = s ?? ""; return d.innerHTML; }
 
-/* ---------- 极简 markdown 渲染（标题/列表/粗体/行内代码/代码块/引用/链接/分隔线） ---------- */
 function mdInline(s) {
   s = esc(s);
   s = s.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
@@ -165,20 +202,18 @@ function mdInline(s) {
 }
 function mdToHtml(md) {
   let clean = String(md || "").replace(/\r\n?/g, "\n");
-  // 仅剥离头部 YAML Frontmatter 与 status 注释元数据，严格按 md 原文顺序渲染
   clean = clean.replace(/^---[ \t]*\n[\s\S]*?\n---[ \t]*(?:\n|$)/, "");
   clean = clean.replace(/^<!--\s*status:.*?-->\s*\n?/gm, "");
   const lines = clean.split("\n");
   const blocks = [];
-  let para = [], list = null, quote = [], inCode = false, codeBuf = [], codeLang = "";
+  let para = [], list = null, quote = [], inCode = false, codeBuf = [];
   const flushPara = () => { if (para.length) { blocks.push({ t:"p", text:para.join("\n") }); para = []; } };
   const flushList = () => { if (list) { blocks.push(list); list = null; } };
   const flushQuote = () => { if (quote.length) { blocks.push({ t:"quote", text:quote.join("\n") }); quote = []; } };
   for (const raw of lines) {
-    const fence = raw.match(/^\s*```(.*)$/);
-    if (fence) {
-      if (!inCode) { flushPara(); flushList(); flushQuote(); inCode = true; codeBuf = []; codeLang = fence[1].trim(); }
-      else { blocks.push({ t:"code", lang:codeLang, text:codeBuf.join("\n") }); inCode = false; }
+    if (/^\s*```/.test(raw)) {
+      if (!inCode) { flushPara(); flushList(); flushQuote(); inCode = true; codeBuf = []; }
+      else { blocks.push({ t:"code", text:codeBuf.join("\n") }); inCode = false; }
       continue;
     }
     if (inCode) { codeBuf.push(raw); continue; }
@@ -195,7 +230,7 @@ function mdToHtml(md) {
     flushList(); flushQuote();
     para.push(raw);
   }
-  if (inCode) blocks.push({ t:"code", lang:codeLang, text:codeBuf.join("\n") });
+  if (inCode) blocks.push({ t:"code", text:codeBuf.join("\n") });
   flushPara(); flushList(); flushQuote();
   return blocks.map(b => {
     switch (b.t) {
@@ -208,6 +243,33 @@ function mdToHtml(md) {
       default: return `<p>${mdInline(b.text).replace(/\n/g, "<br>")}</p>`;
     }
   }).join("");
+}
+
+function statusLabel(st) {
+  switch (String(st || "").toLowerCase()) {
+    case "in_progress": return "进行中";
+    case "done": return "已完成";
+    case "error": return "异常";
+    case "running": return "运行中";
+    case "pending": return "等待中";
+    case "active": return "活跃";
+    case "failed": return "失败";
+    case "interrupted": return "已中断";
+    default: return st || "—";
+  }
+}
+
+function copyText(text, btn) {
+  if (!text) return;
+  const done = () => {
+    if (!btn) return;
+    const old = btn.textContent;
+    btn.textContent = "已复制";
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => {});
+  }
 }
 
 /* ---------- 数据加载 ---------- */
@@ -294,39 +356,109 @@ async function selectTopic(key) {
     const r = await fetch("/api/notebook/topic?key=" + encodeURIComponent(key));
     if (!r.ok) throw new Error("HTTP " + r.status);
     const data = await r.json();
-    currentMd = data.markdown || "";
     const t = data.topic || {};
     $("#detail-head").innerHTML =
-      `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${notebookStatusDot(t.status)}${esc(t.title)}${t.archived ? '<span class="t-archived-tag">已归档</span>' : ""}</span>
-       <span class="view-seg" id="view-seg">
-         <button data-v="render" class="${curView === "render" ? "active" : ""}">渲染</button>
-         <button data-v="source" class="${curView === "source" ? "active" : ""}">源码</button>
-       </span>
-       <span class="sub">${esc(t.topic_key || key)} · 更新 ${esc(t.updated_at || "")}${t.archived ? " · 归档区" : ""}</span>`;
-    $("#view-seg").addEventListener("click", e => {
-      const btn = e.target.closest("button[data-v]");
-      if (!btn) return;
-      curView = btn.dataset.v;
-      $("#view-seg").querySelectorAll("button").forEach(b => b.classList.toggle("active", b === btn));
-      renderDetailBody();
-    });
-    renderDetailBody();
+      `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${notebookStatusDot(t.status)}${esc(t.title || key)}${t.archived ? '<span class="t-archived-tag">已归档</span>' : ""}</span>
+       <span class="sub">${esc(t.topic_key || key)} · 更新 ${esc(t.updated_at || "—")}${t.archived ? " · 归档区" : ""}</span>`;
+    renderDetailBody(t, data.conclusion || "", data.related_tasks || [], data.meta || {}, data.markdown || "");
   } catch (e) {
     box.innerHTML = `<div class="empty"><div class="big">加载失败</div>${esc(e.message)}</div>`;
   }
 }
 
-function renderDetailBody() {
+function renderPills(items) {
+  if (!items || !items.length) return '<span class="meta-val">—</span>';
+  return '<div class="pill-list">' + items.map(v =>
+    `<button type="button" class="pill" data-copy="${esc(v)}" title="点击复制完整内容"><span>${esc(v)}</span><span class="pill-copy">复制</span></button>`
+  ).join("") + '</div>';
+}
+
+function renderDetailBody(topic, conclusion, relatedTasks, meta, markdown) {
   const box = $("#detail");
-  if (!currentMd) {
-    box.innerHTML = `<div class="empty"><div class="big">空主题</div>该主题的 md 文件还没有内容</div>`;
-    return;
-  }
-  if (curView === "source") {
-    box.innerHTML = `<pre class="src">${esc(currentMd)}</pre>`;
-  } else {
-    box.innerHTML = `<div class="md">${mdToHtml(currentMd)}</div>`;
-  }
+  const st = String(topic.status || "");
+  const workspaces = meta.workspaces || [];
+  const sessionKeys = meta.session_keys || [];
+  const channels = meta.channels || [];
+  const outputPaths = meta.output_paths || [];
+  const hasMeta = workspaces.length || sessionKeys.length || channels.length || outputPaths.length;
+
+  const baseCard = `
+    <div class="detail-card">
+      <h3>主题信息</h3>
+      <div class="meta-grid">
+        <div class="meta-item"><div class="meta-label">标题</div><div class="meta-val">${esc(topic.title || "—")}</div></div>
+        <div class="meta-item"><div class="meta-label">状态</div><div class="meta-val"><span class="tag st-${esc(st)}">${esc(statusLabel(st))}</span>${topic.archived ? '<span class="t-archived-tag">已归档</span>' : ""}</div></div>
+        <div class="meta-item"><div class="meta-label">更新时间</div><div class="meta-val">${esc(topic.updated_at || "—")}</div></div>
+        <div class="meta-item"><div class="meta-label">主题标识</div><div class="meta-val mono">${esc(topic.topic_key || "—")}</div></div>
+      </div>
+      ${conclusion ? `<div class="conclusion-box">${esc(conclusion)}</div>` : ""}
+    </div>`;
+
+  const metaCard = `
+    <div class="detail-card">
+      <h3>关联数据</h3>
+      ${hasMeta ? `
+        <div class="meta-detail-grid">
+          <div class="meta-item"><div class="meta-label">工作区（完整路径）</div>${renderPills(workspaces)}</div>
+          <div class="meta-item"><div class="meta-label">会话标识（完整 ID）</div>${renderPills(sessionKeys)}</div>
+          <div class="meta-item"><div class="meta-label">来源渠道</div>${renderPills(channels)}</div>
+          <div class="meta-item"><div class="meta-label">产出 / 日志路径</div>${renderPills(outputPaths)}</div>
+        </div>` : `<div class="empty-inline">暂无关联数据</div>`}
+    </div>`;
+
+  const tasksHtml = !relatedTasks.length
+    ? `<div class="empty-inline">暂无相关任务</div>`
+    : `<div class="task-list">` + relatedTasks.map(item => {
+        const idText = item.task_id || item.ref || "";
+        const stClass = String(item.status || "").toLowerCase();
+        const summary = item.summary || (item.matched ? "（无摘要）" : "仅索引引用，未命中当前台账");
+        const fullContent = item.content || summary;
+        const extras = [
+          item.channel ? `渠道：${item.channel}` : "",
+          item.workspace ? `工作区：${item.workspace}` : "",
+          item.session_key && item.session_key !== idText ? `会话：${item.session_key}` : "",
+          item.output_path ? `日志：${item.output_path}` : ""
+        ].filter(Boolean);
+        return `
+          <details class="task-row">
+            <summary>
+              <span class="tag agent">${esc(item.agent || "—")}</span>
+              <span class="tag st-${esc(stClass)}">${esc(statusLabel(item.status))}</span>
+              <span class="task-sum-inline" title="${esc(summary)}">${esc(summary)}</span>
+              <span class="task-time">${esc(item.time || "—")}</span>
+            </summary>
+            <div class="task-body">
+              <div class="task-sec-label">任务内容</div>
+              <pre class="task-pre">${esc(fullContent)}</pre>
+              ${item.result ? `<div class="task-sec-label">执行结果</div><div class="task-md">${mdToHtml(item.result)}</div>` : ""}
+              ${item.error ? `<div class="task-sec-label">错误信息</div><pre class="task-pre err">${esc(item.error)}</pre>` : ""}
+              <div class="task-foot">
+                <button type="button" class="ref-btn" data-copy="${esc(idText)}" title="点击复制标识：${esc(idText)}">${esc(idText)}</button>
+                ${extras.map(x => `<span>${esc(x)}</span>`).join("")}
+              </div>
+            </div>
+          </details>`;
+      }).join("") + `</div>`;
+
+  const tasksCard = `
+    <div class="detail-card">
+      <h3>相关任务 <span class="badge-cnt">${relatedTasks.length}</span></h3>
+      ${tasksHtml}
+    </div>`;
+
+  const rawCard = `
+    <div class="detail-card">
+      <h3>原文内容</h3>
+      ${markdown ? `<pre class="raw-pre">${esc(markdown)}</pre>` : `<div class="empty-inline">暂无原文内容</div>`}
+    </div>`;
+
+  box.innerHTML = `<div class="detail-wrap">${baseCard}${rawCard}${tasksCard}${metaCard}</div>`;
+  box.querySelectorAll(".ref-btn, .pill").forEach(btn => {
+    btn.onclick = () => {
+      const target = btn.querySelector(".pill-copy") || btn;
+      copyText(btn.dataset.copy, target);
+    };
+  });
 }
 
 function collapseListOnNarrow() {

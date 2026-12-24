@@ -166,22 +166,28 @@ func (c *conn) call(ctx context.Context, method string, params any, result any) 
 	if err := c.write(req); err != nil {
 		return fmt.Errorf("发送 %s 请求失败: %w", method, err)
 	}
+	var resp *Message
 	select {
-	case resp := <-ch:
-		if resp.Error != nil {
-			return resp.Error
-		}
-		if result != nil && len(resp.Result) > 0 {
-			if err := json.Unmarshal(resp.Result, result); err != nil {
-				return fmt.Errorf("解析 %s 响应失败: %w", method, err)
-			}
-		}
-		return nil
+	case resp = <-ch:
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-c.done:
-		return fmt.Errorf("app-server 连接已关闭: %w", c.deathErr())
+		// 服务端发送响应后立即断开时，优先消费已收到的结果，避免误报续接失败。
+		select {
+		case resp = <-ch:
+		default:
+			return fmt.Errorf("app-server 连接已关闭: %w", c.deathErr())
+		}
 	}
+	if resp.Error != nil {
+		return resp.Error
+	}
+	if result != nil && len(resp.Result) > 0 {
+		if err := json.Unmarshal(resp.Result, result); err != nil {
+			return fmt.Errorf("解析 %s 响应失败: %w", method, err)
+		}
+	}
+	return nil
 }
 
 // notify 发送通知（无 id，无响应）。

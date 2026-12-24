@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"strings"
 
+	"xiaoman/internal/db"
 	"xiaoman/internal/notebook"
 )
 
@@ -126,7 +127,7 @@ func (s *Server) handleNotebookTopicList(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// handleNotebookTopicDetail GET /api/notebook/topic?key=xxx（单主题 markdown 原文）
+// handleNotebookTopicDetail GET /api/notebook/topic?key=xxx（单主题详情：元信息 + 结论摘要 + 关联任务 + 关联数据）
 func (s *Server) handleNotebookTopicDetail(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(r.URL.Query().Get("key"))
 	if key == "" {
@@ -142,9 +143,102 @@ func (s *Server) handleNotebookTopicDetail(w http.ResponseWriter, r *http.Reques
 		errJSON(w, 500, err.Error())
 		return
 	}
+	relatedTasks, meta := s.buildNotebookRelations(tp.Key)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "topic": notebookTopicView(*tp), "markdown": md,
+		"ok":            true,
+		"topic":         notebookTopicView(*tp),
+		"markdown":      md,
+		"conclusion":    extractNotebookConclusion(md),
+		"related_tasks": relatedTasks,
+		"meta":          meta,
 	})
+}
+
+// buildNotebookRelations 仅在单主题详情时读取隐藏任务索引并从台账补全关联任务与元数据。
+func (s *Server) buildNotebookRelations(topicKey string) ([]db.NotebookTaskRecord, map[string]any) {
+	refs, err := s.notebookStore().TaskRefs(topicKey)
+	if err != nil {
+		refs = nil
+	}
+	tasks := make([]db.NotebookTaskRecord, 0, len(refs))
+	var workspaces, sessionKeys, channels, outputPaths []string
+	addUnique := func(dst *[]string, val string) {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		for _, exist := range *dst {
+			if exist == val {
+				return
+			}
+		}
+		*dst = append(*dst, val)
+	}
+	for _, ref := range refs {
+		var rec db.NotebookTaskRecord
+		if s.database != nil {
+			rec = s.database.ResolveNotebookTaskRef(ref)
+		} else {
+			rec = db.NotebookTaskRecord{Ref: ref, SourceType: "unmatched"}
+		}
+		tasks = append(tasks, rec)
+		addUnique(&workspaces, rec.Workspace)
+		addUnique(&sessionKeys, rec.SessionKey)
+		addUnique(&channels, rec.Channel)
+		addUnique(&outputPaths, rec.OutputPath)
+	}
+	if workspaces == nil {
+		workspaces = []string{}
+	}
+	if sessionKeys == nil {
+		sessionKeys = []string{}
+	}
+	if channels == nil {
+		channels = []string{}
+	}
+	if outputPaths == nil {
+		outputPaths = []string{}
+	}
+	meta := map[string]any{
+		"task_count":   len(tasks),
+		"workspaces":   workspaces,
+		"session_keys": sessionKeys,
+		"channels":     channels,
+		"output_paths": outputPaths,
+	}
+	return tasks, meta
+}
+
+// extractNotebookConclusion 提取 V2 笔记中的「## 结论」块摘要（最多 3 行），不铺开全文。
+func extractNotebookConclusion(md string) string {
+	norm := strings.ReplaceAll(strings.ReplaceAll(md, "\r\n", "\n"), "\r", "\n")
+	_, after, ok := strings.Cut(norm, "\n## 结论")
+	if !ok {
+		if strings.HasPrefix(norm, "## 结论") {
+			after = strings.TrimPrefix(norm, "## 结论")
+		} else {
+			return ""
+		}
+	}
+	_, body, _ := strings.Cut(after, "\n")
+	var lines []string
+	for _, raw := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "# ") {
+			break
+		}
+		if line == "" {
+			continue
+		}
+		line = strings.TrimSpace(strings.TrimPrefix(line, ">"))
+		if line != "" {
+			lines = append(lines, line)
+			if len(lines) >= 3 {
+				break
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // handleNotebookTopicUpdate POST /api/notebook/topic（支持更新正文 content、标题 title、状态 status）

@@ -26,7 +26,7 @@ def sheet(s,p):
 
 def center(i,t):
     if i == 4:
-        return Vector((20+37*t,16+31*t-12*t*t,-4-31*t+11*t*t))
+        return Vector((20+37*t,16+31*t-12*t*t+4*sin(pi*t),-4-31*t+11*t*t))
     return Vector((KNUCKLES[i]+LENGTHS[i]*t,
                    (i-1.5)*11.6+(-6,-2,2,7)[i]*t,
                    (-3,0,1,-1)[i]+2*t-9*t*t))
@@ -94,6 +94,7 @@ def build(s,label,xyz,origin,solid):
     for i,digit in enumerate(DIGITS):
         thumb = i==4
         previous = [grid[3+k,8,h] if thumb else grid[6,2*i+1+k,h] for k,h in ring]
+        socket = previous
         for t,size in [(.095,1.06),(.21,1),(.36,.90),(.44,.96),(.52,.88),(.66,.78),
                        (.74,.81),(.80,.76),(.92,.70),(.965,.61),(1,.29)]:
             p = center(i,t)
@@ -116,7 +117,17 @@ def build(s,label,xyz,origin,solid):
                 a = k*pi/4
                 h = cos(a)
                 surface = p+radius*(across*sin(a)+dorsal*h*(.88 if h>0 else 1.06))
-                current.append(point(surface,group))
+                if thumb and t<.36:
+                    # Ease the broad thenar pad into the shaft. Starting a
+                    # circular ring inside the palm folds the web back on itself.
+                    root = verts[socket[k]]
+                    end = center(i,.36)+6.5*(across*sin(a)+dorsal*h)
+                    target = xyz(*sheet(s,end))-xyz(*origin)
+                    verts.append(root.lerp(target,t/.36))
+                    weights.append(group)
+                    current.append(len(verts)-1)
+                else:
+                    current.append(point(surface,group))
             bridge(previous,current,.80<t<=.965)
             previous = current
         faces.append(tuple(previous))
@@ -147,3 +158,17 @@ def build(s,label,xyz,origin,solid):
     sub = obj.modifiers.new('Finger loops','SUBSURF')
     sub.levels = 2
     bpy.ops.object.modifier_apply(modifier=sub.name)
+    # Relax only the web and thenar pad, leaving nail beds and joint loops intact.
+    patch = obj.vertex_groups.new(name='Web smoothing')
+    middle = xyz(*sheet(s,(30,21,-5)))-xyz(*origin)
+    unit = xyz(1,0,0).length
+    for v in obj.data.vertices:
+        influence = min(1.,(29-(v.co-middle).length/unit)/16)
+        if influence>0:
+            patch.add([v.index],influence,'REPLACE')
+    soften = obj.modifiers.new('Thumb web','SMOOTH')
+    soften.vertex_group = patch.name
+    soften.factor = .68
+    soften.iterations = 15
+    bpy.ops.object.modifier_apply(modifier=soften.name)
+    obj.vertex_groups.remove(obj.vertex_groups['Web smoothing'])

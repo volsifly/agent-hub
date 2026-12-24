@@ -314,3 +314,92 @@ func TestNotebookArchiveAPIFlow(t *testing.T) {
 		t.Fatalf("archive without key should 400, got %d", code)
 	}
 }
+
+func TestNotebookHTTPListHidesTaskRefs(t *testing.T) {
+	h := newNotebookTestServer(t)
+	code, out := notebookDo(t, h, http.MethodPost, "/api/notebook/entry", map[string]string{"topic_key": "demo", "summary": "可见正文"})
+	if code != http.StatusOK {
+		t.Fatal(code, out)
+	}
+	dir := filepath.Dir(out["topic"].(map[string]any)["path"].(string))
+	if err := os.WriteFile(filepath.Join(dir, ".task-index.json"), []byte(`{"demo":["secret-session"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, out = notebookDo(t, h, http.MethodGet, "/api/notebook/topics", nil)
+	b, err := json.Marshal(out)
+	if err != nil || code != http.StatusOK || !bytes.Contains(b, []byte("demo")) || bytes.Contains(b, []byte("secret-session")) || bytes.Contains(b, []byte(".task-index")) {
+		t.Fatal(code, out, err)
+	}
+}
+
+func TestNotebookTopicDetailRelations(t *testing.T) {
+	nbDir := filepath.Join(t.TempDir(), "notebook")
+	s := &Server{cfg: &config.Config{
+		SharedSessionID: "default",
+		StaticDir:       t.TempDir(),
+		NotebookDir:     nbDir,
+	}}
+	h := s.Handler()
+
+	// 写入一个带 task_ref 和 ## 结论 块的 V2 主题
+	_, err := s.notebookStore().Write(
+		"rel-topic",
+		"关联测试主题",
+		"## 结论\n> 这是精简结论第一行。\n\n## 关键进展\n- 2026-12-23 完成联调\n",
+		"in_progress",
+		"rewrite",
+		"task-ref-001",
+	)
+	if err != nil {
+		t.Fatalf("write rel-topic: %v", err)
+	}
+	// 写入一个无 task_ref 的主题
+	_, err = s.notebookStore().Write(
+		"plain-topic",
+		"无关联主题",
+		"## 结论\n暂无关联任务。\n",
+		"done",
+		"rewrite",
+		"",
+	)
+	if err != nil {
+		t.Fatalf("write plain-topic: %v", err)
+	}
+
+	// 1. 列表接口绝不暴露 related_tasks 或 task_ref
+	code, listResp := notebookDo(t, h, http.MethodGet, "/api/notebook/topics?limit=50", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list topics failed: %d %v", code, listResp)
+	}
+	rawList, _ := json.Marshal(listResp)
+	if strings.Contains(string(rawList), "task-ref-001") || strings.Contains(string(rawList), "related_tasks") {
+		t.Fatalf("list response must not expose task index: %s", string(rawList))
+	}
+
+	// 2. 有 task_ref 的主题详情返回 related_tasks + meta + conclusion
+	code, detailResp := notebookDo(t, h, http.MethodGet, "/api/notebook/topic?key=rel-topic", nil)
+	if code != http.StatusOK || detailResp["ok"] != true {
+		t.Fatalf("detail rel-topic failed: %d %v", code, detailResp)
+	}
+	if got := detailResp["conclusion"]; got != "这是精简结论第一行。" {
+		t.Fatalf("unexpected conclusion: %q", got)
+	}
+	tasks, ok := detailResp["related_tasks"].([]any)
+	if !ok || len(tasks) != 1 {
+		t.Fatalf("expected 1 related_task, got: %#v", detailResp["related_tasks"])
+	}
+	first := tasks[0].(map[string]any)
+	if first["ref"] != "task-ref-001" {
+		t.Fatalf("unexpected task ref: %#v", first)
+	}
+
+	// 3. 无 task_ref 的主题详情返回空列表
+	code, emptyResp := notebookDo(t, h, http.MethodGet, "/api/notebook/topic?key=plain-topic", nil)
+	if code != http.StatusOK || emptyResp["ok"] != true {
+		t.Fatalf("detail plain-topic failed: %d %v", code, emptyResp)
+	}
+	emptyTasks, ok := emptyResp["related_tasks"].([]any)
+	if !ok || len(emptyTasks) != 0 {
+		t.Fatalf("expected 0 related_tasks, got: %#v", emptyResp["related_tasks"])
+	}
+}

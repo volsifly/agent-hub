@@ -63,11 +63,7 @@ type runHandle struct {
 	logFile    *os.File      // 经 runMu 保护
 	stopReason atomic.Value  // *string：stopNone | stopByUser | stopByTimer
 
-	// requestedThreadID / resumeFallback 仅在 execTurn→finalize 同一 goroutine
-	// 读写：记录调用方请求续接的原始 thread id，以及 thread/resume 失败回退
-	// 新建 thread 的原因（收尾时在输出尾部显著告警，避免"看似续接实则新建"）。
-	requestedThreadID string
-	resumeFallback    string
+	resumeFailed bool // 续接被拒绝，未执行 turn
 }
 
 func (h *runHandle) finish() {
@@ -180,6 +176,8 @@ func (m *Manager) abortBeforeStart(h *runHandle) {
 // 句柄在此同步构造并注册：停止链路随后总能找到它并取消其 ctx（修复竞态 A）。
 func (m *Manager) Submit(job Job) {
 	h := m.newRunHandle(job) // 同步：注册「可取消句柄」，先于任何下发
+	// 进程内执行没有 runner PID，对账可能早于首个 10 秒定时心跳。
+	touchHeartbeat(job.MetaPath)
 	gate := m.gateFor(job.CLISessionID)
 	go func() {
 		// 停止先于启动到达：不占用闸门/信号量，直接收尾

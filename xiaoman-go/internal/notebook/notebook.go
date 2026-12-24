@@ -1,11 +1,6 @@
 // Package notebook 小满记事本 v2：纯 markdown 文件存储（不再使用 SQLite 两张表）。
-// 每个主题一个文件：<dir>/<safe(topic_key)>.md，结构：
-//
-//	# <标题>
-//	## YYYY-MM-DD HH:MM
-//	<结果总结正文>
-//	## YYYY-MM-DD HH:MM
-//	...
+// 每个主题一个 <safe(topic_key)>.md，默认由状态、标题和四块正文组成。
+// 旧日期骨架仍可读写。任务引用单独存放，不进入主题列表。
 //
 // 归档：把 md 文件移入 <dir>/archive/ 子目录即归档，移回即恢复。
 // 文件内容一字不改；归档状态随文件位置持久化（重启仍有效）；
@@ -82,12 +77,15 @@ const archiveDirName = "archive"
 // Store md 文件存储。并发安全（进程内互斥；单进程服务足够）。
 type Store struct {
 	dir string
-	mu  sync.Mutex
+	mu  *sync.Mutex
 }
+
+// 工具与 HTTP 各自创建 Store，共享锁保护正文和任务索引的读改写。
+var storeMu sync.Mutex
 
 // NewStore 创建指向 dir 的存储（目录懒创建，读操作容忍目录不存在）。
 func NewStore(dir string) *Store {
-	return &Store{dir: dir}
+	return &Store{dir: dir, mu: &storeMu}
 }
 
 // Dir 返回存储目录。
@@ -170,27 +168,12 @@ func (s *Store) locate(topicKey string) (path string, archived bool) {
 // title 缺省用 topic_key）。title 在已存在文件上会更新首行标题（提供时）。
 // 已归档主题在原位（archive/ 内）写入，不移动、不取消归档。
 func (s *Store) Append(topicKey, title, summary string) (*Topic, error) {
-	key := strings.TrimSpace(topicKey)
-	if key == "" {
-		return nil, fmt.Errorf("topic_key 不能为空")
-	}
-	summary = strings.TrimSpace(summary)
-	if summary == "" {
-		return nil, fmt.Errorf("summary 不能为空")
-	}
+	return s.Write(topicKey, title, summary, "", "append", "")
+}
+
+func appendEntry(content, key, title, summary string) string {
 	if r := []rune(summary); len(r) > maxSummaryRunes {
 		summary = string(r[:maxSummaryRunes])
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// 已归档主题也在原位（archive/ 内）写入，不移动、不取消归档
-	p, archived := s.locate(key)
-	var content string
-	if data, err := os.ReadFile(p); err == nil {
-		content = string(data)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
 	}
 	if content == "" {
 		t := strings.TrimSpace(title)
@@ -202,18 +185,8 @@ func (s *Store) Append(topicKey, title, summary string) (*Topic, error) {
 		content = replaceTitle(content, t)
 	}
 	heading := "## " + time.Now().Format(timeLayout)
-	content = insertEntry(content, heading, summary)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-		return nil, err
-	}
-	tp, err := s.parse(key, p, content, archived)
-	if err != nil {
-		return nil, err
-	}
-	return &tp, nil
+	return insertEntry(content, heading, summary)
+
 }
 
 // insertEntry 将新条目插入到 "## 结论" 块结束之后、第一条已有日期条目之前（最新条目在最上）。
@@ -552,6 +525,13 @@ func (s *Store) parse(key, path, content string, archived bool) (Topic, error) {
 		if best.firstLine != "" {
 			t.Latest = truncateRunes(stripMarkdown(best.firstLine), 120)
 		}
+	} else if _, body, ok := strings.Cut(content, "\n## 结论"); ok {
+		// V2 无旧日期条目，列表摘要取结论首行。
+		_, body, _ = strings.Cut(body, "\n")
+		line, _, _ := strings.Cut(strings.TrimSpace(body), "\n")
+		if !strings.HasPrefix(line, "## ") {
+			t.Latest = truncateRunes(stripMarkdown(strings.TrimSpace(strings.TrimPrefix(line, ">"))), 120)
+		}
 	}
 	return t, nil
 }
@@ -666,19 +646,7 @@ func (s *Store) SetStatus(topicKey, rawStatus string) (*Topic, error) {
 		}
 		return nil, err
 	}
-	raw := strings.ReplaceAll(strings.ReplaceAll(string(b), "\r\n", "\n"), "\r", "\n")
-	content := statusCommentRe.ReplaceAllString(raw, "")
-	if fm := yamlFrontmatterRe.FindStringSubmatchIndex(content); fm != nil {
-		block := content[fm[2]:fm[3]]
-		if yamlStatusLineRe.MatchString(block) {
-			block = yamlStatusLineRe.ReplaceAllString(block, "status: "+st)
-		} else {
-			block = strings.TrimRight(block, "\n") + "\nstatus: " + st
-		}
-		content = "---\n" + block + "\n---\n" + strings.TrimLeft(content[fm[1]:], "\n")
-	} else {
-		content = fmt.Sprintf("---\nstatus: %s\n---\n%s", st, strings.TrimLeft(content, "\n"))
-	}
+	content := withStatus(string(b), st)
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return nil, err
 	}
@@ -778,4 +746,21 @@ func truncateRunes(s string, n int) string {
 		return s
 	}
 	return string(r[:n]) + "…"
+}
+
+func withStatus(raw, st string) string {
+	raw = strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
+	content := statusCommentRe.ReplaceAllString(raw, "")
+	if fm := yamlFrontmatterRe.FindStringSubmatchIndex(content); fm != nil {
+		block := content[fm[2]:fm[3]]
+		if yamlStatusLineRe.MatchString(block) {
+			block = yamlStatusLineRe.ReplaceAllString(block, "status: "+st)
+		} else {
+			block = strings.TrimRight(block, "\n") + "\nstatus: " + st
+		}
+		content = "---\n" + block + "\n---\n" + strings.TrimLeft(content[fm[1]:], "\n")
+	} else {
+		content = fmt.Sprintf("---\nstatus: %s\n---\n%s", st, strings.TrimLeft(content, "\n"))
+	}
+	return content
 }

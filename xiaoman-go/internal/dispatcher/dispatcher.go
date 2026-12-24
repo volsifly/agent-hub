@@ -35,6 +35,7 @@ import (
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
 	"xiaoman/internal/memsearch"
+	"xiaoman/internal/notebook"
 	"xiaoman/internal/scheduler"
 )
 
@@ -431,7 +432,7 @@ func (d *Dispatcher) agentInfoPromptSection() string {
 	return "## 可用 Agent 信息（特点 / 能力 / 用户调用偏好）\n" + strings.Join(lines, "\n")
 }
 
-// systemPrompt 组装系统提示（SYS_PROMPT + AGENTS.md + Agent 信息 + 工作区台账 + 时间提醒）。
+// systemPrompt 组装系统提示（SYS_PROMPT + AGENTS.md + Agent 信息 + 工作区台账 + 记事本主题索引 + 时间提醒）。
 // 注意：skill 索引不再在此手工拼接——原生 skill 中间件会把 <available_skills>
 // （名称 + 描述）注入到 skill 工具描述里，由框架负责渐进式展示与按需加载。
 func (d *Dispatcher) systemPrompt() string {
@@ -448,7 +449,33 @@ func (d *Dispatcher) systemPrompt() string {
 	if section := d.database.PromptSection(1500, d.workspaceTaskDigest); section != "" {
 		prompt += "\n\n" + section
 	}
+	if section := d.notebookTopicsPromptSection(); section != "" {
+		prompt += "\n\n" + section
+	}
 	return prompt
+}
+
+// notebookTopicsPromptSection 组装当前所有 active 记事本主题的精简索引，直接注入系统提示，
+// 避免调度员看不到已有主题而把同一件事拆成多个 topic_key。
+func (d *Dispatcher) notebookTopicsPromptSection() string {
+	if strings.TrimSpace(d.cfg.NotebookDir) == "" {
+		return ""
+	}
+	topics, err := notebook.NewStore(d.cfg.NotebookDir).List("", 500)
+	if err != nil || len(topics) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "## 当前记事本主题索引（active，共 %d 个；按更新时间倒序）\n", len(topics))
+	b.WriteString("写入记事本前必须先对照下表：同一事项或同一系统同一问题直接复用已有 topic_key，禁止为同一件事另建新主题；仅当确属全新事项时才新建 topic_key。\n")
+	for _, t := range topics {
+		status := t.Status
+		if status == "" {
+			status = "-"
+		}
+		fmt.Fprintf(&b, "- `%s`｜%s [%s]（更新 %s）\n", t.Key, t.Title, status, t.UpdatedAt)
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // workspaceTaskDigest 系统提示「工作区台账」用：取台账 task_desc 压缩成短摘要
@@ -829,17 +856,15 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 	add1(t, err, "schedule_logs")
 
 	t, err = utils.InferTool("notebook_write",
-		"小满记事本写入：以 topic_key 为单位，把一个事项的结果总结追加到 data/notebook/<topic_key>.md。"+
-			"应在以下时机自动调用，不要等用户要求——①用户提出新事项/新需求时：立即建档（新 topic_key + title，写清用户交代的目标）；"+
-			"②每次派发任务后：补一条总结（派给了谁、要做什么）；③拿到阶段性进展时：写当前状态与结论；"+
-			"④任务完成或失败时：写最终结果与关键产出；⑤被打断/叫停/恢复时：写清当前停在哪、下一步。"+
-			"每次写入必须根据当前内容的实际语义传入 status：开始任务或推进中填 in_progress，任务处理完成填 done，任务中断/失败/异常填 error。"+
-			"只写结果总结，不要写过程流水账；同一件事从头到尾必须用同一个 topic_key，可在网页「记事本」页签回溯。"+
-			"对已归档主题追加会正常写入且不改变其归档状态（只有显式恢复才回到默认列表）。",
+		"小满记事本 V2：先读 notebook-writing 和 notebook_list 查重，复用 topic_key。收到用户直接消息先写 in_progress，派发、进展、完成或中断时按实际状态更新。"+
+			"默认 mode=rewrite，先读旧文、融合去重，summary 传结论置顶、关键进展倒序、决策与坑、附录技术信息四块全文。覆写前自动备份最近 20 份，归档状态不变，写后读回校验。"+
+			"append 仅兼容旧骨架。可传 task_ref 关联任务并去重，仅续作决定会话复用时用 notebook_task_index 读取。",
 		d.notebookWrite)
 	add1(t, err, "notebook_write")
+	t, err = utils.InferTool("notebook_task_index", "仅续作该主题、决定会话复用时读取隐藏任务引用列表，禁止用于默认上下文。", d.notebookTaskIndex)
+	add1(t, err, "notebook_task_index")
 	t, err = utils.InferTool("notebook_list",
-		"小满记事本查询：按更新时间倒序列出记事本主题（标题、更新时间、最新一句结论、md 文件路径）。"+
+		"小满记事本查询（不返回任务索引）：按更新时间倒序列出记事本主题（标题、更新时间、最新一句结论、md 文件路径）。"+
 			"当用户问「我一共交代过哪些事」「某件事进展到哪了」「之前那个任务结果如何」时调用；"+
 			"可按关键词过滤；archived=true 时列出归档区（做完收起的老主题，用 POST /api/notebook/topic/restore 可恢复）。"+
 			"需要某主题完整内容时，提示用户在网页「记事本」页签查看。",
@@ -890,6 +915,9 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 			"要续接某个已知会话（含外部/hook 事件报回的会话）时传 session_id=该 CLI 会话 id" +
 			"（codex thread id 等，可从事件文本的「会话 [session: …]」或 read_task_logs 的 session 字段取得）；" +
 			"session_id 与 session_key 同传时以 session_id 优先，直接按该会话续接。")
+		if name == "codex" || name == "codebuddy" {
+			doc += "首次派发就为这件事指定稳定的 session_key，后续修改、补充、上传、重试沿用原名。仅当用户指定或已从该任务的执行记录核对过完整 ID 时才传 session_id。禁止把其他任务或系统通知的会话 ID 当作本任务 ID。续接失败时保留原绑定，报告原因，不得换名或省略 ID 另开会话。"
+		}
 		// 该 agent 现有的命名会话 key 原样列进工具说明，防止调度 LLM 对同一件事即兴起新名字
 		if existing, dbErr := d.database.ListActiveNamedSessions(name, 5); dbErr == nil && len(existing) > 0 {
 			var lines []string

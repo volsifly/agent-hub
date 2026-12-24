@@ -111,14 +111,14 @@ func TestACPDefaultAgentSwitch(t *testing.T) {
 	}
 }
 
-// TestIsACPAgent 三个 ACP agent 均被识别，其它不是。
+// TestIsACPAgent 两个 ACP agent 均被识别，其它（含已改直接 CLI 的 antigravity）不是。
 func TestIsACPAgent(t *testing.T) {
-	for _, name := range []string{"opcnode", "omp", "antigravity"} {
+	for _, name := range []string{"opcnode", "omp"} {
 		if !IsACPAgent(name) {
 			t.Errorf("IsACPAgent(%q) 应为 true", name)
 		}
 	}
-	for _, name := range []string{"codex", "claude", "codebuddy", "mock"} {
+	for _, name := range []string{"codex", "claude", "codebuddy", "pi", "antigravity", "mock"} {
 		if IsACPAgent(name) {
 			t.Errorf("IsACPAgent(%q) 应为 false", name)
 		}
@@ -266,5 +266,22 @@ func TestCLITimeoutDefaultIs24Hours(t *testing.T) {
 	cfg = Load()
 	if cfg.CLITimeoutSeconds != 3600 {
 		t.Fatalf("CLI_TIMEOUT_SECONDS 覆盖失败：实得 %d，期望 3600", cfg.CLITimeoutSeconds)
+	}
+}
+
+// TestCodebuddySpecForceIDAndResume 回归：codebuddy 必须配置 ForceIDArgv (--session-id)
+// 与 ResumeArgv (--resume)，新建会话即预生成固定 id，消除台账 session=<nil> 与兜底误绑。
+func TestCodebuddySpecForceIDAndResume(t *testing.T) {
+	t.Setenv("AGENT_HUB_ENV_FILE", t.TempDir()+"/missing.env")
+	cfg := Load()
+	spec, ok := cfg.AgentSpecs()["codebuddy"]
+	if !ok || spec == nil || spec.Session == nil {
+		t.Fatal("codebuddy 未配置 Session spec")
+	}
+	if got := strings.Join(spec.Session.ForceIDArgv, " "); got != "--session-id {cli_session_id}" {
+		t.Fatalf("codebuddy ForceIDArgv=%q，期望 %q", got, "--session-id {cli_session_id}")
+	}
+	if got := strings.Join(spec.Session.ResumeArgv, " "); !strings.Contains(got, "--resume {cli_session_id}") {
+		t.Fatalf("codebuddy ResumeArgv=%q，缺少 --resume {cli_session_id}", got)
 	}
 }

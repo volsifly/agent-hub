@@ -162,3 +162,50 @@ func TestParseCodexRolloutMetaEmpty(t *testing.T) {
 		t.Fatalf("sid=%q cwd=%q malformed=%d", sid, cwd, malformed)
 	}
 }
+
+// TestFallbackScanSessionIDRequiresSameCwd 回归 run#812→#813→#850 的中毒链路：
+// CodeBuddy 无头派发曾误抓用户在 /home/volsifly 的交互式会话 01a29648… 并绑定到
+// hongling-spec-ai-auto-dev-4h，后续 --resume 全部空跑。兜底扫描必须严格限定同 cwd。
+func TestFallbackScanSessionIDRequiresSameCwd(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	foreignCwd := filepath.Join(home, "work", "foreign")
+	localCwd := filepath.Join(home, "work", "local")
+	foreignDir := filepath.Join(home, ".codebuddy", "projects", strings.ReplaceAll(strings.TrimPrefix(foreignCwd, "/"), "/", "-"))
+	localDir := filepath.Join(home, ".codebuddy", "projects", strings.ReplaceAll(strings.TrimPrefix(localCwd, "/"), "/", "-"))
+	if err := os.MkdirAll(foreignDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	foreignSID := "01a29648-e657-7306-8a91-b5faf5ae6b12"
+	localSID := "01a2a12d-e401-77db-8bb1-bc4534cdf5a1"
+	write := func(dir, sid, cwd string) {
+		// 使用真实 CodeBuddy JSONL 分行格式（cwd 在第 2 行，sessionId 在第 3 行）
+		body := strings.Join([]string{
+			`{"type":"message","role":"user"}`,
+			`{"type":"file-history-snapshot","cwd":"` + cwd + `"}`,
+			`{"type":"session-meta","sessionId":"` + sid + `"}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(dir, sid+".jsonl"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(foreignDir, foreignSID, foreignCwd)
+	// 只有其它目录的会话时，兜底必须返回空，绝不跨目录借用
+	if got := FallbackScanSessionID("codebuddy", localCwd); got != "" {
+		t.Fatalf("跨目录误命中: %q", got)
+	}
+	write(localDir, localSID, localCwd)
+	if got := FallbackScanSessionID("codebuddy", localCwd); got != localSID {
+		t.Fatalf("同 cwd 未命中: %q, 期望 %s", got, localSID)
+	}
+	// 空文件不是有效会话
+	if err := os.WriteFile(filepath.Join(localDir, "00000000-0000-0000-0000-000000000000.jsonl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := FallbackScanSessionID("codebuddy", localCwd); got != localSID {
+		t.Fatalf("空 jsonl 影响了兜底结果: %q", got)
+	}
+}

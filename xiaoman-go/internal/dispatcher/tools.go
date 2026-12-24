@@ -1070,13 +1070,13 @@ func (d *Dispatcher) dispatchCLI(req HandleRequest, agentName string, args dispa
 
 type notebookWriteArgs struct {
 	TopicKey string `json:"topic_key" jsonschema:"主题稳定标识（slug），同一件事从头到尾必须用同一个 key（如 codexapp-password-fix），禁止同一事项换 key 重复建档"`
-	Title    string `json:"title" jsonschema:"主题标题（新事项建档时提供；已有主题追加时留空保留原值）"`
-	Summary  string `json:"summary" jsonschema:"结果总结：这次推进后现在是什么状态/结论/最终改法，写结论不写过程流水账"`
+	Title    string `json:"title" jsonschema:"主题标题（新事项建档时提供；已有主题更新时留空保留原值）"`
+	Summary  string `json:"summary" jsonschema:"默认传四块正文全文，不含 frontmatter 和 H1；append 仅传旧骨架本次条目"`
 	Status   string `json:"status" jsonschema:"必填，请根据本次内容语义判断该事项当前状态：in_progress（开始任务或推进中）、done（任务处理完毕）、error（任务中断、失败或有异常需处理）"`
+	Mode     string `json:"mode,omitempty" jsonschema:"默认 rewrite 全量重写，append 仅供旧骨架迁移"`
+	TaskRef  string `json:"task_ref,omitempty" jsonschema:"可选任务台账 ID 或 session_key，仅写入隐藏索引"`
 }
 
-// notebookWrite 向 data/notebook/<topic_key>.md 追加一条带时间戳的结果总结
-// （文件不存在则自动建档，首行 # 标题）。只记结论，不记过程字段。
 func (d *Dispatcher) notebookWrite(_ context.Context, args notebookWriteArgs) (string, error) {
 	key := strings.TrimSpace(args.TopicKey)
 	if key == "" {
@@ -1084,20 +1084,28 @@ func (d *Dispatcher) notebookWrite(_ context.Context, args notebookWriteArgs) (s
 	}
 	summary := strings.TrimSpace(args.Summary)
 	if summary == "" {
-		return "写入失败：summary 不能为空（写结果总结：结论/状态/最终改法，不要流水账）。", nil
+		return "写入失败：summary 不能为空（默认需提供四块全文）。", nil
 	}
 	store := notebook.NewStore(d.cfg.NotebookDir)
-	tp, err := store.Append(key, args.Title, summary)
+	tp, err := store.Write(key, args.Title, summary, args.Status, args.Mode, args.TaskRef)
 	if err != nil {
 		return "记事本写入失败：" + err.Error(), nil
 	}
-	if strings.TrimSpace(args.Status) != "" {
-		if updated, serr := store.SetStatus(key, args.Status); serr == nil && updated != nil {
-			tp = updated
-		}
-	}
-	return fmt.Sprintf("已记入记事本：主题「%s」（topic_key=%s，状态=%s，更新 %s）新增一条结果总结。文件：%s。同一事项请继续使用同一 topic_key。",
+	return fmt.Sprintf("已记入记事本：主题「%s」（topic_key=%s，状态=%s，更新 %s）。请读回校验。文件：%s。同一事项请继续使用同一 topic_key。",
 		tp.Title, tp.Key, tp.Status, tp.UpdatedAt, tp.Path), nil
+}
+
+type notebookTaskIndexArgs struct {
+	TopicKey string `json:"topic_key" jsonschema:"续作主题的稳定标识"`
+}
+
+func (d *Dispatcher) notebookTaskIndex(_ context.Context, args notebookTaskIndexArgs) (string, error) {
+	refs, err := notebook.NewStore(d.cfg.NotebookDir).TaskRefs(args.TopicKey)
+	if err != nil {
+		return "任务索引读取失败：" + err.Error(), nil
+	}
+	data, err := json.Marshal(refs)
+	return string(data), err
 }
 
 type notebookListArgs struct {
@@ -1131,7 +1139,7 @@ func (d *Dispatcher) notebookList(_ context.Context, args notebookListArgs) (str
 		if args.Archived {
 			return "（归档区还没有主题。做完的老主题可用 notebook_archive 收进归档区，需要时再恢复。）", nil
 		}
-		return "（记事本还没有匹配的主题。用户交代新事项时用 notebook_write 建档并写一条结果总结。）", nil
+		return "（记事本还没有匹配的主题。用户交代新事项时用 notebook_write 建档并写四块全文。）", nil
 	}
 	area := "记事本"
 	if args.Archived {

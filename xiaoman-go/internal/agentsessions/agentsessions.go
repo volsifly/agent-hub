@@ -138,16 +138,24 @@ func GenerateCLISessionID() string {
 }
 
 // ParseCLISessionID 从 CLI 输出解析 session id；解析不到返回空串。
+// 报错行（如 "No conversation found with session ID: <uuid>"）必须跳过：
+// 其中的 uuid 是失效的旧 id，不是本次新建会话的 id，误解析会把它重新写回
+// 复用表并继续中毒下一轮派发。
 func ParseCLISessionID(output string) string {
 	if output == "" {
 		return ""
 	}
-	if m := sesIDRe.FindStringSubmatch(output); m != nil {
-		return m[1]
-	}
-	for _, re := range []*regexp.Regexp{sessionIDRe, sessionIDInlineRe} {
-		if m := re.FindStringSubmatch(output); m != nil && m[1] != "" {
+	for _, line := range strings.Split(output, "\n") {
+		if LooksLikeResumeFailure(line) {
+			continue
+		}
+		if m := sesIDRe.FindStringSubmatch(line); m != nil {
 			return m[1]
+		}
+		for _, re := range []*regexp.Regexp{sessionIDRe, sessionIDInlineRe} {
+			if m := re.FindStringSubmatch(line); m != nil && m[1] != "" {
+				return m[1]
+			}
 		}
 	}
 	return ""
@@ -217,6 +225,20 @@ func ResolveSession(database *db.DB, cfg *config.Config, agent, task string,
 		return plan, nil
 	}
 
+	validateHit := func(hit *Resolved) (*Resolved, error) {
+		if hit == nil {
+			return nil, nil
+		}
+		if agent == "codebuddy" {
+			effectiveCwd, verr := ResolveCodebuddyResumeCwd(database, hit.SessionKey, hit.CLISessionID, hit.ProjectPath, path)
+			if verr != nil {
+				return nil, verr
+			}
+			hit.ProjectPath = effectiveCwd
+		}
+		return hit, nil
+	}
+
 	// 0. 显式 session_id：直接按会话 id 续接（session_key 与其同传时也以它优先）
 	if explicitSessionID != "" {
 		row, err := database.FindActiveSessionByCLISessionID(agent, explicitSessionID)
@@ -225,18 +247,23 @@ func ResolveSession(database *db.DB, cfg *config.Config, agent, task string,
 		}
 		if row != nil && row.CLISessionID != nil && *row.CLISessionID != "" {
 			// 用户显式点名该会话：不受 fresh() 复用期限制
-			return &Resolved{
+			return validateHit(&Resolved{
 				Reused: true, Reason: "session_id", SessionRow: row,
 				CLISessionID: *row.CLISessionID, SessionKey: row.SessionKey,
 				Topic: row.Topic, Agent: row.Agent, ProjectPath: row.ProjectPath,
 				CanResume: canResume,
-			}, nil
+			})
 		}
-		return &Resolved{
+		unregisteredPath := path
+		if agent == "codebuddy" {
+			// 未登记外部会话无库内绑定目录，传空串交由 ResolveCodebuddyResumeCwd 走兼容解析
+			unregisteredPath = ""
+		}
+		return validateHit(&Resolved{
 			Reused: true, Reason: "session_id", CLISessionID: explicitSessionID,
 			SessionKey: agent + "|profile|" + explicitSessionID,
-			Topic:      topic, Agent: agent, ProjectPath: path, CanResume: canResume,
-		}, nil
+			Topic:      topic, Agent: agent, ProjectPath: unregisteredPath, CanResume: canResume,
+		})
 	}
 	// 1. 显式 session_key（命名会话）
 	if explicitKey != "" {
@@ -245,7 +272,7 @@ func ResolveSession(database *db.DB, cfg *config.Config, agent, task string,
 			return nil, err
 		}
 		if hit := reuseResult(row, "explicit_key"); hit != nil {
-			return hit, nil
+			return validateHit(hit)
 		}
 	}
 	// 2. 同一 task_id 关联
@@ -255,7 +282,21 @@ func ResolveSession(database *db.DB, cfg *config.Config, agent, task string,
 			return nil, err
 		}
 		if hit := reuseResult(row, "same_task"); hit != nil {
-			return hit, nil
+			return validateHit(hit)
+		}
+	}
+	// Codex / CodeBuddy 的空主题 hook/profile 可能来自临时或其它任务会话。
+	// 优先匹配实际派发的主题，不能让同目录的任意 hook/profile 抢走命名绑定。
+	if agent == "codex" || agent == "codebuddy" {
+		if explicitKey != "" {
+			return plan, nil
+		}
+		row, err := database.FindActiveSessionByKey(defaultKey)
+		if err != nil {
+			return nil, err
+		}
+		if hit := reuseResult(row, "topic"); hit != nil {
+			return validateHit(hit)
 		}
 	}
 	// 3. 追加式表述 → 同 agent 同目录最近 active session
@@ -265,7 +306,7 @@ func ResolveSession(database *db.DB, cfg *config.Config, agent, task string,
 			return nil, err
 		}
 		if hit := reuseResult(row, "followup"); hit != nil {
-			return hit, nil
+			return validateHit(hit)
 		}
 	}
 	// 4. 摸底登记的既有本机 session
@@ -273,8 +314,11 @@ func ResolveSession(database *db.DB, cfg *config.Config, agent, task string,
 	if err != nil {
 		return nil, err
 	}
-	if hit := reuseResult(row, "profile_scan"); hit != nil {
-		return hit, nil
+	if hit := reuseResult(row, "profile_scan"); hit != nil && ((agent != "codex" && agent != "codebuddy") || row.Topic != "") {
+		return validateHit(hit)
+	}
+	if agent == "codex" || agent == "codebuddy" {
+		return plan, nil
 	}
 	// 5. 主题完全匹配
 	row, err = database.FindActiveSessionByKey(defaultKey)
@@ -282,7 +326,7 @@ func ResolveSession(database *db.DB, cfg *config.Config, agent, task string,
 		return nil, err
 	}
 	if hit := reuseResult(row, "topic"); hit != nil {
-		return hit, nil
+		return validateHit(hit)
 	}
 	return plan, nil
 }

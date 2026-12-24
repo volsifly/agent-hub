@@ -120,6 +120,17 @@ td.ws-path { max-width:300px; word-break:break-all; }
 .ws-dirs-item .nm:hover { color:var(--acc); }
 .ws-dirs-item .git { color:var(--ok); font-size:11px; border:1px solid var(--ok);
                      border-radius:8px; padding:0 6px; }
+#runtimeDialog{color:var(--fg);border:1px solid var(--line);border-radius:16px;width:min(540px,94vw);padding:22px;box-shadow:0 20px 65px #13274933}
+#runtimeDialog::backdrop{background:#10234255}
+#runtimeDialog .field{margin:14px 0;gap:7px}
+#runtimeDialog label{font-size:13px;font-weight:600;color:var(--fg)}
+#runtimeDialog input,#runtimeDialog select{padding:9px}
+#runtimeDialog .dim,#rtStatus{line-height:1.7;overflow-wrap:anywhere;white-space:pre-line}
+#rtStatus{padding:10px 12px;border-radius:8px;background:#f2f6fb;font-size:12px}
+#rtSave{color:white;background:var(--acc);border-color:var(--acc)}
+#agents-table{overflow-x:auto}
+#agents-table td{overflow-wrap:anywhere}
+#agents-table .actions{display:flex;gap:5px;flex-wrap:wrap;min-width:110px}
 </style>
 </head>
 <body>
@@ -177,7 +188,7 @@ td.ws-path { max-width:300px; word-break:break-all; }
           <input type="checkbox" id="llm.proxy_enabled" onchange="syncLlmProxyFields()">
           <span>启用模型调用代理</span>
         </label>
-        <span class="dim">支持 HTTP / HTTPS / SOCKS5 代理，仅作用于小满模型调用与连通测试</span>
+        <span class="dim">支持 HTTP / HTTPS / SOCKS5 代理，Agent 可在运行配置中单独复用此地址和凭据</span>
       </div>
       <div id="llm-proxy-fields" class="hidden" style="margin-top:8px;">
         <div class="row">
@@ -554,6 +565,23 @@ func main() {
     </div>
   </section>
 </main>
+<dialog id="runtimeDialog" aria-labelledby="rtTitle">
+  <div class="row"><b id="rtTitle"></b><button class="act" style="margin-left:auto" id="rtClose">关闭</button></div>
+  <div class="dim">保存后用于新派发的任务。CLI 原有配置与登录凭据保持不变。</div>
+  <div class="field"><label for="rtBin">可执行文件</label><input id="rtBin" placeholder="留空自动查找，或填写绝对路径"><span class="dim" id="rtPath"></span></div>
+  <div class="field"><label for="rtMode">默认模型</label>
+    <select id="rtMode"><option value="default">沿用小满默认设置</option><option value="native">跟随 Agent 自身配置</option><option value="fixed">指定模型</option></select>
+    <div class="dim" id="rtNative"></div>
+    <div class="row" id="rtPicker" style="margin:0"><input id="rtModel" style="flex:1;min-width:150px" list="rtList" placeholder="输入或选择模型 ID"><datalist id="rtList"></datalist><button id="rtRefresh" class="act">获取模型列表</button></div>
+  </div>
+  <div class="field"><label for="rtProxy">网络代理</label>
+    <select id="rtProxy"><option value="inherit">继承服务环境</option><option value="direct">不使用环境代理</option><option value="shared">复用小满代理</option><option value="custom">自定义代理</option></select>
+    <input id="rtURL" placeholder="http://127.0.0.1:7890" aria-label="代理地址">
+    <span class="dim" id="rtHint"></span>
+  </div>
+  <div role="status" id="rtStatus"></div>
+  <div class="row" style="margin:18px 0 0"><button class="act" id="rtReset">恢复默认</button><button class="act" style="margin-left:auto" id="rtTest">测试调用</button><button class="act" id="rtSave">保存配置</button></div>
+</dialog>
 <div class="toast" id="toast"></div>
 <script>
 const $ = id => document.getElementById(id);
@@ -793,12 +821,71 @@ function openAgentInfoModal(name) {
     }
   };
 }
+const proxyLabels={inherit:"继承环境",direct:"无环境代理",shared:"小满代理",custom:"自定义代理"};
+function agentRuntimeSummary(a){
+  const r=a.runtime;
+  if(!r) return esc(a.health);
+  if(r.shared) return '共享 Codex 服务<br><span class="dim">由服务端管理模型与网络</span>';
+  const v=r.settings;
+  const model=v.mode==="fixed"?v.model:v.mode==="native"?"跟随 Agent":r.fallback||"跟随 Agent";
+  return esc(model)+"<br><span class='dim'>"+esc(proxyLabels[v.proxy||"inherit"])+" · "+esc(r.warning|| (a.available?"已安装":"未找到命令"))+"</span>";
+}
+function openRuntime(a){
+  const d=$("runtimeDialog"), r=a.runtime, path="agents/"+encodeURIComponent(a.name)+"/runtime";
+  const status=(msg,bad=false)=>{ $("rtStatus").textContent=msg; $("rtStatus").style.color=bad?"var(--err)":"var(--fg)"; };
+  let busy=false, initial;
+  $("rtTitle").textContent=a.label+" · 运行配置";
+  $("rtPath").textContent="当前路径  "+(r.path||"未找到命令");
+  $("rtNative").textContent=["小满默认  "+(r.fallback||"跟随 Agent"),"本机配置  "+(r.native||"未读到明确模型"),r.recent?"最近使用  "+r.recent:""].filter(Boolean).join("\n");
+  $("rtList").replaceChildren();
+  $("rtModel").placeholder=a.name==="opcnode"?"provider/model":"输入或选择模型 ID";
+  const read=()=>({binary:$("rtBin").value.trim(),mode:$("rtMode").value,model:$("rtMode").value==="fixed"?$("rtModel").value.trim():"",proxy:$("rtProxy").value,url:$("rtProxy").value==="custom"?$("rtURL").value.trim():""});
+  function fill(v){
+    $("rtBin").value=v.binary||""; $("rtMode").value=v.mode||"default"; $("rtModel").value=v.model||"";
+    $("rtProxy").value=v.proxy||"inherit"; $("rtURL").value=v.url||"";
+  }
+  function sync(){
+    const v=read(), dirty=JSON.stringify(v)!==JSON.stringify(initial);
+    $("rtPicker").style.display=v.mode==="fixed"?"flex":"none";
+    $("rtRefresh").hidden=!r.catalog;
+    $("rtURL").hidden=v.proxy!=="custom";
+    $("rtHint").textContent={inherit:"使用小满服务进程的代理环境变量。",direct:"移除 HTTP、HTTPS 和 ALL_PROXY 环境变量。",shared:"使用设置页的代理地址和凭据，独立于调度模型的代理开关。",custom:"支持 HTTP、HTTPS、SOCKS5。需要认证时请选择复用小满代理。"}[v.proxy];
+    d.querySelectorAll("button,select,input").forEach(el=>el.disabled=busy);
+    $("rtTest").disabled=busy||dirty||!a.enabled;
+    $("rtRefresh").disabled=busy||!a.enabled||v.binary!==initial.binary||v.proxy!==initial.proxy||v.url!==initial.url;
+    $("rtSave").disabled=busy||!dirty;
+    if(!busy) status(dirty?"有未保存的修改。保存后可测试调用。":r.warning||(!a.enabled?"启用 Agent 后可测试。":"测试会在临时目录发起一次真实请求，可能产生费用和 CLI 会话记录。"));
+  }
+  async function request(action){
+    if(busy)return;
+    busy=true;sync();status(action==="test"?"正在等待模型回复…":action==="models"?"正在获取可用模型…":"正在保存…");
+    const v=read();
+    try{
+      const result=await api(path+(action?"/"+action:""),{method:action?"POST":"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(action?{}:v)});
+      busy=false;sync();
+      if(!action){a.runtime=result;delete r.warning;initial=v;$("rtPath").textContent="当前路径  "+(result.path||"未找到命令");sync();status("已保存，新派发的任务将使用此配置。");await loadAgents();}
+      else if(action==="models"){
+        $("rtList").replaceChildren(...result.models.map(id=>new Option(id,id)));
+        status("已读取 "+result.models.length+" 个模型，点击输入框选择或搜索。");$("rtModel").focus();
+      }else status([result.ok?"调用成功 · 收到 OK":"调用失败 · "+result.reason,"请求模型  "+(result.requested||"跟随 Agent"),...(result.initialized===undefined?[]:["ACP 握手  "+(result.initialized?"成功":"未确认")+" · 创建会话  "+(result.session?"成功":"未确认"),"ACP 回报模型  "+(result.actual||"未回报")]),"耗时  "+result.elapsed+" ms"].join("\n"),!result.ok);
+    }catch(e){busy=false;sync();status(e.message,true);}
+  }
+  fill(r.settings);initial=read();d.oninput=sync;d.oncancel=e=>{if(busy)e.preventDefault();};
+  $("rtClose").onclick=()=>d.close();
+  $("rtReset").onclick=()=>{fill({});sync();};
+  $("rtRefresh").onclick=()=>request("models");
+  $("rtSave").onclick=()=>request("");
+  $("rtTest").onclick=()=>{if(confirm("使用已保存的配置发起一次真实模型调用？可能产生费用并留下会话记录。"))request("test");};
+  sync();d.showModal();
+}
+
 async function loadAgents() {
   try {
     const data = await api("agents");
     _agentsCache = {};
     data.agents.forEach(a => { _agentsCache[a.name] = a; });
-    $("agents-table").innerHTML = `<table><thead><tr><th>名称</th><th>类型</th><th>启用</th><th>实时状态</th><th>Agent 信息（特点 / 能力 / 调用偏好）</th><th>操作</th></tr></thead><tbody>${data.agents.map(a => `<tr><td>${esc(a.label)} (${esc(a.name)})</td><td>${esc(a.type)}</td><td>${a.enabled ? "已启用" : "已停用"}</td><td>${esc(a.health)}</td><td style="max-width:420px;white-space:pre-wrap;word-break:break-word">${a.info ? esc(a.info) : '<span class="dim">（未填写）</span>'}</td><td style="white-space:nowrap"><button class="act" data-edit-agent="${esc(a.name)}" style="margin-right:6px">编辑信息</button><button class="act" data-agent="${esc(a.name)}" data-enabled="${!a.enabled}">${a.enabled ? "停用" : "启用"}</button></td></tr>`).join("")}</tbody></table>`;
+    $("agents-table").innerHTML = `<table><thead><tr><th>名称</th><th>类型</th><th>启用</th><th>运行配置</th><th>Agent 信息（特点 / 能力 / 调用偏好）</th><th>操作</th></tr></thead><tbody>${data.agents.map(a => `<tr><td>${esc(a.label)} (${esc(a.name)})</td><td>${esc(a.type)}</td><td>${a.enabled ? "已启用" : "已停用"}</td><td>${agentRuntimeSummary(a)}</td><td style="max-width:420px;white-space:pre-wrap;word-break:break-word">${a.info ? esc(a.info) : '<span class="dim">（未填写）</span>'}</td><td><div class="actions">${a.runtime && !a.runtime.shared ? '<button class="act" data-runtime="'+esc(a.name)+'">运行配置</button>' : ""}<button class="act" data-edit-agent="${esc(a.name)}" style="margin-right:6px">编辑信息</button><button class="act" data-agent="${esc(a.name)}" data-enabled="${!a.enabled}">${a.enabled ? "停用" : "启用"}</button></div></td></tr>`).join("")}</tbody></table>`;
+    $("agents-table").querySelectorAll("[data-runtime]").forEach(b => b.onclick = () => openRuntime(_agentsCache[b.dataset.runtime]));
     $("agents-table").querySelectorAll("button[data-edit-agent]").forEach(b => b.onclick = () => openAgentInfoModal(b.dataset.editAgent));
     $("agents-table").querySelectorAll("button[data-agent]").forEach(b => b.onclick = async () => {
       b.disabled = true;

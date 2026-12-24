@@ -261,7 +261,12 @@ func TerminateGroups(members func() []*PInfo, gracefulPID int) bool {
 // StartDetached 以独立会话（setsid）启动 runner 进程并返回 PID。
 // Go 子进程脱离调度员进程生命周期；由启动方 goroutine 负责 reap（防僵尸）。
 func StartDetached(selfExe string, args []string, cwd string) (int, error) {
+	return StartDetachedEnv(selfExe, args, cwd, nil)
+}
+
+func StartDetachedEnv(selfExe string, args []string, cwd string, env []string) (int, error) {
 	cmd := exec.Command(selfExe, args...)
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdin = nil
 	cmd.Stdout = nil

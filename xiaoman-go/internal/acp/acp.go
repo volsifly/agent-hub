@@ -41,9 +41,11 @@ func filepathAbs(p string) (string, error) { return filepath.Abs(p) }
 type Options struct {
 	Cwd           string
 	Resume        string
-	Model         string // provider/model；为空则用 Launch 的 Model 或不修改会话配置
-	Agent         string // 内置启动配置名：opencode | omp；空=opencode
-	Command       string // 显式覆盖启动命令（优先于内置配置）
+	RequireModel  bool
+	NativeModel   bool
+	Model         string   // provider/model；为空则用 Launch 的 Model 或不修改会话配置
+	Agent         string   // 内置启动配置名：opencode | omp；空=opencode
+	Command       string   // 显式覆盖启动命令（优先于内置配置）
 	AgentArgs     []string // 显式覆盖启动参数（优先于内置配置）
 	Env           []string // 追加给子进程的 KEY=VALUE
 	InitTimeout   time.Duration
@@ -79,7 +81,7 @@ func Run(opts Options) int {
 	}
 	command := append([]string{bin}, args...)
 	model := strings.TrimSpace(opts.Model)
-	if model == "" {
+	if model == "" && !opts.NativeModel {
 		model = launch.Model
 	}
 	// 认证提示按实际 agent 给出正确登录命令（opencode / omp 不同）。
@@ -163,7 +165,7 @@ func Run(opts Options) int {
 		if err != nil {
 			fmt.Printf("[acp] ❌ %v\n", err)
 			if strings.Contains(strings.ToLower(err.Error()), "auth") && len(authMethods) > 0 {
-				fmt.Printf("[acp] 提示：agent 侧需要认证，请先在终端执行 `%s` 后重试\n", loginHint)
+				fmt.Printf("[acp] 提示：请核对模型、供应商权限与网络出口。确认凭据失效后再执行 `%s` 后重试\n", loginHint)
 				rep.report("failed", "agent 侧需要认证："+err.Error(), 3,
 					time.Since(started).Milliseconds(), "")
 				conn.close()
@@ -226,9 +228,17 @@ func Run(opts Options) int {
 		}
 		// session id 立即落行（先于任务输出，parse_cli_session_id 首个命中即它）
 		fmt.Printf("session_id=%s\n", conn.sid)
+		if model == "" && sessionModel(sessionConfig) != "" {
+			fmt.Printf("[acp] 会话模型：%s\n", sessionModel(sessionConfig))
+		}
 		if model != "" {
 			actualModel, modelErr = selectSessionModel(conn, sessionConfig, model, min(initTimeout, 10*time.Second))
 			if modelErr != nil {
+				if opts.RequireModel {
+					rep.report("failed", "模型设置失败："+modelErr.Error(), 1, time.Since(started).Milliseconds(), conn.sid)
+					conn.close()
+					return 1
+				}
 				fmt.Printf("[acp] WARNING 模型设置失败：%v；继续执行本次任务\n", modelErr)
 			}
 		}
@@ -242,7 +252,7 @@ func Run(opts Options) int {
 		if err != nil {
 			fmt.Printf("[acp] ❌ %v\n", err)
 			if strings.Contains(strings.ToLower(err.Error()), "auth") && len(authMethods) > 0 {
-				fmt.Printf("[acp] 提示：agent 侧需要认证，请先在终端执行 `%s` 后重试\n", loginHint)
+				fmt.Printf("[acp] 提示：请核对模型、供应商权限与网络出口。确认凭据失效后再执行 `%s` 后重试\n", loginHint)
 				rep.report("failed", "agent 侧需要认证："+err.Error(), 3,
 					time.Since(started).Milliseconds(), conn.sid)
 				conn.close()

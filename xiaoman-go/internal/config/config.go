@@ -691,10 +691,10 @@ func (c *Config) ActiveRunAgents() []string {
 }
 
 // IsACPAgent 是否为经 ACP（stdio JSON-RPC）接入的编码 agent。
-// opcnode=OpenCode，omp=OMP，antigravity=Google Antigravity CLI（agy acp）；
-// 三者共用 acp.go 的协议实现。
+// opcnode=OpenCode，omp=OMP；
+// antigravity 已改为直接 CLI 接入（xiaoman agy-cli → agy --print --project），不再走 ACP。
 func IsACPAgent(name string) bool {
-	return name == "opcnode" || name == "omp" || name == "antigravity"
+	return name == "opcnode" || name == "omp"
 }
 
 // DefaultACPAgentName 把默认 ACP agent 映射为 cliagent 内部派发名。
@@ -740,6 +740,7 @@ func (c *Config) AgentSpecs() map[string]*AgentSpec {
 			StdinPrompt: true,
 			Description: "腾讯 CodeBuddy CLI，适合代码生成与工程任务",
 			Session: &AgentSessionSpec{
+				ForceIDArgv: []string{"--session-id", "{cli_session_id}"},
 				ResumeArgv: []string{"codebuddy", "-p", "--output-format", "text",
 					"--resume", "{cli_session_id}"},
 			},
@@ -783,18 +784,17 @@ func (c *Config) AgentSpecs() map[string]*AgentSpec {
 					"--session-id", "{cli_session_id}"},
 			},
 		},
-		// antigravity：Google Antigravity CLI（agy）经 ACP 接入（spawn `agy acp`，
-		// 2026-11-25 实测为 ACP v1 stdio 服务，agentInfo=Antigravity ACP Server，
-		// loadSession=true 支持按 session id 续接）。默认模型不注入、沿用 agy 自身
-		// settings.json 配置（本机当前 Gemini 4 Neon (Low)）；额度走 Google/Gemini
-		// 账号（oauth-personal），不占 GLM Coding Plan / DeepSeek / MOSS。
+		// antigravity：Google Antigravity CLI（agy）直接 CLI 接入（经 xiaoman agy-cli
+		// 包装：启动前按 cwd 自动匹配本机已有 projectId 并传 --project，使对话归入
+		// Web 端对应项目；输出 session_id=<conversation_id> 对接历史会话复用 --resume）。
+		// 默认模型不注入、沿用 agy 自身 settings.json 配置；额度走 Google/Gemini 账号。
 		"antigravity": {
-			Label:       "Antigravity (ACP)",
-			Argv:        []string{hookRunnerCommand(), "acp", "--agent", "antigravity", "--cwd", "{workdir}"},
+			Label:       "Antigravity (CLI)",
+			Argv:        []string{hookRunnerCommand(), "agy-cli", "--cwd", "{workdir}"},
 			StdinPrompt: true,
-			Description: "Google Antigravity CLI agent（经 ACP 接入，默认模型跟随 agy 本机配置），适合代码生成、工程实现与多步骤任务",
+			Description: "Google Antigravity CLI agent（自动匹配项目目录，支持历史会话复用，默认模型跟随 agy 本机配置），适合代码生成、工程实现与多步骤任务",
 			Session: &AgentSessionSpec{
-				ResumeArgv: []string{hookRunnerCommand(), "acp", "--agent", "antigravity", "--cwd", "{workdir}",
+				ResumeArgv: []string{hookRunnerCommand(), "agy-cli", "--cwd", "{workdir}",
 					"--resume", "{cli_session_id}"},
 			},
 		},

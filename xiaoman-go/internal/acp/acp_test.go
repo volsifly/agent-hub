@@ -64,7 +64,7 @@ func TestACPTestProcess(t *testing.T) {
 	case "client":
 		_ = os.Setenv("XIAOMAN_ACP_TEST_PHASE", "agent")
 		os.Exit(Run(Options{
-			Cwd: os.Getenv("XIAOMAN_ACP_TEST_CWD"), Model: os.Getenv("XIAOMAN_ACP_TEST_MODEL"),
+			RequireModel: os.Getenv("XIAOMAN_ACP_STRICT") == "1", Cwd: os.Getenv("XIAOMAN_ACP_TEST_CWD"), Model: os.Getenv("XIAOMAN_ACP_TEST_MODEL"),
 			Resume: os.Getenv("XIAOMAN_ACP_TEST_RESUME"), Command: os.Args[0],
 			AgentArgs: []string{"-test.run=^TestACPTestProcess$"}, InitTimeout: 2 * time.Second, PromptTimeout: 2 * time.Second,
 		}))
@@ -213,5 +213,15 @@ func TestPermissionRequestIDCompatibility(t *testing.T) {
 				t.Fatalf("响应 id 应原样回传 %s，实得 %s", tc.want, b)
 			}
 		})
+	}
+}
+
+func TestRequireModelStopsBeforePrompt(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestACPTestProcess$")
+	cmd.Stdin = strings.NewReader("test prompt")
+	cmd.Env = append(os.Environ(), "XIAOMAN_ACP_TEST_PHASE=client", "XIAOMAN_ACP_TEST_CASE=model rejected", "XIAOMAN_ACP_STRICT=1", "XIAOMAN_ACP_TEST_MODEL="+testModel, "XIAOMAN_ACP_TEST_CWD="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	if err == nil || strings.Contains(string(out), "prompt 已发送") || !strings.Contains(string(out), "unsupported model") {
+		t.Fatalf("unexpected result: %v %s", err, out)
 	}
 }

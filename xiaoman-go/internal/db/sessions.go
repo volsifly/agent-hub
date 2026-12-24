@@ -163,7 +163,10 @@ func (d *DB) FindRecentActiveSession(agent, projectPath string) (*AgentSession, 
 	row := d.conn.QueryRow(
 		`SELECT `+sessionCols+` FROM agent_sessions WHERE agent = ? AND project_path = ?
 		 AND status = 'active' AND cli_session_id IS NOT NULL
-		 ORDER BY last_used_at DESC LIMIT 1`, agent, projectPath)
+		 AND (agent NOT IN ('codex', 'codebuddy') OR source NOT IN ('profile_scan', 'event_hook') OR topic != ''
+              OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.agent_name=agent_sessions.agent
+                 AND r.cli_session_id=agent_sessions.cli_session_id AND r.status='done' AND r.cwd=agent_sessions.project_path))
+         ORDER BY last_used_at DESC LIMIT 1`, agent, projectPath)
 	s, err := scanSession(row.Scan)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -185,6 +188,14 @@ func (d *DB) UpsertAgentSession(agent, sessionKey string, cliSessionID *string,
 		 VALUES (?, ?, ?, ?, ?, 'active', ?, ?, 0, '{}', ?, ?)
 		 ON CONFLICT(session_key) DO UPDATE SET
 		 cli_session_id = excluded.cli_session_id,
+		 project_path = CASE
+		   WHEN excluded.project_path != '' AND (
+		     COALESCE(agent_sessions.cli_session_id, '') != COALESCE(excluded.cli_session_id, '')
+		     OR agent_sessions.status != 'active'
+		     OR agent_sessions.project_path = ''
+		   ) THEN excluded.project_path
+		   ELSE agent_sessions.project_path
+		 END,
 		 last_task_id = COALESCE(excluded.last_task_id, last_task_id),
 		 last_message_id = COALESCE(excluded.last_message_id, last_message_id),
 		 status = 'active', resume_count = resume_count + 1, last_used_at = ?`,

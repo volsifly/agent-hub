@@ -41,11 +41,11 @@ const sysPrompt = `你是 Agent-Hub 的调度员（dispatcher），**事件驱�
 4. @agent 指令（句首或句尾）优先派发给该 agent。一次派发一个；用户要求对比时才派发多个。
 5. **CLI session 复用**：同一件事的追加调整（"继续/再改/调整一下"）会自动复用上次的` +
 	` CLI session 延续上下文；同一件事的多轮派发建议传相同 session_key 显式归到同一会话` +
-	`（也可在任务文本里写 [session_key:名字]）。新任务不要传 session_key，避免误续旧上下文。` +
+	`（也可在任务文本里写 [session_key:名字]）。Codex / CodeBuddy 从首次派发起就用稳定的 session_key，同一件事始终沿用原名，不同任务分别命名。` +
 	`要**接续某个已存在的会话**（用户给了一个会话 id，或 hook/完成事件里报了 thread id 要继续追问）→ ` +
 	`传 session_id=该会话 id（优先级高于 session_key），系统直接按该会话 resume，即使是外部会话。` +
 	`session_id 必须是**完整 id**（codex 为 36 位 uuid，如 01a1e82b-0c8a-7832-a088-6a702639e099），` +
-	`不要截短成前 8 位——截短后 resume 会被拒绝并新建会话，上下文不延续；只传前缀时系统会尝试唯一解析，解析不到会在结果里显著告警。` +
+	`不要截短成前 8 位——只传前缀时系统会尝试唯一解析。Codex / CodeBuddy 续接失败时报告原因，不要换会话重派。` +
 	`同一 session 已有执行在跑时默认**排队串行**（补充信息 → queue 等前序完成）；` +
 	`用户要**变更/重做**正在做的事 → 传 session_policy="restart"，系统会停止旧执行再重新提交。
 

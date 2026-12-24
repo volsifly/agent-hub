@@ -644,13 +644,13 @@
   }
   #nb-modal.open { display: flex; }
   .modal-card {
-    width: min(860px, 95vw); height: 86vh;
+    width: min(860px, 100%); height: 88%; max-height: 100%;
     background: #fff; border-radius: 16px; border: 1px solid var(--border);
     box-shadow: 0 20px 60px rgba(30, 27, 38, 0.2);
     display: flex; flex-direction: column; overflow: hidden;
     transition: width .2s ease;
   }
-  .modal-card.wide { width: min(1220px, 96vw); }
+  .modal-card.wide { width: min(1220px, 100%); }
   .modal-head {
     padding: 12px 18px; border-bottom: 1px solid var(--border);
     display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
@@ -707,10 +707,76 @@
     font-size: 13.5px; line-height: 1.75; tab-size: 2;
   }
   .modal-body {
-    flex: 1; overflow-y: auto; padding: 20px 24px;
-    font-size: 13.5px; line-height: 1.7;
+    flex: 1; overflow-y: auto; padding: 18px 20px;
+    font-size: 13.5px; line-height: 1.65; background: #f8fafc;
   }
   .modal-body.hidden { display: none; }
+  .nb-detail-wrap { display: flex; flex-direction: column; gap: 12px; }
+  .nb-detail-card { border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; background: #fff; }
+  .nb-detail-card h4 { margin: 0 0 10px; font-size: 13px; font-weight: 700; color: var(--text);
+                       display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .nb-badge-cnt { font-size: 11px; font-weight: 600; color: var(--accent);
+                  background: rgba(124, 58, 237, .1); border-radius: 999px; padding: 1px 8px; }
+  .nb-meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px 14px; }
+  .nb-meta-item { min-width: 0; }
+  .nb-meta-label { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .nb-meta-val { font-size: 12.5px; color: var(--text); word-break: break-all; }
+  .nb-meta-val.mono { font-family: ui-monospace, "JetBrains Mono", Consolas, monospace; font-size: 12px; }
+  .nb-conclusion { margin-top: 12px; padding: 10px 12px; border-left: 3px solid var(--accent);
+                   background: #f8fafc; border-radius: 0 8px 8px 0; font-size: 13px;
+                   color: var(--text); line-height: 1.6; white-space: pre-line; }
+  .nb-pill-list { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+  .nb-pill { display: inline-flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+             width: 100%; text-align: left; white-space: normal; word-break: break-all;
+             background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
+             font-size: 12px; line-height: 1.5; font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
+             color: var(--text); cursor: pointer; transition: border-color .15s, background .15s; }
+  .nb-pill:hover { border-color: var(--accent); background: #f5f3ff; }
+  .nb-pill-copy { flex-shrink: 0; font-size: 11px; color: var(--muted); font-family: inherit; }
+  .nb-meta-detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 16px; }
+  .nb-raw-body { font-size: 13.5px; line-height: 1.7; color: var(--text); overflow-wrap: anywhere; }
+  .nb-raw-toggle { border: 1px solid var(--border); background: #fff; color: var(--muted);
+                   border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer; }
+  .nb-raw-toggle:hover { color: var(--accent); border-color: var(--accent); }
+  .nb-raw-pre { margin: 0; padding: 12px 14px; border-radius: 8px; background: #f8fafc;
+                border: 1px solid var(--border); font-size: 12px; line-height: 1.65;
+                font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
+                white-space: pre-wrap; word-break: break-word; color: var(--text); }
+  .nb-task-list { display: flex; flex-direction: column; gap: 8px; }
+  .nb-task-row { border: 1px solid var(--border); border-radius: 10px; background: #f8fafc; overflow: hidden; }
+  .nb-task-row > summary { list-style: none; cursor: pointer; padding: 10px 12px;
+                           display: flex; align-items: center; gap: 8px; }
+  .nb-task-row > summary::-webkit-details-marker { display: none; }
+  .nb-task-row > summary::before { content: "▸"; font-size: 11px; color: var(--muted); transition: transform .15s; flex-shrink: 0; }
+  .nb-task-row[open] > summary::before { transform: rotate(90deg); }
+  .nb-task-row > summary:hover { background: #f1f5f9; }
+  .nb-task-sum-inline { flex: 1; min-width: 0; font-size: 13px; color: var(--text);
+                        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nb-task-body { padding: 10px 12px 12px; border-top: 1px solid var(--border); background: #fff;
+                  display: flex; flex-direction: column; gap: 8px; }
+  .nb-task-pre { margin: 0; padding: 8px 10px; border-radius: 8px; background: #f8fafc;
+                 border: 1px solid var(--border); font-size: 12.5px; line-height: 1.6;
+                 white-space: pre-wrap; word-break: break-word; color: var(--text); }
+  .nb-task-pre.err { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+  .nb-task-md { padding: 10px 12px; border-radius: 8px; background: #f8fafc;
+                border: 1px solid var(--border); font-size: 13px; line-height: 1.65;
+                color: var(--text); overflow-wrap: anywhere; }
+  .nb-task-sec-label { font-size: 11px; font-weight: 600; color: var(--muted); }
+  .nb-tag { display: inline-flex; align-items: center; font-size: 11px; font-weight: 600;
+            border-radius: 6px; padding: 1px 7px; border: 1px solid var(--border); background: #fff; color: var(--muted); }
+  .nb-tag.agent { color: var(--accent); border-color: rgba(124, 58, 237, .28); background: rgba(124, 58, 237, .08); }
+  .nb-tag.st-done { color: #15803D; border-color: rgba(21, 128, 61, .25); background: rgba(21, 128, 61, .08); }
+  .nb-tag.st-in_progress, .nb-tag.st-running, .nb-tag.st-pending, .nb-tag.st-active { color: #1D4ED8; border-color: rgba(29, 78, 216, .25); background: rgba(29, 78, 216, .08); }
+  .nb-tag.st-error, .nb-tag.st-failed, .nb-tag.st-interrupted { color: #B91C1C; border-color: rgba(185, 28, 28, .25); background: rgba(185, 28, 28, .08); }
+  .nb-task-time { margin-left: auto; font-size: 11px; color: var(--muted); }
+  .nb-task-summary { font-size: 13px; color: var(--text); line-height: 1.5; word-break: break-word; }
+  .nb-task-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+  .nb-ref-btn { border: 1px solid var(--border); background: #fff; color: var(--muted); border-radius: 6px;
+                padding: 1px 7px; font-size: 11px; font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
+                cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nb-ref-btn:hover { color: var(--accent); border-color: var(--accent); }
+  .nb-empty-inline { text-align: center; color: var(--muted); font-size: 13px; padding: 16px 12px;
+                     border: 1px dashed var(--border); border-radius: 10px; background: #f8fafc; }
   .modal-foot {
     padding: 10px 18px; border-top: 1px solid var(--border);
     display: flex; justify-content: space-between; align-items: center; gap: 8px;
@@ -742,8 +808,8 @@
       <button class="menu-item" onclick="closeMenu(); openDrawer()">💬 完整对话抽屉</button>
       <button class="menu-item" onclick="closeMenu(); refreshAll()">🔄 刷新全部数据</button>
       <div class="menu-divider"></div>
-      <button class="menu-item" onclick="closeMenu(); window.open('/notebook', '_blank')">📒 记事本独立页</button>
-      <button class="menu-item" onclick="closeMenu(); window.open('/admin', '_blank')">⚙️ 管理后台 (/admin)</button>
+      <button class="menu-item" onclick="closeMenu(); window.location.href='/notebook'">📒 记事本独立页</button>
+      <button class="menu-item" onclick="closeMenu(); window.location.href='/admin'">⚙️ 管理后台 (/admin)</button>
     </div>
   </div>
   <div class="search-box">
@@ -835,7 +901,7 @@
   <div class="drawer-body" id="drawer-msg-list"></div>
 </aside>
 
-<!-- 记事本详情弹窗（类 Obsidian 编辑器） -->
+<!-- 记事本详情弹窗（主题基础信息 + 相关任务列表 + 关联数据） -->
 <div id="nb-modal" onclick="if(event.target===this) closeNbModal()">
   <div class="modal-card" id="nb-modal-card">
     <div class="modal-head">
@@ -850,33 +916,12 @@
           <option value="done">🟢 已完成</option>
           <option value="error">🔴 异常</option>
         </select>
-        <div class="ob-mode-group">
-          <button class="ob-mode-btn active" id="ob-mode-read" onclick="setObMode('read')">阅读</button>
-          <button class="ob-mode-btn" id="ob-mode-split" onclick="setObMode('split')">分栏</button>
-          <button class="ob-mode-btn" id="ob-mode-edit" onclick="setObMode('edit')">编辑</button>
-        </div>
-        <button class="mini-btn primary" id="ob-save-btn" style="display:none;" onclick="saveNbModal()">保存</button>
+        <button class="mini-btn primary" id="ob-save-btn" style="display:none;" onclick="saveNbModal()">保存状态</button>
         <button class="mini-btn" onclick="closeNbModal()">关闭</button>
       </div>
     </div>
-    <div class="ob-toolbar" id="ob-toolbar">
-      <button class="ob-tool-btn" title="二级标题" onclick="obInsertLinePrefix('## ')">H2</button>
-      <button class="ob-tool-btn" title="三级标题" onclick="obInsertLinePrefix('### ')">H3</button>
-      <span class="ob-tool-sep"></span>
-      <button class="ob-tool-btn" title="加粗 (Ctrl+B)" onclick="obWrapSelection('**', '**')"><b>B</b></button>
-      <button class="ob-tool-btn" title="斜体 (Ctrl+I)" onclick="obWrapSelection('*', '*')"><i>I</i></button>
-      <button class="ob-tool-btn" title="行内代码 (Ctrl+`)" onclick="obWrapSelection('`', '`')">&lt;/&gt;</button>
-      <span class="ob-tool-sep"></span>
-      <button class="ob-tool-btn" title="无序列表" onclick="obInsertLinePrefix('- ')">• 列表</button>
-      <button class="ob-tool-btn" title="任务清单" onclick="obInsertLinePrefix('- [ ] ')">☑ 待办</button>
-      <button class="ob-tool-btn" title="引用" onclick="obInsertLinePrefix('> ')">❝ 引用</button>
-      <span class="ob-shortcut-hint">Ctrl+E 切换视图 · Ctrl+S 保存 · Tab 缩进</span>
-    </div>
     <div class="modal-body-wrap">
-      <div class="ob-editor-pane" id="ob-editor-pane">
-        <textarea id="ob-textarea" spellcheck="false" placeholder="在这里用 Markdown 自由编辑笔记..."></textarea>
-      </div>
-      <div class="modal-body md-body" id="modal-body"></div>
+      <div class="modal-body" id="modal-body"></div>
     </div>
     <div class="modal-foot">
       <button class="mini-btn" id="modal-archive-btn"></button>
@@ -1128,7 +1173,7 @@ async function loadNotebook() {
         <div class="nb-latest md-body">${renderNotebookCardBody(details[idx] || "暂无内容")}</div>
         <div class="nb-meta">
           <span>#${escapeHtml(t.topic_key)}</span>
-          <span>点击阅读 / 编辑 →</span>
+          <span>查看任务与关联数据 →</span>
         </div>
       </div>
     `).join("");
@@ -1154,56 +1199,49 @@ function setArchivedMode(flag) {
   loadNotebook();
 }
 
-let obMode = "read"; // read | split | edit
-let obOriginalText = "";
 let obOriginalStatus = "in_progress";
 let obDirty = false;
 
-function stripFrontmatterForEdit(md) {
-  return String(md || "")
-    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "")
-    .replace(/^\s*<!--\s*status:\s*[^>]+-->\s*\n?/i, "");
+function nbStatusLabel(st) {
+  switch (String(st || "").toLowerCase()) {
+    case "in_progress": return "进行中";
+    case "done": return "已完成";
+    case "error": return "异常";
+    case "running": return "运行中";
+    case "pending": return "等待中";
+    case "active": return "活跃";
+    case "failed": return "失败";
+    case "interrupted": return "已中断";
+    default: return st || "—";
+  }
+}
+
+function nbCopyText(text, btn) {
+  if (!text) return;
+  const done = () => {
+    if (!btn) return;
+    const old = btn.textContent;
+    btn.textContent = "已复制";
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => {});
+  }
+}
+
+function nbRenderPills(items) {
+  if (!items || !items.length) return '<span class="nb-meta-val">—</span>';
+  return '<div class="nb-pill-list">' + items.map(v =>
+    `<button type="button" class="nb-pill" data-copy="${escapeHtml(v)}" title="点击复制完整内容"><span>${escapeHtml(v)}</span><span class="nb-pill-copy">复制</span></button>`
+  ).join("") + '</div>';
 }
 
 function updateObDirtyUI() {
-  const ta = document.getElementById("ob-textarea");
   const st = document.getElementById("ob-status-select").value;
-  obDirty = (ta.value !== obOriginalText) || (st !== obOriginalStatus);
+  obDirty = (st !== obOriginalStatus);
   document.getElementById("modal-dirty").classList.toggle("show", obDirty);
   const saveBtn = document.getElementById("ob-save-btn");
-  saveBtn.style.display = (obMode !== "read" || obDirty) ? "" : "none";
-}
-
-function renderObPreview() {
-  const ta = document.getElementById("ob-textarea");
-  const mb = document.getElementById("modal-body");
-  const rawMd = ta.value || "";
-  mb.innerHTML = renderMarkdown(rawMd || "(暂无内容)");
-}
-
-function setObMode(mode) {
-  obMode = mode;
-  document.getElementById("ob-mode-read").classList.toggle("active", mode === "read");
-  document.getElementById("ob-mode-split").classList.toggle("active", mode === "split");
-  document.getElementById("ob-mode-edit").classList.toggle("active", mode === "edit");
-
-  const card = document.getElementById("nb-modal-card");
-  const toolbar = document.getElementById("ob-toolbar");
-  const editorPane = document.getElementById("ob-editor-pane");
-  const previewPane = document.getElementById("modal-body");
-
-  card.classList.toggle("wide", mode === "split" || mode === "edit");
-  toolbar.classList.toggle("show", mode !== "read");
-  editorPane.classList.toggle("show", mode !== "read");
-  editorPane.classList.toggle("solo", mode === "edit");
-  previewPane.classList.toggle("hidden", mode === "edit");
-
-  if (mode !== "edit") renderObPreview();
-  if (mode !== "read") {
-    const ta = document.getElementById("ob-textarea");
-    setTimeout(() => ta.focus(), 20);
-  }
-  updateObDirtyUI();
+  saveBtn.style.display = obDirty ? "" : "none";
 }
 
 function onObStatusChange() {
@@ -1213,38 +1251,8 @@ function onObStatusChange() {
   updateObDirtyUI();
 }
 
-function obWrapSelection(prefix, suffix) {
-  const ta = document.getElementById("ob-textarea");
-  const start = ta.selectionStart;
-  const end = ta.selectionEnd;
-  const val = ta.value;
-  const selected = val.slice(start, end) || "文字";
-  ta.value = val.slice(0, start) + prefix + selected + suffix + val.slice(end);
-  ta.focus();
-  ta.setSelectionRange(start + prefix.length, start + prefix.length + selected.length);
-  onObInput();
-}
-
-function obInsertLinePrefix(prefix) {
-  const ta = document.getElementById("ob-textarea");
-  const start = ta.selectionStart;
-  const val = ta.value;
-  const lineStart = val.lastIndexOf("\n", start - 1) + 1;
-  ta.value = val.slice(0, lineStart) + prefix + val.slice(lineStart);
-  ta.focus();
-  const pos = start + prefix.length;
-  ta.setSelectionRange(pos, pos);
-  onObInput();
-}
-
-function onObInput() {
-  updateObDirtyUI();
-  if (obMode === "split") renderObPreview();
-}
-
 async function saveNbModal() {
   if (!currentModalTopic) return;
-  const ta = document.getElementById("ob-textarea");
   const st = document.getElementById("ob-status-select").value;
   const saveBtn = document.getElementById("ob-save-btn");
   saveBtn.disabled = true;
@@ -1255,18 +1263,15 @@ async function saveNbModal() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         topic_key: currentModalTopic.topic_key,
-        content: ta.value,
         status: st
       })
     });
     const data = await resp.json();
     if (!data.ok) throw new Error(data.error || "保存失败");
     currentModalTopic = data.topic;
-    obOriginalText = ta.value;
     obOriginalStatus = st;
     document.getElementById("modal-title").innerHTML = notebookStatusDot(st) + escapeHtml(data.topic.title);
     updateObDirtyUI();
-    renderObPreview();
     const tip = document.getElementById("modal-saved-tip");
     tip.classList.add("show");
     setTimeout(() => tip.classList.remove("show"), 1800);
@@ -1275,7 +1280,110 @@ async function saveNbModal() {
     alert("保存失败：" + e.message);
   } finally {
     saveBtn.disabled = false;
-    saveBtn.textContent = "保存";
+    saveBtn.textContent = "保存状态";
+  }
+}
+
+let nbModalRawMode = false;
+
+function renderNbModalDetail(topic, conclusion, relatedTasks, meta, markdown) {
+  const mb = document.getElementById("modal-body");
+  const st = String(topic.status || "");
+  const workspaces = meta.workspaces || [];
+  const sessionKeys = meta.session_keys || [];
+  const channels = meta.channels || [];
+  const outputPaths = meta.output_paths || [];
+  const hasMeta = workspaces.length || sessionKeys.length || channels.length || outputPaths.length;
+
+  const baseCard = `
+    <div class="nb-detail-card">
+      <h4>主题信息</h4>
+      <div class="nb-meta-grid">
+        <div class="nb-meta-item"><div class="nb-meta-label">标题</div><div class="nb-meta-val">${escapeHtml(topic.title || "—")}</div></div>
+        <div class="nb-meta-item"><div class="nb-meta-label">状态</div><div class="nb-meta-val"><span class="nb-tag st-${escapeHtml(st)}">${escapeHtml(nbStatusLabel(st))}</span></div></div>
+        <div class="nb-meta-item"><div class="nb-meta-label">更新时间</div><div class="nb-meta-val">${escapeHtml(topic.updated_at || "—")}</div></div>
+        <div class="nb-meta-item"><div class="nb-meta-label">主题标识</div><div class="nb-meta-val mono">${escapeHtml(topic.topic_key || "—")}</div></div>
+      </div>
+      ${conclusion ? `<div class="nb-conclusion">${escapeHtml(conclusion)}</div>` : ""}
+    </div>`;
+
+  const tasksHtml = !relatedTasks.length
+    ? `<div class="nb-empty-inline">暂无相关任务</div>`
+    : `<div class="nb-task-list">` + relatedTasks.map(item => {
+        const idText = item.task_id || item.ref || "";
+        const stClass = String(item.status || "").toLowerCase();
+        const summary = item.summary || (item.matched ? "（无摘要）" : "仅索引引用，未命中当前台账");
+        const fullContent = item.content || summary;
+        const extras = [
+          item.channel ? `渠道：${item.channel}` : "",
+          item.workspace ? `工作区：${item.workspace}` : "",
+          item.session_key && item.session_key !== idText ? `会话：${item.session_key}` : "",
+          item.output_path ? `日志：${item.output_path}` : ""
+        ].filter(Boolean);
+        return `
+          <details class="nb-task-row">
+            <summary>
+              <span class="nb-tag agent">${escapeHtml(item.agent || "—")}</span>
+              <span class="nb-tag st-${escapeHtml(stClass)}">${escapeHtml(nbStatusLabel(item.status))}</span>
+              <span class="nb-task-sum-inline" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>
+              <span class="nb-task-time">${escapeHtml(item.time || "—")}</span>
+            </summary>
+            <div class="nb-task-body">
+              <div class="nb-task-sec-label">任务内容</div>
+              <pre class="nb-task-pre">${escapeHtml(fullContent)}</pre>
+              ${item.result ? `<div class="nb-task-sec-label">执行结果</div><div class="nb-task-md md-body">${renderMarkdown(item.result)}</div>` : ""}
+              ${item.error ? `<div class="nb-task-sec-label">错误信息</div><pre class="nb-task-pre err">${escapeHtml(item.error)}</pre>` : ""}
+              <div class="nb-task-foot">
+                <button type="button" class="nb-ref-btn" data-copy="${escapeHtml(idText)}" title="点击复制标识：${escapeHtml(idText)}">${escapeHtml(idText)}</button>
+                ${extras.map(x => `<span>${escapeHtml(x)}</span>`).join("")}
+              </div>
+            </div>
+          </details>`;
+      }).join("") + `</div>`;
+
+  const tasksCard = `
+    <div class="nb-detail-card">
+      <h4>相关任务 <span class="nb-badge-cnt">${relatedTasks.length}</span></h4>
+      ${tasksHtml}
+    </div>`;
+
+  const metaCard = `
+    <div class="nb-detail-card">
+      <h4>关联数据</h4>
+      ${hasMeta ? `
+        <div class="nb-meta-detail-grid">
+          <div class="nb-meta-item"><div class="nb-meta-label">工作区（完整路径）</div>${nbRenderPills(workspaces)}</div>
+          <div class="nb-meta-item"><div class="nb-meta-label">会话标识（完整 ID）</div>${nbRenderPills(sessionKeys)}</div>
+          <div class="nb-meta-item"><div class="nb-meta-label">来源渠道</div>${nbRenderPills(channels)}</div>
+          <div class="nb-meta-item"><div class="nb-meta-label">产出 / 日志路径</div>${nbRenderPills(outputPaths)}</div>
+        </div>` : `<div class="nb-empty-inline">暂无关联数据</div>`}
+    </div>`;
+
+  const rawContent = markdown
+    ? (nbModalRawMode
+        ? `<pre class="nb-raw-pre">${escapeHtml(markdown)}</pre>`
+        : `<div class="nb-raw-body md-body">${renderMarkdown(markdown)}</div>`)
+    : `<div class="nb-empty-inline">暂无原文内容</div>`;
+
+  const rawCard = `
+    <div class="nb-detail-card">
+      <h4>原文内容 ${markdown ? `<button type="button" class="nb-raw-toggle" id="nb-raw-toggle">${nbModalRawMode ? "切换渲染视图" : "查看 Markdown 源码"}</button>` : ""}</h4>
+      ${rawContent}
+    </div>`;
+
+  mb.innerHTML = `<div class="nb-detail-wrap">${baseCard}${rawCard}${tasksCard}${metaCard}</div>`;
+  mb.querySelectorAll(".nb-ref-btn, .nb-pill").forEach(btn => {
+    btn.onclick = () => {
+      const target = btn.querySelector(".nb-pill-copy") || btn;
+      nbCopyText(btn.dataset.copy, target);
+    };
+  });
+  const toggleBtn = mb.querySelector("#nb-raw-toggle");
+  if (toggleBtn) {
+    toggleBtn.onclick = () => {
+      nbModalRawMode = !nbModalRawMode;
+      renderNbModalDetail(topic, conclusion, relatedTasks, meta, markdown);
+    };
   }
 }
 
@@ -1284,12 +1392,10 @@ async function openNbModal(key) {
   const data = await resp.json();
   if (!data.ok) return;
   currentModalTopic = data.topic;
+  nbModalRawMode = false;
   obOriginalStatus = data.topic.status || "in_progress";
-  obOriginalText = stripFrontmatterForEdit(data.markdown || "");
   document.getElementById("ob-status-select").value = obOriginalStatus;
   document.getElementById("modal-title").innerHTML = notebookStatusDot(obOriginalStatus) + escapeHtml(data.topic.title);
-  const ta = document.getElementById("ob-textarea");
-  ta.value = obOriginalText;
   const btn = document.getElementById("modal-archive-btn");
   btn.textContent = data.topic.archived ? "恢复事项" : "归档事项";
   btn.onclick = async () => {
@@ -1303,102 +1409,25 @@ async function openNbModal(key) {
     closeNbModal();
     loadNotebook();
   };
-  setObMode("read");
+  updateObDirtyUI();
+  renderNbModalDetail(data.topic, data.conclusion || "", data.related_tasks || [], data.meta || {}, data.markdown || "");
   document.getElementById("nb-modal").classList.add("open");
 }
 
 function closeNbModal() {
-  if (obDirty && !confirm("当前笔记有未保存的修改，确定放弃并关闭吗？")) return;
+  if (obDirty && !confirm("当前状态有未保存的修改，确定放弃并关闭吗？")) return;
   obDirty = false;
   document.getElementById("nb-modal").classList.remove("open");
 }
 
-// Obsidian 风格编辑快捷键与智能列表续行
-(function initObEditorEvents() {
-  const ta = document.getElementById("ob-textarea");
-  if (!ta) return;
-  ta.addEventListener("input", onObInput);
-  ta.addEventListener("keydown", (e) => {
-    const mod = e.ctrlKey || e.metaKey;
-    if (mod && e.key.toLowerCase() === "s") {
-      e.preventDefault();
-      saveNbModal();
-      return;
-    }
-    if (mod && e.key.toLowerCase() === "b") {
-      e.preventDefault();
-      obWrapSelection("**", "**");
-      return;
-    }
-    if (mod && e.key.toLowerCase() === "i") {
-      e.preventDefault();
-      obWrapSelection("*", "*");
-      return;
-    }
-    if (mod && e.key === "`") {
-      e.preventDefault();
-      obWrapSelection("`", "`");
-      return;
-    }
-    if (e.key === "Tab") {
-      e.preventDefault();
-      const start = ta.selectionStart;
-      const end = ta.selectionEnd;
-      const val = ta.value;
-      if (e.shiftKey) {
-        const lineStart = val.lastIndexOf("\n", start - 1) + 1;
-        if (val.slice(lineStart, lineStart + 2) === "  ") {
-          ta.value = val.slice(0, lineStart) + val.slice(lineStart + 2);
-          ta.setSelectionRange(Math.max(lineStart, start - 2), Math.max(lineStart, end - 2));
-          onObInput();
-        }
-      } else {
-        ta.value = val.slice(0, start) + "  " + val.slice(end);
-        ta.setSelectionRange(start + 2, start + 2);
-        onObInput();
-      }
-      return;
-    }
-    if (e.key === "Enter" && !e.isComposing) {
-      const start = ta.selectionStart;
-      const val = ta.value;
-      const lineStart = val.lastIndexOf("\n", start - 1) + 1;
-      const line = val.slice(lineStart, start);
-      const m = line.match(/^(\s*)(- \[[ xX]\] |- |\* |(\d+)\. )(.*)$/);
-      if (m) {
-        e.preventDefault();
-        const [, indent, marker, num, rest] = m;
-        if (!rest.trim()) {
-          // 空列表项回车自动退出列表
-          ta.value = val.slice(0, lineStart) + val.slice(start);
-          ta.setSelectionRange(lineStart, lineStart);
-        } else {
-          const nextMarker = num ? `${Number(num) + 1}. ` : (marker.startsWith("- [") ? "- [ ] " : marker);
-          const insert = `\n${indent}${nextMarker}`;
-          ta.value = val.slice(0, start) + insert + val.slice(ta.selectionEnd);
-          ta.setSelectionRange(start + insert.length, start + insert.length);
-        }
-        onObInput();
-      }
-    }
-  });
-
-  document.addEventListener("keydown", (e) => {
-    const modal = document.getElementById("nb-modal");
-    if (!modal || !modal.classList.contains("open")) return;
-    const mod = e.ctrlKey || e.metaKey;
-    if (mod && e.key.toLowerCase() === "e") {
-      e.preventDefault();
-      setObMode(obMode === "read" ? "split" : "read");
-    } else if (mod && e.key.toLowerCase() === "s") {
-      e.preventDefault();
-      saveNbModal();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      closeNbModal();
-    }
-  });
-})();
+document.addEventListener("keydown", (e) => {
+  const modal = document.getElementById("nb-modal");
+  if (!modal || !modal.classList.contains("open")) return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    closeNbModal();
+  }
+});
 function askAboutCurrentTopic() {
   if (!currentModalTopic) return;
   const input = document.getElementById("input");

@@ -89,8 +89,8 @@ func isNoiseLine(line string) bool {
 	if strings.HasPrefix(t, "[item:") || strings.HasPrefix(t, "[notify:") {
 		return true // codex / app-server 协议事件行
 	}
-	if strings.HasPrefix(t, "[acp") {
-		// ACP 适配器标记行（含 [acp][tool] / [acp][update] / [acp-server] 等）；
+	if strings.HasPrefix(t, "[acp") || strings.HasPrefix(t, "[agy-cli]") {
+		// ACP / agy-cli 适配器标记行（含 [acp][tool] / [acp][update] / [acp-server] / [agy-cli] 等）；
 		// 但失败原因/警告类诊断行要保留，便于排查
 		return !acpDiagnostic(t)
 	}

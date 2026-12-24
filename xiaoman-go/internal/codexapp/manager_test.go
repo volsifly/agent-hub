@@ -247,7 +247,7 @@ func TestManagerResumeExternalThread(t *testing.T) {
 	mgr.Submit(Job{
 		RunID: 2, SessionID: "default", Label: "Codex CLI",
 		Prompt: "任务", Cwd: dir,
-		CLISessionID: "0123abcd-external-rollout-uuid",
+		CLISessionID: "thread-resumed-1",
 		LogPath:      logPath, ExitPath: filepath.Join(dir, "2.exit.json"),
 		MetaPath: filepath.Join(dir, "2.meta.json"),
 		Timeout:  30 * time.Second, HookURL: hookSrv.URL,
@@ -470,6 +470,10 @@ func TestSubmitStopRace_NoTurnIssued(t *testing.T) {
 	}
 	mgr.Submit(job)
 
+	if _, err := os.Stat(filepath.Join(dir, "r.heartbeat")); err != nil {
+		gate.exit()
+		t.Fatalf("missing initial heartbeat: %v", err)
+	}
 	// 同步注册必须已完成：停止链路此刻就能查到句柄。
 	mgr.runMu.Lock()
 	h := mgr.runs[job.RunID]

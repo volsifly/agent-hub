@@ -44,9 +44,9 @@ var surveyCommands = map[string][][2]string{
 // 会话存储目录（用于估算历史 session 数量）与 Skills 目录
 var sessionDirs = map[string]string{
 	"codex": "~/.codex/sessions", "claude": "~/.claude/projects",
-	"codebuddy": "~/.codebuddy/projects",
-	"opcnode":   "~/.local/share/opencode/storage/session",
-	"pi":        "~/.pi/agent/sessions",
+	"codebuddy":   "~/.codebuddy/projects",
+	"opcnode":     "~/.local/share/opencode/storage/session",
+	"pi":          "~/.pi/agent/sessions",
 	"antigravity": "~/.gemini/antigravity-cli/conversations",
 }
 var skillsDirs = map[string]string{
@@ -556,10 +556,54 @@ func scanCodebuddy() []map[string]string {
 	return items
 }
 
+// scanCodebuddyProjects 扫描 CodeBuddy 的会话记录目录 ~/.codebuddy/projects/<slug>/*.jsonl。
+// `~/.codebuddy/sessions/*.json` 只登记存活的交互式 CLI 会话；`codebuddy -p` 无头派发
+// 产生的会话仅落在 projects/<slug>/<cli_session_id>.jsonl，之前的 profile_scan 看不到
+// 无头会话，兜底时误抓了用户在其它工作目录的交互式会话并绑到命名 session_key 上，
+// 导致后续 --resume 报 "No conversation found with session ID"。
+func scanCodebuddyProjects() []map[string]string {
+	root := expandHome("~/.codebuddy/projects")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var items []map[string]string
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		files, gerr := filepath.Glob(filepath.Join(root, entry.Name(), "*.jsonl"))
+		if gerr != nil {
+			continue
+		}
+		for _, f := range files {
+			st, serr := os.Stat(f)
+			if serr != nil || st.Size() == 0 {
+				continue // 空文件是尚未写入对话的无效会话
+			}
+			sid, cwd := agentsessions.ReadCodebuddyJSONLHead(f)
+			if sid == "" {
+				continue
+			}
+			// JSONL 头部 cwd 缺失时按目录名反解（去掉路径开头的 /）
+			if cwd == "" {
+				cwd = "/" + strings.ReplaceAll(entry.Name(), "-", "/")
+			}
+			items = append(items, map[string]string{
+				"agent": "codebuddy", "cli_session_id": sid,
+				"project_path": agentsessions.NormalizePath(cwd),
+				"topic":        "",
+				"last_used_at": ts(st.ModTime()),
+			})
+		}
+	}
+	return items
+}
+
 // ScanProfileSessions 扫描三个 CLI 的本机既有 session，返回登记条目列表。
 func ScanProfileSessions() []map[string]string {
 	var items []map[string]string
-	for _, scan := range []func() []map[string]string{scanClaude, scanCodex, scanCodebuddy} {
+	for _, scan := range []func() []map[string]string{scanClaude, scanCodex, scanCodebuddy, scanCodebuddyProjects} {
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -568,6 +612,27 @@ func ScanProfileSessions() []map[string]string {
 			}()
 			items = append(items, scan()...)
 		}()
+	}
+	// 同一 (agent, cli_session_id) 可能同时出现在 sessions/*.json 与 projects/*.jsonl：
+	// 保留最近使用时间更晚、且 project_path 更完整的那条。
+	dedup := map[string]map[string]string{}
+	var order []string
+	for _, it := range items {
+		key := it["agent"] + "|" + it["cli_session_id"]
+		prev, ok := dedup[key]
+		if !ok {
+			dedup[key] = it
+			order = append(order, key)
+			continue
+		}
+		if it["last_used_at"] > prev["last_used_at"] ||
+			(it["last_used_at"] == prev["last_used_at"] && prev["project_path"] == "" && it["project_path"] != "") {
+			dedup[key] = it
+		}
+	}
+	items = items[:0]
+	for _, key := range order {
+		items = append(items, dedup[key])
 	}
 	// 每 agent 保留最近 N 条
 	byAgent := map[string][]map[string]string{}
@@ -622,30 +687,23 @@ func SyncProfileSessions(cfg *config.Config, database *db.DB) map[string]int {
 }
 
 // FallbackScanSessionID 兼容兜底：完成事件 payload 与 CLI 输出都没有 session id 时，
-// 才扫描本机既有 session 反查（与 profile_scan 同源，rollout JSONL 已逐行解析）。
-// 匹配规则：agent 一致必选；项目路径命中 cwd 优先；其余按最近使用在前。
-// 主路径始终是事件源头携带 session id，本函数只服务降级链路。
+// 才扫描本机既有 session 反查（与 profile_scan 同源）。
+// 匹配规则：agent 一致且项目路径必须与本次 cwd 完全一致，再取最近使用的一条；
+// 绝不跨工作目录借用别的会话——CodeBuddy/Codex 的 --resume 都按工作目录隔离，
+// 跨目录猜中的 id 会在下一轮 --resume 时报 "No conversation found with session ID"
+// 且 CLI 以退出码 0 结束（空跑假完成）。主路径始终是事件源头携带 session id。
 func FallbackScanSessionID(agent, cwd string) string {
 	items := ScanProfileSessions()
 	norm := agentsessions.NormalizePath(cwd)
+	if norm == "" {
+		return ""
+	}
 	var best map[string]string
 	for _, it := range items {
-		if it["agent"] != agent || it["cli_session_id"] == "" {
+		if it["agent"] != agent || it["cli_session_id"] == "" || it["project_path"] != norm {
 			continue
 		}
-		if best == nil {
-			best = it
-			continue
-		}
-		bestHit := norm != "" && best["project_path"] == norm
-		itHit := norm != "" && it["project_path"] == norm
-		if itHit != bestHit {
-			if itHit {
-				best = it
-			}
-			continue
-		}
-		if it["last_used_at"] > best["last_used_at"] {
+		if best == nil || it["last_used_at"] > best["last_used_at"] {
 			best = it
 		}
 	}

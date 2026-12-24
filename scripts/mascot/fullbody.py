@@ -149,8 +149,13 @@ def paint(kind, x, y, d, angle, side, closed=False):
         face = blend(face,[42,25,29],liner*band(.9,1.24))
         lip = smooth((1.18-abs(y-411.6-.012*x*x))/.9)*smooth((15-abs(x))/6)
         return blend(face,[140,74,66],.72*lip*band(.42,.65))
-    if kind=='neck':
-        return shade([238,183,157],(.62+.33*smooth((y-431)/53))*(.91+.09*cs))
+    if kind in ('neck','jacket'):
+        # The neck meets the chest at different angles. Fade angular shading
+        # out before the intersection so both surfaces agree along the seam.
+        side_light = 1-.09*(1-cs)*smooth((467-y)/18)
+        collar_skin = shade([238,183,157],(.62+.33*smooth((y-431)/53))*side_light)
+        if kind=='neck':
+            return collar_skin
     if kind=='ear':
         return blend(shade([212,141,119],.92+.08*cs),
                      sample(1079-(d-35)*.64,np.clip(y,351,392)),smooth((side*sn+.3)/.91))
@@ -163,14 +168,17 @@ def paint(kind, x, y, d, angle, side, closed=False):
         front = sample(410+x,np.clip(y,480,867))
         cord = smooth((10-abs(abs(x)-67))/4)*smooth((657-y)/10)*smooth((y-525)/10)
         front = blend(front,sample(410+np.sign(x)*81,np.clip(y,540,660)),cord)
-        # Neckline and shirt under the separate headphones.
-        # A curved ribbed collar remains visible when the headphones lift.
-        collar = 511-.011*x*x-y
-        shirt = shade([235,230,234],.94+.06*cs-.14*np.exp(-((collar+6)/2)**2))
-        bib = blend(fabric,shirt,smooth((53-abs(x))/12))
-        bib = blend(bib,shade([226,172,150],.91+.09*cs),
-                    smooth(collar/3)*smooth((41-abs(x))/10))
-        front = blend(bib,front,smooth((y-536)/20))
+        # A single U-shaped opening and a constant-width binding. Keep the
+        # headphones and their baked shadows out of the entire upper chest.
+        edge = np.hypot(x,(y-470)*.92)-39
+        rib = .07*np.exp(-((edge-1.6)/1.2)**2)-.13*np.exp(-((edge-6)/1.45)**2)
+        opening = 35+21*np.exp(-((y-507)/47)**2)-7*smooth((481-y)/22)
+        inside = opening-abs(x)
+        shirt = shade([236,232,235],.99+.025*np.cos(x/15)+rib
+                      -.13*np.exp(-(inside/8)**2)+.012*np.sin(y/6+x/14))
+        bib = blend(shirt,collar_skin,1-smooth((edge+.8)/1.7))
+        bib = blend(fabric,bib,smooth((inside+1.6)/3.2))
+        front = blend(bib,front,smooth((y-549)/37))
         body = blend(fabric,front,band(.72,1.13))
         back = sample(2310-x*.91,np.clip(y,472,860))
         body = blend(body,back,(1-band(1.93,2.43))*smooth((y-604)/28))
@@ -250,14 +258,19 @@ def loft(name, kind, rows, parent, side=1, n=48, spacing=9, width=384, color=Non
         spacing = 2.5
 
     def section(u,t):
+        # Use the same neckline sampling for the mesh and its UV texture.
+        if kind=='jacket':
+            t = .47*t+.53*t*t
         y = lo+(hi-lo)*t
         cx,r,f,b = [np.interp(y,rows[:,0],col) for col in rows.T[1:]]
         a = (u-.5)*2*pi
         x = side*cx+r*np.sin(a)
         d = (f+b)/2+(f-b)/2*np.cos(a)
         if kind=='jacket':
-            # Recess the neckline behind the actual neck.
-            d -= 27*smooth((520-y)/36)*smooth((52-abs(x))/22)*np.maximum(np.cos(a),0)
+            # Round the binding and soften the transition at the clavicle.
+            edge = np.hypot(x,(y-470)*.92)-39
+            d += 1.5*np.exp(-((edge-3)/3.4)**2)*np.maximum(np.cos(a),0)
+            d -= 22*smooth((521-y)/42)*smooth((78-abs(x))/55)*np.maximum(np.cos(a),0)
         if kind in ('sleeve','leg','jacket'):
             # Compressed cloth gathers above the cuff, waistband and ankles.
             crease = {'sleeve':755,'jacket':806,'leg':1232}[kind]
@@ -318,7 +331,7 @@ def loft(name, kind, rows, parent, side=1, n=48, spacing=9, width=384, color=Non
     else:
         layer = mesh.uv_layers.new()
         layer.data.foreach_set('uv',np.asarray(uvs,np.float32).ravel())
-        density = {'face':3.6,'hair':2.85,'sleeve':1.9,'shoe':2.7}.get(kind,1.7)
+        density = {'face':3.6,'hair':2.85,'jacket':3.2,'sleeve':1.9,'shoe':2.7}.get(kind,1.7)
         height = int((hi-lo)*density)+8
         u,t = np.meshgrid(np.linspace(0,1,width),np.linspace(0,1,height))
         tx,ty,td,ang = section(u,t)
@@ -510,7 +523,7 @@ loft('Hoodie','jacket',[
     (529,0,122,99,-88),(581,0,124,106,-89),(660,0,121,110,-85),
     (715,0,128,116,-89),(793,0,147,128,-94),(819,0,144,124,-90),
     (838,0,135,114,-81),(863,0,136,111,-78),(872,0,124,97,-70)],
-    chest,n=88,width=1024)
+    chest,n=112,width=1536)
 loft('Waist','pants',[(789,0,123,96,-68),(855,0,128,91,-77),
     (894,0,128,73,-68),(911,0,105,52,-45),(922,0,66,24,-19),(926,0,16,9,-8)],chest)
 

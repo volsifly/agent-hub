@@ -348,3 +348,11 @@ agent-hub/
 - CLI 默认在 `agent_workspace/<session>/` 中工作；任务说明指定可写的绝对路径（或命中白名单项目根）时会切换到该目录。Codex 默认 `workspace-write` 沙箱与白名单审批。
 - `AGENT_HUB_ADMIN_TOKEN` 用于受保护的管理接口，未覆盖记事本读写和删除。多人网络环境下应在接入层限制整个服务的访问。
 - 附件发送单文件上限 20MB；记事本与记忆是可读明文文件，注意数据目录权限。
+
+## 许可证与商业授权
+
+小满的自有程序代码按 [GNU Affero General Public License 第 3 版](LICENSE)（`AGPL-3.0-only`）发布。允许遵守许可条款的商业使用。修改后通过网络向用户提供交互服务时，须向这些用户显著提供免费获取该修改版对应源代码的途径。分发程序时请遵守许可证中的声明和源码提供要求。
+
+如需在其他条款下使用小满的自有代码，例如闭源集成，可通过 [GitHub Issues](https://github.com/volsifly/agent-hub/issues) 联系维护者洽谈单独的书面商业授权。请勿在公开议题中披露商业机密。
+
+第三方组件保留各自的许可条款，见 [Three.js 许可声明](static/mascot-three.LICENSE.txt) 等。上述代码授权不包含小满的品牌标识、角色形象、模型及影音素材。

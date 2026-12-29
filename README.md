@@ -6,6 +6,8 @@
 
 调度员自己不执行编码任务，而是把用户需求**后台提交**给本机 CLI agent（`codex` / `claude` / `codebuddy` / `opcnode` / `omp` / `pi` / `antigravity`）执行，通过 agent 主动上报 / hook 事件接收完成回调、落库并向用户汇报。
 
+[快速开始](#快速开始) · [小满记事本](#小满记事本) · [测试](#测试)
+
 ## 核心能力
 
 - **事件驱动，全渠道共享会话**：网页、钉钉、微信、邮件、定时任务和外部 HTTP 事件都进入同一事件链路，共用同一个会话上下文；回复落库后经网页 SSE 与已绑定的钉钉 / 微信会话推送。
@@ -13,7 +15,7 @@
 - **多 agent 接入**：Codex 支持常驻 App Server 或一次性 `exec`；`opcnode` / `omp` / `antigravity` 经 ACP（stdio JSON-RPC）接入；`pi` 为直接 CLI 接入；`claude` / `codebuddy` 为 CLI 子进程。
 - **CLI session 复用**：同一事项的多轮调整自动续接上次 session；支持 `session_key` 显式归组、`session_id` 续接已知（含外部）会话；同一 session 默认排队串行，`session_policy=restart` 可停止旧执行后重做。
 - **工作区台账**：`workspaces` 表登记候选运行目录（名称、绝对路径、用途、常用 agent、最近任务、任务说明）；调度员据此选目录并在派发前读取约束，管理页提供增删改查与异步摘要刷新。
-- **小满记事本**：以 `topic_key` 为单位，把每个事项的结果总结持续追加到 `data/notebook/<topic_key>.md`；支持归档 / 恢复、网页「记事本」页签回溯。
+- **小满记事本**：以 `topic_key` 为单位，维护一份持续更新的 Markdown 正文，支持重写前自动备份、关联任务与事件、归档和恢复。
 - **L1+L2 混合记忆检索与安全写入**：
   - `read_memory` / `patch_memory`（增量替换与追加）/ `write_memory`（内置防误冲护栏与 `data/backup/` 滚动快照）；
   - `internal/memsearch` + `search_memory` 工具：复用 `agent_hub.sqlite3` 实现 **L1（SQLite FTS5 中文 Bigram + BM25）** 与 **L2（纯 Go 内存余弦向量检索 + RRF 融合排序）**，毫秒级渐进式召回 `memory.md`、`notebook/`（含 `archive/` 归档）与 `skills/`；配置 `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` 自动启用 L2，未配置时优雅降级为纯 L1；
@@ -27,7 +29,7 @@
 - **Web 交互与 3D 形象**：网页端支持毛玻璃工作区样式与 Three.js 3D 小满形象展示（`static/mascot.js`、`static/xiaoman.glb`）。
 - **附件与看图**：消息附件落盘后把本地路径写入任务说明；`attach_file` 把本机文件挂到本次回复（全渠道），`send_file` 只直发钉钉；微信 / 钉钉图片默认以 data URL 内联给主模型识别，也可配置独立视觉模型。
 - **Agent 能力摸底**：启动即采集，之后按 `AGENT_PROFILE_SURVEY_HOURS`（默认 24 小时）探测各 CLI 的版本 / 模型 / MCP / Skills / 会话能力，写入 `data/agent_profiles.md`，供 `read_agent_profiles` 查询。
-- **可靠性与审计**：每次 CLI 执行都有命令、工作目录、输出、退出码和耗时台账；任务队列支持重试与重启恢复；CLI 快速失败熔断、Codex 额度预检、启动对账用于兜底残留执行。
+- **可靠性与审计**：每次 CLI 执行都有命令、工作目录、输出、退出码和耗时台账；任务队列支持失败退避，重启时重新排队 pending 和 running 任务（retrying 任务需人工核对）；CLI 快速失败熔断、Codex 额度预检、启动对账用于兜底残留执行。
 
 ## 架构与数据流
 
@@ -70,22 +72,23 @@ cd ..
 # 如已有 .env 请直接修改；仅在首次配置时复制模板
 cp -n .env.example .env
 
-# 启动（默认读取仓库根目录 .env 与 data/）
-./xiaoman-go/bin/xiaoman
+# 从仓库根目录启动，首次使用仅监听本机。已有实例时请先看下方说明
+AGENT_HUB_HOST=127.0.0.1 AGENT_HUB_PORT=8058 ./xiaoman-go/bin/xiaoman
 ```
 
-默认监听地址为 `AGENT_HUB_HOST:AGENT_HUB_PORT`（默认 `192.168.27.4:8058`）。显式绑定内网地址时，服务会额外监听 `127.0.0.1:<PORT>`，便于本机访问管理页。开发验证可用：
+默认监听地址为 `AGENT_HUB_HOST:AGENT_HUB_PORT`（默认 `192.168.27.4:8058`）。显式绑定内网地址时，服务会额外监听 `127.0.0.1:<PORT>`，便于本机访问管理页。已有实例时，避免第二个进程恢复同一批任务。以下示例使用独立数据目录和端口，跳过仓库 .env。进程仍继承当前环境、CLI 登录状态和工作区配置。
 
 ```bash
+demo_dir=$(mktemp -d)
 AGENT_HUB_ENV_FILE=/dev/null \
-AGENT_HUB_DATA_DIR=/tmp/xiaoman-data \
-AGENT_HUB_DB=/tmp/xiaoman-data/agent_hub.sqlite3 \
+AGENT_HUB_DATA_DIR="$demo_dir" \
+AGENT_HUB_DB="$demo_dir/agent_hub.sqlite3" \
 AGENT_HUB_HOST=127.0.0.1 \
 AGENT_HUB_PORT=18058 \
 ./xiaoman-go/bin/xiaoman
 ```
 
-页面入口：
+以下入口使用 8058，运行开发示例时请换成 18058。
 
 ```text
 http://127.0.0.1:8058/          聊天页（问答 / 记事本 / 管理切换）
@@ -148,35 +151,26 @@ http://127.0.0.1:8058/admin     管理页（概览、Agent 管理、设置、任
 
 ## 小满记事本
 
-记事本 v2 使用**纯 markdown 文件存储**，不再写入 SQLite：
+在聊天页切到「记事本」，或打开 `/notebook`。同一事项沿用同一个 `topic_key`。正文按主题保存，关联任务、会话、执行记录和事件的详情从 SQLite 台账解析。
 
-```text
-data/notebook/<topic_key>.md        # 每个主题一个文件
-data/notebook/archive/<topic_key>.md  # 归档区
-```
+| 默认路径 | 用途 |
+|---|---|
+| `data/notebook/<topic_key>.md` | 当前正文，支持 YAML 状态、一级标题和 Markdown 内容 |
+| `data/notebook/archive/<topic_key>.md` | 归档正文，继续写入时保持归档 |
+| `data/notebook/.backup/` | 调度员重写已有主题前保存的快照，每个主题最多 20 份 |
+| `data/notebook/.task-index.json` | 主题到任务引用的映射 |
 
-文件结构为 `# 标题` + 多条 `## YYYY-MM-DD HH:MM` 时间戳段，每段是一条结果总结。归档即把文件移入 `archive/` 子目录，恢复即移回；归档主题继续追加时仍写回归档区，不会自动取消归档。
+调度员先用 `notebook_list` 查重，读旧文后用 `notebook_write` 合并进展。默认 `mode=rewrite`，需传有效的 `status` 和完整正文 `summary`，可用 `task_ref` 关联任务。只传本轮增量会覆盖旧正文。旧时间戳格式可用 `mode=append` 追加。续作时用 `notebook_task_index` 查询引用。
 
-调度员工具：
-
-- `notebook_write(topic_key, title?, summary)`：新事项自动建档；派发、进展、完成/失败、中断/恢复时追加结果总结。同一事项必须始终用同一个 `topic_key`。
-- `notebook_list(keyword?, limit?, archived?)`：按更新时间倒序列出主题、最新结论与文件路径。
-
-归档 / 恢复 / 删除主题没有调度员工具，通过下列 HTTP 接口或网页「记事本」操作。
-
-HTTP 接口：
-
-| 方法 | 路径 | 说明 |
+| 方法 | 路径 | 行为 |
 |---|---|---|
-| `POST` | `/api/notebook/entry` | 追加一条结果总结（`topic_key` 不存在则自动建档） |
-| `GET` | `/api/notebook/topics` | 主题列表，支持 `keyword`、`limit`、`archived=true` |
-| `GET` | `/api/notebook/topic?key=` | 单主题 markdown 原文（归档主题也可读） |
-| `POST` | `/api/notebook/topic` | 更新主题标题（`status` 兼容接受但忽略） |
-| `POST` | `/api/notebook/topic/archive` | 归档主题 |
-| `POST` | `/api/notebook/topic/restore` | 恢复主题 |
-| `DELETE` | `/api/notebook/topic?key=` | 删除主题文件 |
+| GET | `/api/notebook/topics` | 按更新时间倒序，可传 `keyword`、`archived=true`、`limit`（默认 50，范围 1–200） |
+| GET | `/api/notebook/topic?key=demo` | 读取主题、正文、结论与关联记录 |
+| POST | `/api/notebook/entry` | 以 `topic_key` 和 `summary` 追加，主题不存在时创建 |
+| POST | `/api/notebook/topic` | 用 `topic_key` 指定已有主题，可更新 `content`、`title`、`status`，此入口不自动留快照 |
+| POST | `/api/notebook/topic/archive`、`/api/notebook/topic/restore` | 归档、恢复 |
+| DELETE | `/api/notebook/topic?key=demo` | 删除正文，快照与索引仍保留，同名重建可能继承旧关联 |
 
-旧 `notebook_topics` / `notebook_entries` 表仅作只读存档保留。网页主界面「记事本」页签内嵌 `/notebook`，首次切入才加载。
 
 ## 定时任务
 
@@ -262,14 +256,14 @@ HTTP 接口：
 
 ## pm2 部署
 
-仓库提供 Go 版 pm2 配置模板：`ecosystem.go.config.cjs`。
+从仓库根目录构建并确认配置后执行。页面从磁盘加载，发布时同步 `static/`。
 
 ```bash
-pm2 start ecosystem.go.config.cjs
+pm2 start ./xiaoman-go/bin/xiaoman --name agent-hub-go --cwd "$PWD"
 pm2 save
 ```
 
-不要重启或停止当前生产进程时，请由服务负责人执行变更。日志位于 `logs/agent-hub-go.*.log`。
+重启前核对运行中和等待重试的任务。当前队列关闭可能阻塞，重启后检查任务状态和 `pm2 logs agent-hub-go`。
 
 ## 测试
 
@@ -352,5 +346,5 @@ agent-hub/
 - 服务默认面向内网，不要直接暴露公网。
 - LLM API key、钉钉 / 微信凭据只放在 `.env` 或运行时设置中；`.env` 已被 `.gitignore` 排除。
 - CLI 默认在 `agent_workspace/<session>/` 中工作；任务说明指定可写的绝对路径（或命中白名单项目根）时会切换到该目录。Codex 默认 `workspace-write` 沙箱与白名单审批。
-- 管理页可通过 `AGENT_HUB_ADMIN_TOKEN` 启用访问令牌。
+- `AGENT_HUB_ADMIN_TOKEN` 用于受保护的管理接口，未覆盖记事本读写和删除。多人网络环境下应在接入层限制整个服务的访问。
 - 附件发送单文件上限 20MB；记事本与记忆是可读明文文件，注意数据目录权限。

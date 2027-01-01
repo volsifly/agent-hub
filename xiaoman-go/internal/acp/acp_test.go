@@ -16,6 +16,20 @@ import (
 const testModel = "moss/nex-n2.6"
 const defaultTestModel = "provider/default"
 
+// cleanTestEnv 过滤掉宿主环境中的 XIAOMAN_* 变量（如派发 run 注入的
+// XIAOMAN_RUN_ID / XIAOMAN_HOOK_URL / XIAOMAN_RESULT_PATH），防止测试子进程
+// 误将假 ACP 用例的事件上报到真实调度器或覆写真实 run 的侧车文件。
+func cleanTestEnv(extra ...string) []string {
+	env := make([]string, 0, len(os.Environ())+len(extra))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "XIAOMAN_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, extra...)
+}
+
 func TestRunModelSelection(t *testing.T) {
 	for _, tc := range []struct {
 		name, model, resume, wantModel, wantFailure string
@@ -30,7 +44,7 @@ func TestRunModelSelection(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestACPTestProcess$")
 			cmd.Stdin = strings.NewReader("test prompt")
 			cwd := t.TempDir()
-			cmd.Env = append(os.Environ(), "XIAOMAN_ACP_TEST_PHASE=client", "XIAOMAN_ACP_TEST_CASE="+tc.name,
+			cmd.Env = cleanTestEnv("XIAOMAN_ACP_TEST_PHASE=client", "XIAOMAN_ACP_TEST_CASE="+tc.name,
 				"XIAOMAN_ACP_TEST_MODEL="+tc.model, "XIAOMAN_ACP_TEST_RESUME="+tc.resume, "XIAOMAN_ACP_TEST_CWD="+cwd)
 			b, err := cmd.CombinedOutput()
 			out := string(b)
@@ -219,7 +233,7 @@ func TestPermissionRequestIDCompatibility(t *testing.T) {
 func TestRequireModelStopsBeforePrompt(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestACPTestProcess$")
 	cmd.Stdin = strings.NewReader("test prompt")
-	cmd.Env = append(os.Environ(), "XIAOMAN_ACP_TEST_PHASE=client", "XIAOMAN_ACP_TEST_CASE=model rejected", "XIAOMAN_ACP_STRICT=1", "XIAOMAN_ACP_TEST_MODEL="+testModel, "XIAOMAN_ACP_TEST_CWD="+t.TempDir())
+	cmd.Env = cleanTestEnv("XIAOMAN_ACP_TEST_PHASE=client", "XIAOMAN_ACP_TEST_CASE=model rejected", "XIAOMAN_ACP_STRICT=1", "XIAOMAN_ACP_TEST_MODEL="+testModel, "XIAOMAN_ACP_TEST_CWD="+t.TempDir())
 	out, err := cmd.CombinedOutput()
 	if err == nil || strings.Contains(string(out), "prompt 已发送") || !strings.Contains(string(out), "unsupported model") {
 		t.Fatalf("unexpected result: %v %s", err, out)

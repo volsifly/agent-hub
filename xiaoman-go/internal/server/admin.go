@@ -74,6 +74,8 @@ func (s *Server) adminHandler() http.Handler {
 		http.ServeFile(w, r, adminHTML)
 	}
 	mux.HandleFunc("GET /admin", guard(page))
+	mux.HandleFunc("GET /admin/api/learning", guard(s.learningView))
+	mux.HandleFunc("POST /admin/api/learning", guard(s.learningAction))
 	mux.HandleFunc("GET /admin/", func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/admin")
 		if path == "" || path == "/" {

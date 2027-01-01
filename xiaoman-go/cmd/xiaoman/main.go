@@ -35,6 +35,7 @@ import (
 	"xiaoman/internal/dingtalk"
 	"xiaoman/internal/dispatcher"
 	"xiaoman/internal/events"
+	"xiaoman/internal/learning"
 	"xiaoman/internal/pipeline"
 	"xiaoman/internal/quota"
 	"xiaoman/internal/scheduler"
@@ -132,6 +133,12 @@ func runServer() {
 	queue := taskqueue.New(cfg, database, engine)
 	sched := scheduler.New(cfg, database)
 	disp := dispatcher.New(ctx, cfg, database, engine, sched)
+	learningCtx, stopLearning := context.WithCancel(ctx)
+	defer stopLearning()
+	go (learning.Store{DB: database.SQL()}).Daily(learningCtx)
+	if os.Getenv("AGENT_HUB_LEARNING_REFLECT") == "1" {
+		go disp.Reflect(learningCtx)
+	}
 	dingtalkCh := dingtalk.NewChannel(cfg, database)
 	wechatCh := wechat.NewChannel(cfg, database)
 	pl := pipeline.New(cfg, database, disp, engine, queue)

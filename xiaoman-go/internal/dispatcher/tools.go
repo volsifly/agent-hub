@@ -1069,6 +1069,8 @@ func (d *Dispatcher) dispatchCLI(req HandleRequest, agentName string, args dispa
 // ---------- 小满记事本（纯 markdown 文件档案，data/notebook/<topic_key>.md） ----------
 
 type notebookWriteArgs struct {
+	Phase    string `json:"phase,omitempty" jsonschema:"进行中的细分状态 mine 等用户、waiting 等回执、blocked 阻塞、review 待验收、in_progress 正在做"`
+	Next     string `json:"next,omitempty" jsonschema:"下一步具体动作或等待原因，未完成时填写"`
 	TopicKey string `json:"topic_key" jsonschema:"主题稳定标识（slug），同一件事从头到尾必须用同一个 key（如 codexapp-password-fix），禁止同一事项换 key 重复建档"`
 	Title    string `json:"title" jsonschema:"主题标题（新事项建档时提供；已有主题更新时留空保留原值）"`
 	Summary  string `json:"summary" jsonschema:"默认传四块正文全文，不含 frontmatter 和 H1；append 仅传旧骨架本次条目"`

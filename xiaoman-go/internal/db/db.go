@@ -11,6 +11,7 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+	"xiaoman/internal/learning"
 )
 
 // Now 与 Python `datetime.now().isoformat(timespec="seconds")` 相同的本地时间格式。
@@ -224,7 +225,7 @@ CREATE TABLE IF NOT EXISTS notebook_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_notebook_entries_topic ON notebook_entries(topic_id, id);
 `
-	for _, stmt := range strings.Split(script, ";") {
+	for _, stmt := range strings.Split(script+learning.Schema, ";") {
 		if s := strings.TrimSpace(stmt); s != "" {
 			if _, err := d.conn.Exec(s); err != nil {
 				return fmt.Errorf("初始化 schema 失败: %w\n语句: %s", err, s)

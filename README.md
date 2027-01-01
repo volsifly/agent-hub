@@ -2,11 +2,11 @@
 
 <img src="assets/xiaoman.jpg" alt="小满，CLI Agent 调度员的形象" width="160">
 
-小满是一套以事件驱动调度员为核心的 CLI agent 调度系统。仓库当前只保留 **Go 实现**（`xiaoman-go/`），采用单二进制部署；SQLite 保存调度与执行台账，记忆、技能、记事本等以 `data/` 下的可读文件保存。
+小满是一套以事件驱动调度员为核心的 CLI agent 调度系统。仓库当前只保留 **Go 实现**（`xiaoman-go/`），采用单二进制部署；SQLite 保存调度与执行台账、任务进度、能力版本和回放案例，核心记忆文件、技能、记事本等以 `data/` 下的可读文件保存。
 
 调度员自己不执行编码任务，而是把用户需求**后台提交**给本机 CLI agent（`codex` / `claude` / `codebuddy` / `opcnode` / `omp` / `pi` / `antigravity`）执行，通过 agent 主动上报 / hook 事件接收完成回调、落库并向用户汇报。
 
-[快速开始](#快速开始) · [小满记事本](#小满记事本) · [测试](#测试)
+[快速开始](#快速开始) · [工作台、能力库与档案馆](docs/memory-compiler.md) · [小满记事本](#小满记事本) · [测试](#测试)
 
 ## 核心能力
 
@@ -16,6 +16,7 @@
 - **CLI session 复用**：同一事项的多轮调整自动续接上次 session；支持 `session_key` 显式归组、`session_id` 续接已知（含外部）会话；同一 session 默认排队串行，`session_policy=restart` 可停止旧执行后重做。
 - **工作区台账**：`workspaces` 表登记候选运行目录（名称、绝对路径、用途、常用 agent、最近任务、任务说明）；调度员据此选目录并在派发前读取约束，管理页提供增删改查与异步摘要刷新。
 - **小满记事本**：以 `topic_key` 为单位，维护一份持续更新的 Markdown 正文，支持重写前自动备份、关联任务与事件、归档和恢复。
+- **任务记忆与能力复用**：工作台按目标归集进度和下一步，档案馆保留完成事项与历史证据。可复用的经验、规则、技巧和方法进入能力库，经案例回放和人工审核后生效。
 - **L1+L2 混合记忆检索与安全写入**：
   - `read_memory` / `patch_memory`（增量替换与追加）/ `write_memory`（内置防误冲护栏与 `data/backup/` 滚动快照）；
   - `internal/memsearch` + `search_memory` 工具：复用 `agent_hub.sqlite3` 实现 **L1（SQLite FTS5 中文 Bigram + BM25）** 与 **L2（纯 Go 内存余弦向量检索 + RRF 融合排序）**，毫秒级渐进式召回 `memory.md`、`notebook/`（含 `archive/` 归档）与 `skills/`；配置 `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` 自动启用 L2，未配置时优雅降级为纯 L1；
@@ -93,6 +94,7 @@ AGENT_HUB_PORT=18058 \
 ```text
 http://127.0.0.1:8058/          聊天页（问答 / 记事本 / 管理切换）
 http://127.0.0.1:8058/notebook  小满记事本
+http://127.0.0.1:8058/admin#learning    工作台、能力库、档案馆与成长报告
 http://127.0.0.1:8058/admin     管理页（概览、Agent 管理、设置、任务、工作区、定时任务、运行日志、Skills、记忆、渠道、事件接口）
 ```
 
@@ -134,6 +136,7 @@ http://127.0.0.1:8058/admin     管理页（概览、Agent 管理、设置、任
 | 类别 | 工具 | 说明 |
 |---|---|---|
 | 上下文核实 | `read_chat_history` / `read_task_logs` / `read_agent_profiles` | 读最近聊天记录（可按关键词过滤）、按任务查执行台账与输出尾部、查 Agent 能力摸底报告 |
+| 经验提炼与验证 | `propose_capability`、`capability_check` | 关联记事本来源并提交候选能力，检查已发布能力所需的证据 |
 | 记忆与技能 | `read_memory` / `write_memory`、`read_agents_md` / `write_agents_md`、`write_skill` | 维护长期记忆、核心记忆（`AGENTS.md`）与 `data/skills/` 下的技能 |
 | 文件送达 | `attach_file` / `send_file` | `attach_file` 把本机文件挂到本次回复（全渠道）；`send_file` 只直发钉钉 |
 | 自我进化 | `self_evolve` / `restart_self` | 委派 CLI 修改自身代码并重启生效（见「自我进化」节） |
@@ -148,6 +151,14 @@ http://127.0.0.1:8058/admin     管理页（概览、Agent 管理、设置、任
 - `read_workspace_task` / `update_workspace_task`：读写任务说明全文（读取单次 20KB 截断，写入上限 512KB）。
 - 管理页「工作区」标签提供增删改查、目录浏览选择与「更新摘要」（异步派发只读 agent 生成摘要，接口在 `/admin/api/workspaces`）；`memory.md` 的「## 工作区台账」章节在启动时幂等同步进表，且不覆盖 `task_desc`。
 - 任务说明存 `task_desc` 字段，不再使用目录内 `TASK.md`。调度员选中工作区后把路径写进任务说明；派发器的 `ResolveCwd` 优先采用任务文本中的可写绝对路径（或白名单项目根），否则回退 `agent_workspace/<session>/`。
+
+## 工作台与能力库
+
+打开 [管理页的工作台](http://127.0.0.1:8058/admin#learning)，按状态查看任务。工作台与记事本共用主题和连续正文。同一目标跨会话继续推进，完成后可从档案馆查回。
+
+在任务详情展开“提炼或改进能力”，填写适用场景、教训、方法和回放示例。到能力库核对来源和适用范围，审核发布后才参与调度。成长报告分别统计召回、证据检查、认可和纠偏。
+
+升级时同步 Go 程序、`static/admin.html` 和 `static/learning.js`。备份需覆盖 SQLite 和记事本。历史回填、后台复盘和回退步骤见[记忆系统说明](docs/memory-compiler.md)。
 
 ## 小满记事本
 
@@ -213,6 +224,7 @@ http://127.0.0.1:8058/admin     管理页（概览、Agent 管理、设置、任
 | `AGENT_HUB_HOST` / `AGENT_HUB_PORT` | HTTP 监听地址，默认 `192.168.27.4:8058` |
 | `AGENT_HUB_DATA_DIR` / `AGENT_HUB_DB` | 数据目录与 SQLite 路径，默认 `data` / `data/agent_hub.sqlite3` |
 | `AGENT_HUB_STATIC_DIR` | 静态页目录，默认 `static` |
+| `AGENT_HUB_LEARNING_REFLECT` | 设为 `1` 并重启后，额外调用调度模型复盘已跟踪的完成或异常任务，每小时最多五项。默认关闭，可能产生模型费用；本地每日整理不依赖此开关 |
 | `AGENT_HUB_MEMORY` / `AGENT_HUB_AGENTS_MD` | 长期记忆与核心记忆，默认 `data/memory.md` / `data/AGENTS.md` |
 | `AGENT_HUB_CUSTOM_SKILLS` | 自定义技能目录，默认 `data/skills` |
 | `AGENT_HUB_NOTEBOOK_DIR` | 记事本目录，默认 `data/notebook` |

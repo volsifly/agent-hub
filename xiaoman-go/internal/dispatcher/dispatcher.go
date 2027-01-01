@@ -34,6 +34,7 @@ import (
 	"xiaoman/internal/cliagent"
 	"xiaoman/internal/config"
 	"xiaoman/internal/db"
+	"xiaoman/internal/learning"
 	"xiaoman/internal/memsearch"
 	"xiaoman/internal/notebook"
 	"xiaoman/internal/scheduler"
@@ -465,6 +466,16 @@ func (d *Dispatcher) notebookTopicsPromptSection() string {
 	if err != nil || len(topics) == 0 {
 		return ""
 	}
+	goals := map[string]learning.Goal{}
+	if d.database != nil {
+		if rows, e := (learning.Store{DB: d.database.SQL()}).Goals(); e == nil {
+			for _, g := range rows {
+				goals[g.Topic] = g
+			}
+		}
+	}
+	// Keep completed keys for deduplication, after actionable goals.
+	sort.SliceStable(topics, func(i, j int) bool { return topics[i].Status != "done" && topics[j].Status == "done" })
 	var b strings.Builder
 	fmt.Fprintf(&b, "## 当前记事本主题索引（active，共 %d 个；按更新时间倒序）\n", len(topics))
 	b.WriteString("写入记事本前必须先对照下表：同一事项或同一系统同一问题直接复用已有 topic_key，禁止为同一件事另建新主题；仅当确属全新事项时才新建 topic_key。\n")
@@ -473,7 +484,22 @@ func (d *Dispatcher) notebookTopicsPromptSection() string {
 		if status == "" {
 			status = "-"
 		}
-		fmt.Fprintf(&b, "- `%s`｜%s [%s]（更新 %s）\n", t.Key, t.Title, status, t.UpdatedAt)
+		next := ""
+		if g, ok := goals[t.Key]; ok && g.Phase != "done" && status != "error" && status != "done" {
+			status = g.Phase
+			if g.Next != "" {
+				next = fmt.Sprintf(" 下一步 %q", g.Next)
+			}
+		}
+		line := fmt.Sprintf("- `%s`｜%s [%s]（更新 %s）%s\n", t.Key, t.Title, status, t.UpdatedAt, next)
+		if status == "done" {
+			line = fmt.Sprintf("- `%s` [done]\n", t.Key)
+		}
+		if b.Len()+len(line) > 12000 {
+			b.WriteString("索引预算已满，剩余主题请用 notebook_list 查询。")
+			break
+		}
+		b.WriteString(line)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -567,6 +593,7 @@ func userMessage(text string, imageURLs []string) *schema.Message {
 
 // HandleRequest 一次调度员调用。
 type HandleRequest struct {
+	memory               *memoryTurn
 	SessionID            string
 	UserText             string // 已经格式化好的本轮输入（chat 原文 / 事件 describe）
 	MessageID            *int64 // 本轮触发消息 id（派发关联与附件回填用）
@@ -596,6 +623,12 @@ func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (Reply, erro
 	if model == nil {
 		return Reply{}, ErrLLMNotConfigured
 	}
+	req.memory = &memoryTurn{store: learning.Store{DB: d.database.SQL()}, text: req.UserText, task: req.TaskID}
+	matched, err := req.memory.matching()
+	if err != nil {
+		return Reply{}, err
+	}
+	guidance := req.memory.store.Prompt(matched, req.TaskID)
 	if req.Scheduled {
 		req.dispatched = new(atomic.Bool)
 		req.UserText = "[定时任务事件] 若本轮派发 CLI，将由后续完成钩子汇报。完成时只汇报有实质内容的结果、产出或具体失败，无需播报时输出 [静默]。\n" + req.UserText
@@ -623,7 +656,7 @@ func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (Reply, erro
 		maxIterations = 1
 	}
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-		Instruction:   d.systemPrompt(),
+		Instruction:   d.systemPrompt() + guidance,
 		Model:         model,
 		ToolsConfig:   adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: tools}},
 		MaxIterations: maxIterations,
@@ -712,6 +745,9 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 	var names []string
 	add1 := func(t tool.BaseTool, err error, name string) {
 		if err == nil {
+			if inv, ok := t.(tool.InvokableTool); ok && req.memory != nil {
+				t = guardedTool{inv, req.memory, name}
+			}
 			tools = append(tools, t)
 			names = append(names, name)
 		} else {
@@ -859,8 +895,14 @@ func (d *Dispatcher) buildTools(req HandleRequest) ([]tool.BaseTool, []string) {
 		"小满记事本 V2：先读 notebook-writing 和 notebook_list 查重，复用 topic_key。收到用户直接消息先写 in_progress，派发、进展、完成或中断时按实际状态更新。"+
 			"默认 mode=rewrite，先读旧文、融合去重，summary 传结论置顶、关键进展倒序、决策与坑、附录技术信息四块全文。覆写前自动备份最近 20 份，归档状态不变，写后读回校验。"+
 			"append 仅兼容旧骨架。可传 task_ref 关联任务并去重，仅续作决定会话复用时用 notebook_task_index 读取。",
-		d.notebookWrite)
+		d.trackNotebook(req))
 	add1(t, err, "notebook_write")
+	if req.memory != nil {
+		t, err = utils.InferTool("capability_check", "执行已命中的能力，检查当前证据缺口。检查通过仅表示输入齐全。", req.memory.check)
+		add1(t, err, "capability_check")
+		t, err = utils.InferTool("propose_capability", "在 notebook_write 后对用户纠偏、重复操作、任务教训进行蒸馏。Kind 取经验/规则/技巧/方法，Name、Lesson、Method 精简，Scope 默认当前主题，通用为 *。When 任一触发词，Except 排除词，Require 必备证据，Deny 禁用工具名。Cases 给出 Text、Evidence 及 Want 为 pass、skip 的正反例，有必备证据时增加 missing 例。不要保留密钥、临时权限。", req.memory.propose(d.cfg.NotebookDir))
+		add1(t, err, "propose_capability")
+	}
 	t, err = utils.InferTool("notebook_task_index", "仅续作该主题、决定会话复用时读取隐藏任务引用列表，禁止用于默认上下文。", d.notebookTaskIndex)
 	add1(t, err, "notebook_task_index")
 	t, err = utils.InferTool("notebook_list",

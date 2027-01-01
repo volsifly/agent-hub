@@ -131,6 +131,19 @@ td.ws-path { max-width:300px; word-break:break-all; }
 #agents-table{overflow-x:auto}
 #agents-table td{overflow-wrap:anywhere}
 #agents-table .actions{display:flex;gap:5px;flex-wrap:wrap;min-width:110px}
+nav {overflow-x:auto;white-space:nowrap}
+#tab-learning button {cursor:pointer;padding:7px 11px;border-radius:8px;border:1px solid var(--line);background:white;color:var(--fg)}
+#tab-learning button:hover,#tab-learning .selected {background:var(--acc);color:white}
+#tab-learning .split {display:grid;grid-template-columns: minmax(220px,30%) minmax(0,1fr);gap:16px}
+#tab-learning .stack {display:flex;flex-direction:column;gap:6px;max-height:68vh;overflow:auto}
+#tab-learning .stack button {text-align:left;white-space:normal;overflow-wrap:anywhere;line-height:1.65}
+#tab-learning .stack small {display:block;opacity:.8}
+#tab-learning textarea {width:100%;min-height:220px}
+#tab-learning summary {cursor:pointer;font-weight:600;padding:10px 0}
+#tab-learning article {font-size:14px;line-height:1.8;overflow-wrap:anywhere}
+#tab-learning pre {white-space:pre-wrap;overflow-wrap:anywhere;max-height:none;background:#f6f8fc;color:var(--fg);padding:12px;border-radius:8px}
+#tab-learning .row {flex-wrap:wrap;margin:8px 0}
+@media(max-width:760px){#tab-learning .split{grid-template-columns:100%}#tab-learning .stack{max-height:32vh}}
 </style>
 </head>
 <body>
@@ -146,6 +159,7 @@ td.ws-path { max-width:300px; word-break:break-all; }
     <button data-tab="schedules">定时任务</button>
     <button data-tab="logs">运行日志</button>
     <button data-tab="skills">Skills</button>
+    <button data-tab="learning">工作台与能力库</button>
     <button data-tab="memory">记忆</button>
     <button data-tab="channels">渠道</button>
     <button data-tab="events">事件接口</button>
@@ -392,6 +406,13 @@ td.ws-path { max-width:300px; word-break:break-all; }
     </div>
   </section>
 
+  <section id="tab-learning" class="hidden">
+    <div class="card row" id="learn-bar">
+      <button data-view="work">工作台</button><button data-view="skills">能力库</button><button data-view="archive">档案馆</button>
+      <input id="learn-search" placeholder="搜索任务或能力" type="search"><button id="learn-refresh">刷新</button>
+    </div>
+    <div id="learn-content"></div>
+  </section>
   <section id="tab-memory" class="hidden">    <div class="card">
       <div class="row"><b>记忆管理</b>
         <select id="mem-file">
@@ -583,6 +604,7 @@ func main() {
   <div class="row" style="margin:18px 0 0"><button class="act" id="rtReset">恢复默认</button><button class="act" style="margin-left:auto" id="rtTest">测试调用</button><button class="act" id="rtSave">保存配置</button></div>
 </dialog>
 <div class="toast" id="toast"></div>
+<script src="/learning.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => (s ?? "").toString().replace(/[&<>"]/g,
@@ -626,7 +648,7 @@ document.querySelectorAll("#nav button").forEach(b => b.onclick = () => {
   ({overview: loadOverview, tasks: () => { loadTasks(); loadRuns(); },
     workspaces: loadWorkspaces,
     schedules: loadSchedules,
-    logs: loadLogs, skills: loadSkills, memory: loadMemory,
+    logs: loadLogs, skills: loadSkills, memory: loadMemory, learning: loadLearning,
     channels: loadChannels, agents: loadAgents, settings: loadSettings,
     events: () => {}})[b.dataset.tab]();
 });

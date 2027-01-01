@@ -43,6 +43,21 @@ import (
 // ErrLLMNotConfigured 调度 LLM 未配置（Python 版行为：退化为 @前缀直连/兜底播报）。
 var ErrLLMNotConfigured = errors.New("调度 LLM 未配置（LLM_API_KEY / LLM_MODEL）")
 
+const (
+	// defaultLLMTimeout 普通事件单次 LLM HTTP 调用超时（与既有行为一致）。
+	defaultLLMTimeout = 120 * time.Second
+	// scheduledLLMTimeout 定时任务长上下文 ReAct 的单次 LLM HTTP 调用超时。
+	// agent 类定时任务会注入 AGENTS.md、聊天历史与大量工具定义，单次推理可能超过 120s。
+	scheduledLLMTimeout = 300 * time.Second
+	// defaultRunTimeout 普通事件整轮 ReAct 的总超时。
+	defaultRunTimeout = 5 * time.Minute
+	// scheduledRunTimeout 定时任务整轮 ReAct 的总超时（覆盖多轮工具调用，仍为有限预算）。
+	scheduledRunTimeout = 10 * time.Minute
+	// scheduledHistoryMaxMessages 定时任务注入的跨轮历史条数上限；
+	// 需要更久历史时调度员可按任务提示调用 read_chat_history，不额外放大每轮 payload。
+	scheduledHistoryMaxMessages = 10
+)
+
 // SendFileFn send_file 工具的后端（dingtalk 通道注入；未注入时返回明确失败原因）。
 var SendFileFn = func(sessionID, path, filename string) (map[string]any, error) {
 	return nil, errors.New("钉钉通道未接入（当前环境钉钉未配置或未启用）")
@@ -58,9 +73,10 @@ type Dispatcher struct {
 	engine      *cliagent.Engine
 	sched       *scheduler.Scheduler
 	selfExe     string
-	modelMu     sync.RWMutex
-	model       *openai.ChatModel // nil = LLM 未配置
-	memSearchMu sync.Mutex
+	modelMu        sync.RWMutex
+	model          *openai.ChatModel // nil = LLM 未配置
+	scheduledModel *openai.ChatModel // 定时任务长上下文使用更充裕的单次超时；nil 时回退 model
+	memSearchMu    sync.Mutex
 	memSearch   *memsearch.Engine
 }
 
@@ -74,39 +90,50 @@ func New(ctx context.Context, cfg *config.Config, database *db.DB,
 	return d
 }
 
+// newChatModel 按指定单次调用超时构造 OpenAI 兼容模型客户端（含代理配置）。
+// eino 在 HTTPClient 非空时会忽略 ChatModelConfig.Timeout，因此两处均传同一超时值。
+func (d *Dispatcher) newChatModel(ctx context.Context, httpTimeout time.Duration) (*openai.ChatModel, error) {
+	httpClient, err := d.cfg.NewLLMHTTPClient(httpTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return openai.NewChatModel(ctx, &openai.ChatModelConfig{
+		BaseURL:     d.cfg.EffectiveLLMBaseURL(),
+		APIKey:      d.cfg.LLMAPIKey,
+		Model:       d.cfg.LLMModel,
+		Temperature: d.cfg.LLMTemperature,
+		Timeout:     httpTimeout,
+		HTTPClient:  httpClient,
+	})
+}
+
 // ReloadModel 按当前 cfg 重新初始化调度员模型（含代理配置），保存设置后可即时热生效。
 func (d *Dispatcher) ReloadModel(ctx context.Context) error {
 	if !d.cfg.LLMConfigured() {
 		d.modelMu.Lock()
 		d.model = nil
+		d.scheduledModel = nil
 		d.modelMu.Unlock()
 		return nil
 	}
-	httpClient, err := d.cfg.NewLLMHTTPClient(120 * time.Second)
+	cm, err := d.newChatModel(ctx, defaultLLMTimeout)
 	if err != nil {
 		log.Printf("[dispatcher] 初始化模型代理失败（降级为不可用）: %v", err)
 		d.modelMu.Lock()
 		d.model = nil
+		d.scheduledModel = nil
 		d.modelMu.Unlock()
 		return err
 	}
-	cm, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
-		BaseURL:     d.cfg.EffectiveLLMBaseURL(),
-		APIKey:      d.cfg.LLMAPIKey,
-		Model:       d.cfg.LLMModel,
-		Temperature: d.cfg.LLMTemperature,
-		Timeout:     120 * time.Second,
-		HTTPClient:  httpClient,
-	})
+	// 定时任务单独使用更充裕的单次超时；构造失败则安全回退到普通模型。
+	schedCM, err := d.newChatModel(ctx, scheduledLLMTimeout)
 	if err != nil {
-		log.Printf("[dispatcher] 初始化模型失败（降级为不可用）: %v", err)
-		d.modelMu.Lock()
-		d.model = nil
-		d.modelMu.Unlock()
-		return err
+		log.Printf("[dispatcher] 初始化定时任务长超时模型失败（回退默认超时）: %v", err)
+		schedCM = cm
 	}
 	d.modelMu.Lock()
 	d.model = cm
+	d.scheduledModel = schedCM
 	d.modelMu.Unlock()
 	if d.cfg.LLMProxyEnabled {
 		log.Printf("[dispatcher] 调度员就绪 model=%s proxy=%s://%s:%d", d.cfg.LLMModel, d.cfg.LLMProxyType, d.cfg.LLMProxyHost, d.cfg.LLMProxyPort)
@@ -120,6 +147,12 @@ func (d *Dispatcher) getModel() *openai.ChatModel {
 	d.modelMu.RLock()
 	defer d.modelMu.RUnlock()
 	return d.model
+}
+
+func (d *Dispatcher) getScheduledModel() *openai.ChatModel {
+	d.modelMu.RLock()
+	defer d.modelMu.RUnlock()
+	return d.scheduledModel
 }
 
 // ---------- 核心文件（memory.md / AGENTS.md / 自建 skill 目录） ----------
@@ -540,10 +573,14 @@ func formatHistoryRow(m db.Message) string {
 // imageURLs：本轮随消息附上的图片（data:image/...;base64,...），非空时本轮用户消息
 // 以多模态 content 数组发给主模型，由主模型直接识图。
 func (d *Dispatcher) buildInput(sessionID, userText string, imageURLs []string,
-	excludeMessageID *int64) []*schema.Message {
+	excludeMessageID *int64, scheduled bool) []*schema.Message {
 	var msgs []*schema.Message
-	if d.cfg.HistoryAutoContextEnabled && d.cfg.HistoryAutoContextMaxMessages > 0 {
-		history, err := d.database.GetRecentMessages(sessionID, d.cfg.HistoryAutoContextMaxMessages+1)
+	maxHistory := d.cfg.HistoryAutoContextMaxMessages
+	if scheduled && maxHistory > scheduledHistoryMaxMessages {
+		maxHistory = scheduledHistoryMaxMessages
+	}
+	if d.cfg.HistoryAutoContextEnabled && maxHistory > 0 {
+		history, err := d.database.GetRecentMessages(sessionID, maxHistory+1)
 		if err != nil {
 			log.Printf("[dispatcher] 读取历史失败（忽略，不带历史）: %v", err)
 		}
@@ -620,6 +657,11 @@ type Reply struct {
 // 每次调用新建 Agent 实例（工具闭包绑定本轮上下文），与 Python 版生命周期一致。
 func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (Reply, error) {
 	model := d.getModel()
+	if req.Scheduled {
+		if schedModel := d.getScheduledModel(); schedModel != nil {
+			model = schedModel
+		}
+	}
 	if model == nil {
 		return Reply{}, ErrLLMNotConfigured
 	}
@@ -674,10 +716,14 @@ func (d *Dispatcher) Handle(ctx context.Context, req HandleRequest) (Reply, erro
 	if err != nil {
 		return Reply{}, err
 	}
-	genCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	runTimeout := defaultRunTimeout
+	if req.Scheduled {
+		runTimeout = scheduledRunTimeout
+	}
+	genCtx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
 	iter := agent.Run(genCtx, &adk.AgentInput{
-		Messages: d.buildInput(req.SessionID, req.UserText, req.ImageURLs, req.MessageID),
+		Messages: d.buildInput(req.SessionID, req.UserText, req.ImageURLs, req.MessageID, req.Scheduled),
 	})
 	// 消费完整迭代器：取最后一条非空 assistant 消息作为最终回复，并收集首个错误。
 	// 必须读到迭代器关闭，否则 adk 内部的发送 goroutine 会阻塞。
